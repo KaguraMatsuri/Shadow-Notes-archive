@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD polkit Policy Configuration 1.0//EN"
+    "http://www.freedesktop.org/software/polkit/policyconfig-1.dtd">
+<policyconfig>
+  <vendor>Shadow Notes</vendor>
+  <action id="io.github.kaguramatsuri.shadownotes.unlock">
+    <description>Unlock vault</description>
+    <description xml:lang="zh">解锁保险库</description>
+    <description xml:lang="ja">保管庫のロックを解除</description>
+    <description xml:lang="de">Tresor entsperren</description>
+    <description xml:lang="fr">Déverrouiller le coffre-fort</description>
+    <description xml:lang="pt">Desbloquear cofre</description>
+    <description xml:lang="es">Desbloquear bóveda</description>
+    <description xml:lang="tr">Kasanın kilidini aç</description>
+    <description xml:lang="sv">Lås upp valvet</description>
+    <description xml:lang="ru">Разблокировать хранилище</description>
+    <description xml:lang="uk">Розблокувати сховище</description>
+    <description xml:lang="ko">보관함 잠금 해제</description>
+    <message>Authenticate to unlock Shadow Notes.</message>
+    <message xml:lang="zh">请通过身份验证以解锁 Shadow Notes。</message>
+    <message xml:lang="ja">Shadow Notes のロックを解除するには、本人確認が必要です。</message>
+    <message xml:lang="de">Authentifiziere dich, um Shadow Notes zu entsperren.</message>
+    <message xml:lang="fr">Authentifiez-vous pour déverrouiller Shadow Notes.</message>
+    <message xml:lang="pt">Autentique-se para desbloquear o Shadow Notes.</message>
+    <message xml:lang="es">Autentícate para desbloquear Shadow Notes.</message>
+    <message xml:lang="tr">Shadow Notes kilidini açmak için kimliğinizi doğrulayın.</message>
+    <message xml:lang="sv">Autentisera dig för att låsa upp Shadow Notes.</message>
+    <message xml:lang="ru">Подтвердите свою личность, чтобы разблокировать Shadow Notes.</message>
+    <message xml:lang="uk">Підтвердьте свою особу, щоб розблокувати Shadow Notes.</message>
+    <message xml:lang="ko">Shadow Notes의 잠금을 해제하려면 본인 인증을 해 주세요.</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_self</allow_active>
+    </defaults>
+  </action>
+</policyconfig>
