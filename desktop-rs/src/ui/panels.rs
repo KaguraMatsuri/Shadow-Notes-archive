@@ -1,0 +1,804 @@
+use super::*;
+use workflows::Picker;
+
+pub(super) fn tool(key: &'static str, icon: Glyph) -> Button {
+    let title = tr(key);
+    Button::new(key)
+        .small()
+        .ghost()
+        .icon(icon)
+        .accessibility_label(title.clone())
+        .tooltip(title)
+}
+
+fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
+    div()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(text.into())
+}
+
+impl Desktop {
+    pub(super) fn goto(
+        &self,
+        key: &'static str,
+        icon: Glyph,
+        page: Page,
+        cx: &Context<Self>,
+    ) -> Button {
+        tool(key, icon)
+            .disabled(self.busy)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.go(page.clone(), window, cx);
+            }))
+    }
+
+    fn confirm(&self, key: &'static str, cx: &Context<Self>) -> Button {
+        Button::new(key)
+            .label(tr(key))
+            .primary()
+            .loading(self.busy)
+            .disabled(self.busy)
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+    }
+
+    fn field(
+        &self,
+        key: &'static str,
+        input: &Entity<InputState>,
+        password: bool,
+        cx: &App,
+    ) -> Div {
+        v_flex()
+            .gap_1()
+            .w_full()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(key)),
+            )
+            .child(
+                Input::new(input)
+                    .aria_label(tr(key))
+                    .disabled(self.busy)
+                    .when(password, |input| input.mask_toggle()),
+            )
+    }
+
+    fn tier_picker(&self, cx: &Context<Self>) -> Div {
+        let mut choices = h_flex().w_full().gap_2().flex_wrap();
+        for (level, label) in [
+            (Tier::Low, "low"),
+            (Tier::Medium, "medium"),
+            (Tier::High, "high"),
+        ] {
+            let active = level == self.tier;
+            choices = choices.child(
+                Button::new(label)
+                    .label(format!("{} MiB", level.mib()))
+                    .tooltip(tr(label))
+                    .aria_selected(active)
+                    .disabled(self.busy)
+                    .flex_1()
+                    .when(active, |button| button.primary())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.tier = level;
+                        cx.notify();
+                    })),
+            );
+        }
+        v_flex()
+            .gap_2()
+            .w_full()
+            .child(hint(tr("password_tier"), cx))
+            .child(choices)
+    }
+
+    fn new_password(&self, key: &'static str, cx: &Context<Self>) -> Div {
+        v_flex()
+            .gap_3()
+            .w_full()
+            .child(self.field(key, &self.fields.password, true, cx))
+            .child(self.field("confirm_password", &self.fields.confirm, true, cx))
+            .child(self.tier_picker(cx))
+    }
+
+    fn title(&self) -> String {
+        let key = match &self.page {
+            Page::Auth => return NAME.to_string(),
+            Page::Settings => "settings",
+            Page::Language => "language",
+            Page::MasterPassword => "app_password",
+            Page::NotePassword => "note_password",
+            Page::UnlockNote(_) => "unlock_note",
+            Page::Tags => "tags",
+            Page::Attachments => "attachments",
+            Page::AddAttachment(_) => "add_attachment",
+            Page::Export(_) => "export_attachment",
+            Page::AttachmentPassword(_) => "attachment_password",
+            Page::RemoveAttachment(_) => "remove_attachment",
+            Page::Purge => "delete_forever",
+            Page::Backups => "backup_targets",
+            Page::WebDav => "webdav",
+            Page::Import if self.transfer.preview.is_some() => "import_preview",
+            Page::Import => "import",
+            Page::Restore => "restore_backup",
+            Page::RestoreWebDav => "webdav",
+            Page::Library => "all_notes",
+        };
+        tr(key)
+    }
+
+    pub(super) fn panel(&self, cx: &Context<Self>) -> AnyElement {
+        let auth = self.page == Page::Auth;
+        let theme = cx.theme();
+        let body = match &self.page {
+            Page::Auth => self.login(cx),
+            Page::Language => self.languages(cx),
+            Page::Settings => self.settings(cx),
+            Page::MasterPassword | Page::NotePassword | Page::AttachmentPassword(_) => {
+                self.password_form(cx)
+            }
+            Page::UnlockNote(id) => v_flex()
+                .gap_4()
+                .when_some(self.entries.iter().find(|e| e.id == *id), |view, entry| {
+                    view.child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(entry.title.clone()),
+                    )
+                })
+                .child(self.field("note_password", &self.fields.password, true, cx))
+                .child(self.confirm("unlock", cx)),
+            Page::Tags => self.tag_picker(cx),
+            Page::Attachments => self.attachments(cx),
+            Page::AddAttachment(path) => v_flex()
+                .gap_3()
+                .child(
+                    div().truncate().child(
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                )
+                .child(hint(tr("attachment_optional"), cx))
+                .child(self.new_password("attachment_password", cx))
+                .child(self.confirm("add_attachment", cx)),
+            Page::Export(file) => v_flex()
+                .gap_3()
+                .child(div().truncate().child(file.name.clone()))
+                .child(hint(tr("export_warning"), cx))
+                .when(file.protected, |view| {
+                    view.child(self.field("attachment_password", &self.fields.password, true, cx))
+                })
+                .child(self.confirm("export", cx)),
+            Page::RemoveAttachment(file) => v_flex()
+                .gap_3()
+                .child(div().truncate().child(file.name.clone()))
+                .child(self.confirm("remove_attachment", cx).danger()),
+            Page::Purge => v_flex()
+                .gap_3()
+                .child(tr("delete_confirm"))
+                .when_some(self.draft.as_ref(), |view, draft| {
+                    view.child(div().truncate().child(draft.note.entry.title.clone()))
+                })
+                .child(self.confirm("delete_forever", cx).danger()),
+            Page::Backups => self.backup_panel(cx),
+            Page::WebDav | Page::RestoreWebDav => self.connection(cx),
+            Page::Import => self.import_panel(cx),
+            Page::Restore => self.restore_panel(cx),
+            Page::Library => unreachable!(),
+        };
+        let width = match self.page {
+            Page::Backups | Page::Attachments | Page::Import => 630.,
+            Page::Auth => 418.,
+            _ => 488.,
+        };
+        let header = if auth {
+            v_flex()
+                .items_center()
+                .gap_3()
+                .w_full()
+                .child(
+                    Icon::new(Glyph::BookOpenText)
+                        .size(px(38.))
+                        .text_color(theme.primary),
+                )
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(NAME),
+                )
+                .child(hint(
+                    tr(if self.exists {
+                        "unlock_vault"
+                    } else {
+                        "create_vault"
+                    }),
+                    cx,
+                ))
+        } else {
+            h_flex()
+                .gap_2()
+                .w_full()
+                .child(
+                    tool("back", Glyph::ArrowLeft)
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_xl()
+                        .child(self.title()),
+                )
+                .when(self.unlocked, |h| {
+                    h.child(
+                        tool("lock", Glyph::Lock)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| this.lock(window, cx))),
+                    )
+                })
+        };
+        let card = v_flex()
+            .w(px(width))
+            .gap_4()
+            .p_6()
+            .rounded_xl()
+            .bg(theme.background)
+            .border_1()
+            .border_color(theme.border)
+            .child(header)
+            .when_some(self.failure.clone(), |view, error| {
+                view.child(div().text_color(theme.danger).child(error))
+            })
+            .when_some(self.notice.clone(), |view, text| {
+                view.child(div().text_color(theme.success).child(text))
+            })
+            .child(body);
+        // Use a scrollable parent so that long translations and small windows
+        // never push the password confirmation or recovery actions out of reach.
+        div()
+            .id(SharedString::from(self.title()))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .bg(theme.sidebar)
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .min_h_full()
+                    .w_full()
+                    .py_6()
+                    .items_center()
+                    .justify_center()
+                    .child(card.flex_shrink_0()),
+            )
+            .into_any_element()
+    }
+
+    fn login(&self, cx: &Context<Self>) -> Div {
+        let mut content = v_flex().w_full().gap_4();
+        if self.exists {
+            content = content
+                .child(self.field("app_password", &self.fields.password, true, cx))
+                .child(self.confirm("unlock", cx));
+            if self.quick {
+                content = content.child(
+                    Button::new("quick")
+                        .label(tr("quick_unlock"))
+                        .icon(Glyph::ShieldCheck)
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, window, cx| this.quick_unlock(window, cx))),
+                );
+            }
+        } else {
+            content = content
+                .child(self.new_password("app_password", cx))
+                .child(hint(tr("password_no_recovery"), cx))
+                .child(self.confirm("create_vault", cx))
+                .child(
+                    self.goto("restore_backup", Glyph::CloudDownload, Page::Restore, cx)
+                        .label(tr("restore_backup")),
+                );
+        }
+        content.child(
+            self.goto("language", Glyph::Languages, Page::Language, cx)
+                .label(tr("language")),
+        )
+    }
+
+    fn settings(&self, cx: &Context<Self>) -> Div {
+        let mut list = v_flex().gap_2();
+        for (key, icon, page) in [
+            ("language", Glyph::Languages, Page::Language),
+            ("app_password", Glyph::KeyRound, Page::MasterPassword),
+            ("backup", Glyph::CloudUpload, Page::Backups),
+            ("import", Glyph::FileInput, Page::Import),
+        ] {
+            list = list.child(
+                self.goto(key, icon, page, cx)
+                    .w_full()
+                    .h(px(42.))
+                    .label(tr(key))
+                    .justify_start(),
+            );
+        }
+        list
+    }
+
+    pub(super) fn apply_language(
+        &mut self,
+        code: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preference = code.to_owned();
+        i18n::set_language(code);
+        self.search
+            .update(cx, |s, cx| s.set_placeholder(tr("search"), window, cx));
+        if let Some(draft) = &self.draft {
+            draft
+                .title
+                .update(cx, |s, cx| s.set_placeholder(tr("title"), window, cx));
+            draft
+                .body
+                .update(cx, |s, cx| s.set_placeholder(tr("body"), window, cx));
+        }
+        self.failure = None;
+        self.refresh_menu(cx);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    fn languages(&self, cx: &Context<Self>) -> Div {
+        let mut list = v_flex().gap_1();
+        for &(code, label) in i18n::languages() {
+            let active = code == self.preference;
+            list = list.child(
+                Button::new(code)
+                    .ghost()
+                    .label(label)
+                    .justify_start()
+                    .w_full()
+                    .aria_selected(active)
+                    .when(active, |b| b.icon(Glyph::Check).secondary())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Err(err) = i18n::save_preference(code) {
+                            this.fail(err, "save_failed", cx);
+                            return;
+                        }
+                        this.apply_language(code, window, cx);
+                    })),
+            );
+        }
+        list
+    }
+
+    fn password_form(&self, cx: &Context<Self>) -> Div {
+        let (protected, removable) = match &self.page {
+            Page::MasterPassword => (true, false),
+            Page::AttachmentPassword(file) => (file.protected, true),
+            _ => (
+                self.draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.note.entry.protected),
+                true,
+            ),
+        };
+        v_flex()
+            .gap_3()
+            .when(protected, |view| {
+                view.child(self.field("current_password", &self.fields.old, true, cx))
+            })
+            .child(self.new_password("new_password", cx))
+            .child(hint(tr("password_no_recovery"), cx))
+            .child(self.confirm(
+                if protected {
+                    "change_password"
+                } else {
+                    "set_password"
+                },
+                cx,
+            ))
+            .when(protected && removable, |view| {
+                view.child(
+                    Button::new("remove-password")
+                        .disabled(self.busy)
+                        .label(tr("remove_password"))
+                        .ghost()
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.protect(true, window, cx)),
+                        ),
+                )
+            })
+    }
+
+    fn tag_picker(&self, cx: &Context<Self>) -> Div {
+        let mut list = v_flex().gap_3().child(
+            h_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(&self.fields.name).aria_label(tr("new_tag"))),
+                )
+                .child(self.confirm("add_tag", cx).icon(Glyph::Plus)),
+        );
+        let Some(draft) = &self.draft else {
+            return list;
+        };
+        for (index, tag) in self.tags().into_iter().enumerate() {
+            let selected = draft.note.entry.tags.contains(&tag);
+            list = list.child(
+                Checkbox::new(("tag", index))
+                    .label(tag.clone())
+                    .checked(selected)
+                    .on_change(cx.listener(move |this, checked, _, cx| {
+                        this.update_entry(
+                            |e| {
+                                if *checked && !e.tags.contains(&tag) {
+                                    e.tags.push(tag.clone());
+                                } else if !*checked {
+                                    e.tags.retain(|t| t != &tag);
+                                }
+                            },
+                            cx,
+                        );
+                    })),
+            );
+        }
+        list
+    }
+
+    fn attachments(&self, cx: &Context<Self>) -> Div {
+        let mut list = v_flex().gap_3().child(
+            Button::new("attach")
+                .primary()
+                .icon(Glyph::Plus)
+                .label(tr("add_attachment"))
+                .disabled(self.busy)
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.pick(Picker::AddFile, window, cx)),
+                ),
+        );
+        let Some(draft) = &self.draft else {
+            return list;
+        };
+        for (index, file) in draft.note.attachments.iter().enumerate() {
+            let export = AttachmentRef::from(file);
+            let change = export.clone();
+            let remove = export.clone();
+            list = list.child(
+                h_flex()
+                    .id(("file", index))
+                    .gap_2()
+                    .py_1()
+                    .child(Icon::new(Glyph::Paperclip).small())
+                    .child(div().flex_1().min_w_0().truncate().child(file.name.clone()))
+                    .child(hint(format!("{} B", file.size), cx))
+                    .child(
+                        tool("export_attachment", Glyph::Download)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.go(Page::Export(export.clone()), window, cx)
+                            })),
+                    )
+                    .child(
+                        tool(
+                            "attachment_password",
+                            if file.protected {
+                                Glyph::Lock
+                            } else {
+                                Glyph::LockOpen
+                            },
+                        )
+                        .disabled(self.busy)
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.go(Page::AttachmentPassword(change.clone()), window, cx)
+                            },
+                        )),
+                    )
+                    .child(
+                        tool("remove_attachment", Glyph::Trash)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.go(Page::RemoveAttachment(remove.clone()), window, cx)
+                            })),
+                    ),
+            );
+        }
+        list
+    }
+
+    fn connection(&self, cx: &Context<Self>) -> Div {
+        let restore = self.page == Page::RestoreWebDav;
+        v_flex()
+            .gap_3()
+            .child(self.field("server_url", &self.fields.url, false, cx))
+            .child(self.field("username", &self.fields.username, false, cx))
+            .child(self.field("webdav_password", &self.fields.credential, true, cx))
+            .when(restore, |form| {
+                form.child(self.field("app_password", &self.fields.password, true, cx))
+            })
+            .child(self.confirm(if restore { "restore_backup" } else { "save" }, cx))
+    }
+
+    fn backup_panel(&self, cx: &Context<Self>) -> Div {
+        let mut panel = v_flex().gap_3().child(hint(tr("backup_folder_hint"), cx));
+        let Ok(targets) = self.vault.targets() else {
+            return panel.child(tr("error_backup"));
+        };
+        let statuses = self.vault.backup_status();
+        let mut destinations: Vec<_> = targets
+            .folders
+            .iter()
+            .map(|folder| (folder.display().to_string(), Some(folder.clone())))
+            .collect();
+        if let Some(dav) = targets.webdav.as_ref() {
+            destinations.push((dav.url.clone(), None));
+        }
+        for (index, (target, folder)) in destinations.iter().enumerate() {
+            let status = statuses.iter().find(|s| s.target == *target);
+            let (label, color) = match status.map(|s| &s.state) {
+                Some(BackupState::Saved) => ("backup_success", cx.theme().success),
+                Some(BackupState::Failed) => ("backup_failed", cx.theme().danger),
+                Some(BackupState::Writing) => ("backup_writing", cx.theme().muted_foreground),
+                _ => ("backup_pending", cx.theme().muted_foreground),
+            };
+            let folder = folder.clone();
+            panel = panel.child(
+                h_flex()
+                    .id(("target", index))
+                    .gap_3()
+                    .py_2()
+                    .child(
+                        Icon::new(if folder.is_some() {
+                            Glyph::Folder
+                        } else {
+                            Glyph::Cloud
+                        })
+                        .small(),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().truncate().child(target.clone()))
+                            .child(div().text_xs().text_color(color).child(tr(label))),
+                    )
+                    .when(folder.is_none(), |row| {
+                        row.child(self.goto("edit", Glyph::Pencil, Page::WebDav, cx))
+                    })
+                    .child(
+                        tool("remove", Glyph::X)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.remove_target(folder.clone(), window, cx)
+                            })),
+                    ),
+            );
+        }
+        panel
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("choose-backup")
+                            .label(tr("add_folder"))
+                            .icon(Glyph::FolderPlus)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick(Picker::BackupFolder, window, cx)
+                            })),
+                    )
+                    .when(targets.webdav.is_none(), |row| {
+                        row.child(
+                            self.goto("add_webdav", Glyph::Cloud, Page::WebDav, cx)
+                                .label(tr("add_webdav")),
+                        )
+                    }),
+            )
+            .when(!destinations.is_empty(), |view| {
+                view.child(
+                    Button::new("retry")
+                        .primary()
+                        .label(tr("backup_now"))
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.work(
+                                window,
+                                cx,
+                                "backup_failed",
+                                |v| v.retry_backup(),
+                                |this, _, _, cx| this.watch_backups(cx),
+                            )
+                        })),
+                )
+            })
+    }
+
+    fn source(&self, folder: bool, cx: &Context<Self>) -> Div {
+        h_flex()
+            .gap_2()
+            .child(
+                Button::new("choose")
+                    .icon(if folder {
+                        Glyph::FolderOpen
+                    } else {
+                        Glyph::FileInput
+                    })
+                    .label(tr(if folder {
+                        "choose_folder"
+                    } else {
+                        "choose_file"
+                    }))
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.pick(
+                            if folder {
+                                Picker::Restore
+                            } else {
+                                Picker::ImportFile
+                            },
+                            window,
+                            cx,
+                        );
+                    })),
+            )
+            .when_some(self.transfer.source.as_ref(), |row, path| {
+                row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(path.display().to_string()),
+                )
+            })
+    }
+
+    fn restore_panel(&self, cx: &Context<Self>) -> Div {
+        v_flex()
+            .gap_3()
+            .child(self.source(true, cx))
+            .child(self.field("app_password", &self.fields.password, true, cx))
+            .child(
+                self.confirm("restore_backup", cx)
+                    .disabled(self.busy || self.transfer.source.is_none()),
+            )
+            .child(
+                self.goto("webdav", Glyph::CloudDownload, Page::RestoreWebDav, cx)
+                    .label(tr("webdav")),
+            )
+    }
+
+    fn import_panel(&self, cx: &Context<Self>) -> Div {
+        if let Some(preview) = &self.transfer.preview {
+            let files = preview
+                .notes
+                .iter()
+                .map(|note| note.attachments.len())
+                .sum();
+            let mut panel = v_flex().gap_3().child(
+                h_flex()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(tr_count("notes_count", preview.notes.len()))
+                    .child(tr_count("attachments_count", files)),
+            );
+            if !preview.warnings.is_empty() {
+                panel = panel.child(
+                    div()
+                        .text_color(cx.theme().warning)
+                        .child(tr_count("warning_count", preview.warnings.len())),
+                );
+                for code in &preview.warnings {
+                    panel = panel.child(hint(tr(code), cx));
+                }
+            }
+            if !preview.notes.is_empty() {
+                let notes = preview.clone();
+                panel = panel.child(
+                    uniform_list("import-notes", notes.notes.len(), move |range, _, _| {
+                        range
+                            .map(|index| {
+                                let note = &notes.notes[index];
+                                let title = if note.title.is_empty() {
+                                    tr("untitled")
+                                } else {
+                                    note.title.clone()
+                                };
+                                h_flex()
+                                    .h(px(27.))
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(if note.protected {
+                                            Glyph::Lock
+                                        } else {
+                                            Glyph::FileText
+                                        })
+                                        .xsmall(),
+                                    )
+                                    .child(div().flex_1().min_w_0().truncate().child(title))
+                            })
+                            .collect()
+                    })
+                    .h(px((preview.notes.len().min(6) * 27) as f32))
+                    .w_full(),
+                );
+            }
+            if preview.notes.iter().any(|note| note.protected) {
+                panel = panel
+                    .child(hint(tr("protected_import"), cx))
+                    .child(self.new_password("note_password", cx));
+            }
+            panel
+                .child(
+                    self.confirm("import_confirm", cx)
+                        .disabled(self.busy || preview.notes.is_empty()),
+                )
+                .child(
+                    Button::new("choose-again")
+                        .ghost()
+                        .label(tr("back"))
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.fields = Fields::new(window, cx);
+                            this.transfer.preview = None;
+                            this.failure = None;
+                            cx.notify();
+                        })),
+                )
+        } else {
+            v_flex()
+                .gap_3()
+                .child(self.source(false, cx))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("import-dir")
+                                .icon(Glyph::FolderOpen)
+                                .label(tr("import_attachments"))
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pick(Picker::ImportDirectory, window, cx)
+                                })),
+                        )
+                        .when_some(self.transfer.attachments.as_ref(), |row, path| {
+                            row.child(
+                                div()
+                                    .truncate()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(path.display().to_string()),
+                            )
+                            .child(
+                                tool("remove", Glyph::X)
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.transfer.attachments = None;
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+                .child(hint(tr("import_optional"), cx))
+                .child(self.field("import_notes_password", &self.fields.password, true, cx))
+                .child(
+                    self.confirm("import_preview", cx)
+                        .disabled(self.busy || self.transfer.source.is_none()),
+                )
+        }
+    }
+}

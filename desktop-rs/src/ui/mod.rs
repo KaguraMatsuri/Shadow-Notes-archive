@@ -1,0 +1,469 @@
+//! Native GPUI window. Sensitive input models live only for the active page.
+mod library;
+mod panels;
+#[cfg(all(test, feature = "desktop-tests"))]
+mod tests;
+mod workflows;
+
+use anyhow::Result;
+use gpui_kit::{
+    assets::IconName as Glyph,
+    component::{
+        self as gpui_component, ActiveTheme, Disableable, Icon, Sizable,
+        button::{Button, ButtonVariants},
+        checkbox::Checkbox,
+        h_flex,
+        input::{self, Input, InputEvent, InputState, Textarea, TextareaState},
+        menu::AppMenuBar,
+        text::TextView,
+        v_flex,
+    },
+    prelude::FluentBuilder as _,
+    *,
+};
+use library::{Draft, Folder};
+use panels::tool;
+use shadow_notes::{
+    Attachment, BackupState, Entry, Note, Tier, Vault, WebDav, data_dir,
+    i18n::{self, format_date, tr, tr_count},
+    import,
+};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use workflows::{Fields, Transfer};
+use zeroize::Zeroizing;
+
+const NAME: &str = "Shadow Notes";
+gpui_kit::actions!(shadow, [NewNote, Save, SearchNotes, Settings, Lock, Quit]);
+
+fn init_ui(cx: &mut App) {
+    // GPUI tests may start multiple applications in the same process.
+    static I18N: std::sync::Once = std::sync::Once::new();
+    I18N.call_once(|| {
+        rust_i18n::extend!(gpui_component);
+    });
+    gpui_kit::init(cx);
+}
+
+pub fn run() -> Result<()> {
+    let vault = Arc::new(Vault::open(data_dir()?.join("vault"))?);
+    let preference = i18n::load_preference();
+    i18n::set_language(&preference);
+    gpui_kit::application()
+        .with_assets(assets::Assets)
+        .run(move |cx| {
+            init_ui(cx);
+            let [new, save, search, settings, lock, quit] = if cfg!(target_os = "macos") {
+                ["cmd-n", "cmd-s", "cmd-f", "cmd-,", "cmd-shift-l", "cmd-q"]
+            } else {
+                [
+                    "ctrl-n",
+                    "ctrl-s",
+                    "ctrl-f",
+                    "ctrl-,",
+                    "ctrl-shift-l",
+                    "ctrl-q",
+                ]
+            };
+            cx.bind_keys([
+                KeyBinding::new(new, NewNote, None),
+                KeyBinding::new(save, Save, None),
+                KeyBinding::new(search, SearchNotes, None),
+                KeyBinding::new(settings, Settings, None),
+                KeyBinding::new(lock, Lock, None),
+                KeyBinding::new(quit, Quit, None),
+            ]);
+            let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(900.), px(580.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(NAME.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let open = gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| Desktop::new(vault, preference, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                if open.await.is_err() {
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        });
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Page {
+    Auth,
+    Library,
+    Settings,
+    Language,
+    MasterPassword,
+    NotePassword,
+    UnlockNote(String),
+    Tags,
+    Attachments,
+    AddAttachment(PathBuf),
+    Export(AttachmentRef),
+    AttachmentPassword(AttachmentRef),
+    RemoveAttachment(AttachmentRef),
+    Purge,
+    Backups,
+    WebDav,
+    Import,
+    Restore,
+    RestoreWebDav,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AttachmentRef {
+    id: String,
+    name: String,
+    protected: bool,
+}
+
+impl From<&Attachment> for AttachmentRef {
+    fn from(a: &Attachment) -> Self {
+        Self {
+            id: a.id.clone(),
+            name: a.name.clone(),
+            protected: a.protected,
+        }
+    }
+}
+
+struct Desktop {
+    vault: Arc<Vault>,
+    unlocked: bool,
+    exists: bool,
+    quick: bool,
+    page: Page,
+    busy: bool,
+    failure: Option<String>,
+    notice: Option<String>,
+    preference: String,
+    menu: Entity<AppMenuBar>,
+    focus: FocusHandle,
+    fields: Fields,
+    tier: Tier,
+    transfer: Transfer,
+    timer: Option<Task<()>>,
+    search: Entity<InputState>,
+    folder: Folder,
+    entries: Vec<Entry>,
+    visible: Vec<usize>,
+    draft: Option<Draft>,
+    preview: bool,
+    _search_listener: Subscription,
+}
+
+impl Desktop {
+    fn new(
+        vault: Arc<Vault>,
+        preference: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (search, search_listener) = Self::make_search(window, cx);
+        let fields = Fields::new(window, cx);
+        let menu = AppMenuBar::new(cx);
+        let this = Self {
+            exists: vault.exists(),
+            quick: false,
+            vault,
+            unlocked: false,
+            page: Page::Auth,
+            busy: false,
+            failure: None,
+            notice: None,
+            preference,
+            menu,
+            focus: cx.focus_handle(),
+            fields,
+            tier: Tier::Medium,
+            transfer: Transfer::default(),
+            timer: None,
+            search,
+            folder: Folder::All,
+            entries: vec![],
+            visible: vec![],
+            draft: None,
+            preview: false,
+            _search_listener: search_listener,
+        };
+        this.refresh_menu(cx);
+        this.fields
+            .password
+            .update(cx, |field, cx| field.focus(window, cx));
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |this, cx| this.prepare_exit(cx))
+                .unwrap_or(true)
+        });
+        cx.on_app_quit(|this, cx| {
+            // An OS session shutdown can skip the normal window-close path.
+            if this.unlocked && !this.busy {
+                this.flush(cx);
+                let _ = this.vault.lock();
+            }
+            async {}
+        })
+        .detach();
+        this
+    }
+
+    fn make_search(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<InputState>, Subscription) {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(tr("search")));
+        let search_listener = cx.subscribe_in(&search, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) && this.unlocked {
+                this.refresh_filter(cx);
+                cx.notify();
+            }
+        });
+        (search, search_listener)
+    }
+
+    fn refresh_menu(&self, cx: &mut App) {
+        let enabled = self.unlocked && self.page == Page::Library;
+        let menus = || {
+            vec![
+                Menu {
+                    name: NAME.into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action(tr("settings"), Settings).disabled(!enabled),
+                        MenuItem::action(tr("lock"), Lock).disabled(!self.unlocked),
+                        MenuItem::separator(),
+                        MenuItem::action(tr("quit"), Quit),
+                    ],
+                },
+                Menu {
+                    name: tr("file").into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action(tr("new_note"), NewNote).disabled(!enabled),
+                        MenuItem::action(tr("save"), Save).disabled(!enabled),
+                        MenuItem::action(tr("search"), SearchNotes).disabled(!enabled),
+                    ],
+                },
+                Menu {
+                    name: tr("edit").into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action(tr("undo"), input::Undo),
+                        MenuItem::action(tr("redo"), input::Redo),
+                        MenuItem::separator(),
+                        MenuItem::action(tr("cut"), input::Cut),
+                        MenuItem::action(tr("copy"), input::Copy),
+                        MenuItem::action(tr("paste"), input::Paste),
+                        MenuItem::action(tr("select_all"), input::SelectAll),
+                    ],
+                },
+            ]
+        };
+        cx.set_menus(menus());
+        gpui_component::GlobalState::global_mut(cx)
+            .set_app_menus(menus().into_iter().map(|m| m.owned()).collect());
+        self.menu.update(cx, |menu, cx| menu.reload(cx));
+    }
+
+    fn prepare_exit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.busy {
+            return false;
+        }
+        if self.unlocked {
+            if !self.flush(cx) {
+                return false;
+            }
+            if let Err(error) = self.vault.lock() {
+                self.fail(error, "lock_failed", cx);
+                return false;
+            }
+            self.unlocked = false;
+        }
+        true
+    }
+
+    fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || !self.flush(cx) {
+            return;
+        }
+        self.timer = None;
+        self.failure = None;
+        self.notice = None;
+        self.fields = Fields::new(window, cx);
+        self.transfer = Transfer::default();
+        self.tier = if self.unlocked {
+            self.vault.tier().unwrap_or_default()
+        } else {
+            Tier::Medium
+        };
+        self.page = page;
+        self.focus.focus(window, cx);
+        match &self.page {
+            Page::Auth | Page::UnlockNote(_) | Page::Export(_) => {
+                self.fields
+                    .password
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+            Page::Tags => self
+                .fields
+                .name
+                .update(cx, |input, cx| input.focus(window, cx)),
+            Page::Backups => self.watch_backups(cx),
+            Page::WebDav => self.fill_webdav(window, cx),
+            _ => {}
+        }
+        self.refresh_menu(cx);
+        cx.notify();
+    }
+
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = match self.page {
+            Page::Language if !self.unlocked => Page::Auth,
+            Page::Language | Page::MasterPassword | Page::Backups | Page::Import => Page::Settings,
+            Page::Restore => Page::Auth,
+            Page::RestoreWebDav => Page::Restore,
+            Page::WebDav => Page::Backups,
+            Page::RemoveAttachment(_)
+            | Page::AttachmentPassword(_)
+            | Page::Export(_)
+            | Page::AddAttachment(_) => Page::Attachments,
+            _ => Page::Library,
+        };
+        self.go(page, window, cx);
+    }
+
+    /// Expensive operations own their inputs and run outside the GPUI event loop.
+    /// Busy state serializes credential changes, import and file operations.
+    fn work<T: Send + 'static>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        failure: &'static str,
+        job: impl FnOnce(Arc<Vault>) -> Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.failure = None;
+        self.notice = None;
+        cx.notify();
+        let vault = self.vault.clone();
+        let task = cx.background_executor().spawn(async move { job(vault) });
+        cx.spawn_in(window, async move |weak, cx| {
+            let outcome = task.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match outcome {
+                    Ok(value) => done(this, value, window, cx),
+                    Err(error) => this.fail(error, failure, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn fail(&mut self, err: anyhow::Error, fallback: &str, cx: &mut Context<Self>) {
+        let code = err.to_string();
+        let message = match code.as_str() {
+            "locked"
+            | "invalid_password"
+            | "password_required"
+            | "authentication_failed"
+            | "invalid_data"
+            | "already_exists"
+            | "not_found"
+            | "invalid_target"
+            | "save_failed"
+            | "storage_error"
+            | "conflict"
+            | "busy"
+            | "unsupported"
+            | "too_large"
+            | "import_invalid"
+            | "import_password_required"
+            | "import_authentication_failed"
+            | "import_unsupported_version"
+            | "import_limit"
+            | "import_attachment_invalid" => tr(&code),
+            _ => tr(fallback),
+        };
+        self.failure = Some(message);
+        cx.notify();
+    }
+
+    fn problem(&mut self, key: &str, cx: &mut Context<Self>) {
+        self.failure = Some(tr(key));
+        cx.notify();
+    }
+}
+
+impl Render for Desktop {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme();
+        let mut frame = v_flex()
+            .size_full()
+            .bg(colors.background)
+            .text_color(colors.foreground)
+            .text_sm()
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &Quit, _, cx| {
+                if this.prepare_exit(cx) {
+                    cx.quit();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewNote, window, cx| {
+                if this.page == Page::Library {
+                    this.new_note(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Lock, window, cx| this.lock(window, cx)))
+            .on_action(cx.listener(|this, _: &Save, _, cx| {
+                this.flush(cx);
+            }))
+            .on_action(cx.listener(|this, _: &SearchNotes, window, cx| {
+                if this.page == Page::Library {
+                    this.search.update(cx, |field, cx| field.focus(window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Settings, window, cx| {
+                if this.page == Page::Library {
+                    this.go(Page::Settings, window, cx);
+                }
+            }));
+        if !cfg!(target_os = "macos") {
+            frame = frame.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .h(px(32.))
+                    .child(self.menu.clone()),
+            );
+        }
+        if self.page == Page::Library {
+            frame.child(self.library(cx))
+        } else {
+            frame.child(self.panel(cx))
+        }
+    }
+}

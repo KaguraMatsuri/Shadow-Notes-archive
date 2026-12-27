@@ -1,0 +1,600 @@
+use super::*;
+use zeroize::Zeroize;
+
+#[derive(Default)]
+pub(super) struct Transfer {
+    pub source: Option<PathBuf>,
+    pub attachments: Option<PathBuf>,
+    pub preview: Option<Arc<import::Preview>>,
+}
+
+pub(super) struct Fields {
+    pub name: Entity<InputState>,
+    pub old: Entity<InputState>,
+    pub password: Entity<InputState>,
+    pub confirm: Entity<InputState>,
+    pub url: Entity<InputState>,
+    pub username: Entity<InputState>,
+    pub credential: Entity<InputState>,
+    _events: Vec<Subscription>,
+}
+
+impl Fields {
+    pub fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
+        let mut field = |masked| cx.new(|cx| InputState::new(window, cx).masked(masked));
+        let name = field(false);
+        let old = field(true);
+        let password = field(true);
+        let confirm = field(true);
+        let url = field(false);
+        let username = field(false);
+        let credential = field(true);
+        let _events = [&name, &password, &confirm, &credential]
+            .into_iter()
+            .map(|field| {
+                cx.subscribe_in(field, window, |this, field, event, window, cx| {
+                    if !matches!(event, InputEvent::PressEnter { .. }) || this.busy {
+                        return;
+                    }
+                    if field == &this.fields.name && this.page == Page::Library {
+                        this.add_task(window, cx);
+                    } else if field == &this.fields.password && this.confirm_required() {
+                        this.fields.confirm.update(cx, |f, cx| f.focus(window, cx));
+                    } else if field == &this.fields.credential && this.page == Page::RestoreWebDav {
+                        this.fields.password.update(cx, |f, cx| f.focus(window, cx));
+                    } else {
+                        this.submit(window, cx);
+                    }
+                })
+            })
+            .collect();
+        Self {
+            name,
+            old,
+            password,
+            confirm,
+            url,
+            username,
+            credential,
+            _events,
+        }
+    }
+
+    fn value(&self, cx: &App) -> Zeroizing<String> {
+        Zeroizing::new(self.password.read(cx).value().to_string())
+    }
+
+    fn connection(&self, cx: &App) -> WebDav {
+        WebDav {
+            url: self.url.read(cx).value().trim().to_owned(),
+            username: self.username.read(cx).value().to_string(),
+            password: self.credential.read(cx).value().to_string(),
+        }
+    }
+}
+
+pub(super) enum Picker {
+    AddFile,
+    BackupFolder,
+    ImportFile,
+    ImportDirectory,
+    Restore,
+    Export(AttachmentRef),
+}
+
+impl Desktop {
+    fn confirm_required(&self) -> bool {
+        match self.page {
+            Page::Auth => !self.exists,
+            Page::MasterPassword
+            | Page::NotePassword
+            | Page::AttachmentPassword(_)
+            | Page::AddAttachment(_) => true,
+            Page::Import => self.transfer.preview.is_some(),
+            _ => false,
+        }
+    }
+
+    fn verified_password(
+        &mut self,
+        allow_empty: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Zeroizing<String>> {
+        let password = self.fields.value(cx);
+        if !allow_empty && password.is_empty() {
+            self.problem("password_required", cx);
+            return None;
+        }
+        if password.as_str() != self.fields.confirm.read(cx).value().as_ref() {
+            self.problem("password_mismatch", cx);
+            return None;
+        }
+        Some(password)
+    }
+
+    fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.exists = true;
+        self.unlocked = true;
+        self.quick = false;
+        self.folder = Folder::All;
+        self.go(Page::Library, window, cx);
+        self.refresh(cx);
+    }
+
+    pub(super) fn lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.unlocked || self.busy || !self.flush(cx) {
+            return;
+        }
+        if let Err(error) = self.vault.lock() {
+            self.fail(error, "lock_failed", cx);
+            return;
+        }
+        self.unlocked = false;
+        self.quick = self.vault.quick_available();
+        self.entries.zeroize();
+        self.visible.clear();
+        self.draft = None;
+        self.folder = Folder::All;
+        self.preview = false;
+        // Replace the search editor too: merely setting an empty value can leave undo history.
+        (self.search, self._search_listener) = Self::make_search(window, cx);
+        self.go(Page::Auth, window, cx);
+    }
+
+    pub(super) fn quick_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Auth || !self.quick {
+            return;
+        }
+        self.work(
+            window,
+            cx,
+            "unlock_failed",
+            |vault| vault.quick_unlock(),
+            |this, _, window, cx| this.enter(window, cx),
+        );
+    }
+
+    pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let tier = self.tier;
+        match self.page.clone() {
+            Page::Auth => {
+                let create = !self.exists;
+                let password = if create {
+                    let Some(p) = self.verified_password(false, cx) else {
+                        return;
+                    };
+                    p
+                } else {
+                    self.fields.value(cx)
+                };
+                if password.is_empty() {
+                    self.problem("password_required", cx);
+                    return;
+                }
+                self.work(
+                    window,
+                    cx,
+                    "unlock_failed",
+                    move |v| {
+                        if create {
+                            v.create(&password, tier)
+                        } else {
+                            v.unlock(&password)
+                        }
+                    },
+                    |this, _, window, cx| this.enter(window, cx),
+                );
+            }
+            Page::UnlockNote(id) => {
+                let password = self.fields.value(cx);
+                self.work(
+                    window,
+                    cx,
+                    "unlock_failed",
+                    move |v| v.read(&id, Some(&password)),
+                    |this, note, window, cx| {
+                        this.go(Page::Library, window, cx);
+                        this.focus_note(note, window, cx);
+                        this.refresh(cx);
+                    },
+                );
+            }
+            Page::MasterPassword | Page::AttachmentPassword(_) | Page::NotePassword => {
+                self.protect(false, window, cx)
+            }
+            Page::Tags => {
+                let tag = self.fields.name.read(cx).value().trim().to_owned();
+                if tag.is_empty() {
+                    return;
+                }
+                if self.update_entry(
+                    |entry| {
+                        if !entry.tags.contains(&tag) {
+                            entry.tags.push(tag);
+                        }
+                    },
+                    cx,
+                ) {
+                    self.fields
+                        .name
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                }
+            }
+            Page::AddAttachment(path) => {
+                let Some(id) = self.active_id() else {
+                    return;
+                };
+                let Some(password) = self.verified_password(true, cx) else {
+                    return;
+                };
+                self.work(
+                    window,
+                    cx,
+                    "error_attachment",
+                    move |v| {
+                        v.add_attachment(
+                            &id,
+                            &path,
+                            (!password.is_empty()).then_some(password.as_str()),
+                            tier,
+                        )
+                    },
+                    |this, _, window, cx| this.reload_note(Page::Attachments, window, cx),
+                );
+            }
+            Page::Export(file) => self.pick(Picker::Export(file), window, cx),
+            Page::RemoveAttachment(file) => {
+                let Some(id) = self.active_id() else {
+                    return;
+                };
+                self.work(
+                    window,
+                    cx,
+                    "error_attachment",
+                    move |v| v.remove_attachment(&id, &file.id),
+                    |this, _, window, cx| this.reload_note(Page::Attachments, window, cx),
+                );
+            }
+            Page::Purge => {
+                let Some(id) = self.active_id() else {
+                    return;
+                };
+                match self.vault.purge(&id) {
+                    Ok(()) => {
+                        self.draft = None;
+                        self.go(Page::Library, window, cx);
+                        self.refresh(cx);
+                    }
+                    Err(err) => self.fail(err, "save_failed", cx),
+                }
+            }
+            Page::Restore | Page::RestoreWebDav => {
+                let password = self.fields.value(cx);
+                if password.is_empty() {
+                    self.problem("password_required", cx);
+                    return;
+                }
+                let source = self.transfer.source.clone();
+                let webdav = (self.page == Page::RestoreWebDav).then(|| self.fields.connection(cx));
+                if webdav.is_none() && source.is_none() {
+                    self.problem("choose_folder", cx);
+                    return;
+                }
+                self.work(
+                    window,
+                    cx,
+                    "restore_failed",
+                    move |v| match (source, webdav) {
+                        (_, Some(dav)) => v.restore_webdav(&dav, &password),
+                        (Some(folder), None) => v.restore(&folder, &password),
+                        _ => anyhow::bail!("invalid_target"),
+                    },
+                    |this, missing, window, cx| {
+                        this.enter(window, cx);
+                        this.notice = Some(if missing == 0 {
+                            tr("restore_success")
+                        } else {
+                            format!(
+                                "{} · {} ({missing})",
+                                tr("restore_success"),
+                                tr("import_missing_attachment")
+                            )
+                        });
+                    },
+                );
+            }
+            Page::WebDav => {
+                let connection = self.fields.connection(cx);
+                self.work(
+                    window,
+                    cx,
+                    "error_backup",
+                    move |v| {
+                        let mut targets = v.targets()?;
+                        targets.webdav = Some(connection);
+                        v.set_targets(targets)
+                    },
+                    |this, _, window, cx| this.go(Page::Backups, window, cx),
+                );
+            }
+            Page::Import => self.import(window, cx),
+            _ => {}
+        }
+    }
+
+    pub(super) fn protect(&mut self, remove: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let tier = self.tier;
+        let old = Zeroizing::new(self.fields.old.read(cx).value().to_string());
+        let new = if remove {
+            Zeroizing::new(String::new())
+        } else {
+            let Some(password) = self.verified_password(false, cx) else {
+                return;
+            };
+            password
+        };
+        if self.page == Page::MasterPassword {
+            if remove || old.is_empty() {
+                self.problem("password_required", cx);
+                return;
+            }
+            self.work(
+                window,
+                cx,
+                "password_error",
+                move |v| v.change_password(&old, &new, tier),
+                |this, _, window, cx| {
+                    this.go(Page::Settings, window, cx);
+                    this.notice = Some(tr("password_saved"));
+                },
+            );
+            return;
+        }
+        let Some(draft) = &self.draft else {
+            return;
+        };
+        let id = draft.note.entry.id.clone();
+        let (file, protected) = match &self.page {
+            Page::AttachmentPassword(a) => (Some(a.id.clone()), a.protected),
+            Page::NotePassword => (None, draft.note.entry.protected),
+            _ => return,
+        };
+        if protected && old.is_empty() {
+            self.problem("password_required", cx);
+            return;
+        }
+        let return_page = if file.is_some() {
+            Page::Attachments
+        } else {
+            Page::Library
+        };
+        self.work(
+            window,
+            cx,
+            "password_error",
+            move |v| {
+                v.protect(
+                    &id,
+                    file.as_deref(),
+                    protected.then_some(old.as_str()),
+                    (!remove).then_some(new.as_str()),
+                    tier,
+                )
+            },
+            move |this, _, window, cx| {
+                this.reload_note(return_page, window, cx);
+                this.notice = Some(tr("password_saved"));
+            },
+        );
+    }
+
+    fn reload_note(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active_id() else {
+            return;
+        };
+        match self.vault.read(&id, None) {
+            Ok(note) => {
+                if let Some(draft) = &mut self.draft {
+                    draft.note = note;
+                }
+                self.go(page, window, cx);
+                self.refresh(cx);
+            }
+            Err(err) => self.fail(err, "error_open", cx),
+        }
+    }
+
+    fn import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(preview) = self.transfer.preview.clone() {
+            let protected = preview.notes.iter().any(|note| note.protected);
+            let Some(pass) = self.verified_password(!protected, cx) else {
+                return;
+            };
+            let tier = self.tier;
+            self.work(
+                window,
+                cx,
+                "import_failed",
+                move |v| v.import_notes(&preview, protected.then_some(pass.as_str()), tier),
+                |this, n, window, cx| {
+                    this.draft = None;
+                    this.folder = Folder::All;
+                    this.search
+                        .update(cx, |field, cx| field.set_value("", window, cx));
+                    this.go(Page::Library, window, cx);
+                    this.refresh(cx);
+                    this.notice = Some(format!(
+                        "{} · {}",
+                        tr("import_success"),
+                        tr_count("notes_count", n)
+                    ));
+                },
+            );
+        } else {
+            let Some(path) = self.transfer.source.clone() else {
+                self.problem("choose_file", cx);
+                return;
+            };
+            let dir = self.transfer.attachments.clone();
+            let password = self.fields.value(cx);
+            self.work(
+                window,
+                cx,
+                "import_failed",
+                move |_| import::preview(&path, &password, dir.as_deref()),
+                |this, preview, window, cx| {
+                    // The source credential is not the new note credential.
+                    this.fields = Fields::new(window, cx);
+                    this.transfer.preview = Some(Arc::new(preview));
+                    this.focus.focus(window, cx);
+                },
+            );
+        }
+    }
+
+    pub(super) fn pick(&mut self, task: Picker, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        cx.notify();
+        cx.spawn_in(window, async move |weak, cx| {
+            let picker = rfd::AsyncFileDialog::new();
+            let file = match &task {
+                Picker::ImportDirectory | Picker::BackupFolder | Picker::Restore => {
+                    picker.pick_folder().await
+                }
+                Picker::Export(file) => {
+                    let name = std::path::Path::new(&file.name)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("");
+                    picker.set_file_name(name).save_file().await
+                }
+                Picker::AddFile | Picker::ImportFile => picker.pick_file().await,
+            };
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                cx.notify();
+                let Some(file) = file else {
+                    return;
+                };
+                let path = file.path().to_owned();
+                match task {
+                    Picker::AddFile => this.go(Page::AddAttachment(path), window, cx),
+                    Picker::ImportFile | Picker::Restore => this.transfer.source = Some(path),
+                    Picker::ImportDirectory => this.transfer.attachments = Some(path),
+                    Picker::BackupFolder => this.work(
+                        window,
+                        cx,
+                        "error_backup",
+                        move |v| {
+                            let mut targets = v.targets()?;
+                            if !targets.folders.contains(&path) {
+                                targets.folders.push(path);
+                                v.set_targets(targets)?;
+                            }
+                            Ok(())
+                        },
+                        |this, _, _, cx| this.watch_backups(cx),
+                    ),
+                    Picker::Export(file) => {
+                        let Some(id) = this.active_id() else {
+                            return;
+                        };
+                        let password = this.fields.value(cx);
+                        this.work(
+                            window,
+                            cx,
+                            "error_attachment",
+                            move |v| {
+                                v.export_attachment(
+                                    &id,
+                                    &file.id,
+                                    file.protected.then_some(password.as_str()),
+                                    &path,
+                                )
+                            },
+                            |this, _, window, cx| {
+                                this.go(Page::Attachments, window, cx);
+                                this.notice = Some(tr("export_success"));
+                            },
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn fill_webdav(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(targets) = self.vault.targets()
+            && let Some(dav) = targets.webdav.as_ref()
+        {
+            self.fields
+                .url
+                .update(cx, |f, cx| f.set_value(dav.url.clone(), window, cx));
+            self.fields
+                .username
+                .update(cx, |f, cx| f.set_value(dav.username.clone(), window, cx));
+        }
+    }
+
+    pub(super) fn remove_target(
+        &mut self,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.work(
+            window,
+            cx,
+            "error_backup",
+            move |v| {
+                let mut targets = v.targets()?;
+                if let Some(folder) = path {
+                    targets.folders.retain(|p| p != &folder);
+                } else {
+                    targets.webdav = None;
+                }
+                v.set_targets(targets)
+            },
+            |this, _, _, cx| this.watch_backups(cx),
+        );
+    }
+
+    pub(super) fn watch_backups(&mut self, cx: &mut Context<Self>) {
+        self.timer = Some(cx.spawn(async move |weak, cx| {
+            let mut delay = Duration::from_millis(650);
+            loop {
+                cx.background_executor().timer(delay).await;
+                let next = weak.update(cx, |this, cx| {
+                    cx.notify();
+                    let states = this.vault.backup_status();
+                    if states
+                        .iter()
+                        .any(|s| matches!(s.state, BackupState::Pending | BackupState::Writing))
+                    {
+                        Some(Duration::from_millis(650))
+                    } else if states
+                        .iter()
+                        .any(|s| matches!(s.state, BackupState::Failed))
+                    {
+                        // A failed replica may recover on the background retry.
+                        Some(Duration::from_secs(5))
+                    } else {
+                        None
+                    }
+                });
+                let Ok(Some(next)) = next else {
+                    break;
+                };
+                delay = next;
+            }
+        }));
+        cx.notify();
+    }
+}
