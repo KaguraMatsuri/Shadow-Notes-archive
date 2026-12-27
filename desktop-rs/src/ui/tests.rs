@@ -99,3 +99,96 @@ fn unlock_edit_search_and_lock(cx: &mut TestAppContext) {
     assert_eq!(note.body, BODY);
     vault.lock().unwrap();
 }
+
+#[gpui_kit::test]
+fn app_password_does_not_open_a_protected_note(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::open(dir.path()).unwrap());
+    vault.create("app fixture", Tier::Low).unwrap();
+    let mut note = shadow_notes::Note::default();
+    note.entry.title = "Protected".into();
+    note.body = "Separate fixture body".into();
+    let id = vault.save(&note).unwrap().entry.id;
+    vault.lock().unwrap();
+    cx.update(init_ui);
+    let mut desktop = None;
+    let handle = cx.open_window(size(px(1180.), px(780.)), |window, cx| {
+        let view = cx.new(|cx| Desktop::new(vault.clone(), "auto".into(), window, cx));
+        desktop = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let desktop = desktop.unwrap();
+    let login = |cx: &mut TestAppContext, pass: &str| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let field = desktop.read(cx).fields.password.entity_id();
+            window.click(("input", field), cx);
+            window.input(pass, cx);
+            window.click("unlock", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    login(cx, "app fixture");
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // Virtual list rows are divs without GPUI Kit component snapshots.
+        // Invoke the same row handler on the actual visible note.
+        let view = desktop.read(cx);
+        assert_eq!(view.entries[view.visible[0]].id, id);
+        desktop.update(cx, |view, cx| view.select_note(&id, window, cx));
+        window.render_frame(cx);
+        window.click("note_password", cx);
+        assert!(matches!(desktop.read(cx).page, Page::NotePassword));
+        let pass = desktop.read(cx).fields.password.entity_id();
+        let confirm = desktop.read(cx).fields.confirm.entity_id();
+        for field in [pass, confirm] {
+            window.click(("input", field), cx);
+            window.input("note fixture", cx);
+        }
+        window.click("set_password", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            desktop
+                .read(cx)
+                .draft
+                .as_ref()
+                .unwrap()
+                .note
+                .entry
+                .protected
+        );
+        window.click("lock", cx);
+    })
+    .unwrap();
+    login(cx, "app fixture");
+    assert!(vault.search("Separate fixture body").unwrap().is_empty());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let view = desktop.read(cx);
+        assert_eq!(view.entries[view.visible[0]].id, id);
+        desktop.update(cx, |view, cx| view.select_note(&id, window, cx));
+        assert!(matches!(desktop.read(cx).page, Page::UnlockNote(_)));
+    })
+    .unwrap();
+    login(cx, "app fixture");
+    cx.update_window(handle.into(), |_, window, cx| {
+        let view = desktop.read(cx);
+        assert!(matches!(view.page, Page::UnlockNote(_)));
+        assert!(view.failure.is_some() && view.draft.is_none());
+        let field = view.fields.password.clone();
+        field.update(cx, |input, cx| input.set_value("", window, cx));
+    })
+    .unwrap();
+    login(cx, "note fixture");
+    cx.update_window(handle.into(), |_, _, cx| {
+        let view = desktop.read(cx);
+        assert!(matches!(view.page, Page::Library));
+        assert_eq!(view.draft.as_ref().unwrap().note.body, note.body);
+    })
+    .unwrap();
+}
