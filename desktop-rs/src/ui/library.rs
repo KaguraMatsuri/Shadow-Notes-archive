@@ -744,6 +744,7 @@ impl Desktop {
                     .focus_bordered(false)
                     .readonly(entry.trashed)
                     .text_2xl()
+                    .line_height(relative(1.25))
                     .font_weight(FontWeight::SEMIBOLD)
                     .aria_label(tr("title")),
             ),

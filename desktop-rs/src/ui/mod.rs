@@ -53,7 +53,7 @@ pub fn run() -> Result<()> {
     let preference = i18n::load_preference();
     i18n::set_language(&preference);
     gpui_kit::application()
-        .with_assets(assets::Assets)
+        .with_assets(assets::AllAssets)
         .run(move |cx| {
             init_ui(cx);
             let [new, save, search, settings, lock, quit] = if cfg!(target_os = "macos") {
