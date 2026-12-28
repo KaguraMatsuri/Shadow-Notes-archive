@@ -1,12 +1,21 @@
 use super::*;
 use workflows::Picker;
 
-pub(super) fn tool(key: &'static str, icon: Glyph) -> Button {
+pub(super) fn tool(key: &'static str, icon: Glyph, cx: &App) -> Button {
+    let color = appearance::function_color(&icon, cx);
     let title = tr(key);
     Button::new(key)
         .small()
         .ghost()
         .icon(icon)
+        .when_some(color, |button, color| {
+            button.custom(
+                gpui_component::button::ButtonCustomVariant::new(cx)
+                    .foreground(color)
+                    .hover(color.opacity(0.1))
+                    .active(color.opacity(0.2)),
+            )
+        })
         .accessibility_label(title.clone())
         .tooltip(title)
 }
@@ -26,7 +35,7 @@ impl Desktop {
         page: Page,
         cx: &Context<Self>,
     ) -> Button {
-        tool(key, icon)
+        tool(key, icon, cx)
             .disabled(self.busy)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.go(page.clone(), window, cx);
@@ -312,7 +321,7 @@ impl Desktop {
                 .gap_2()
                 .w_full()
                 .child(
-                    tool("back", Glyph::ArrowLeft)
+                    tool("back", Glyph::ArrowLeft, cx)
                         .disabled(self.busy)
                         .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
                 )
@@ -325,7 +334,7 @@ impl Desktop {
                 )
                 .when(self.unlocked, |h| {
                     h.child(
-                        tool("lock", Glyph::Lock)
+                        tool("lock", Glyph::Lock, cx)
                             .disabled(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| this.lock(window, cx))),
                     )
@@ -572,7 +581,7 @@ impl Desktop {
                     .child(div().flex_1().min_w_0().truncate().child(file.name.clone()))
                     .child(hint(format!("{} B", file.size), cx))
                     .child(
-                        tool("export_attachment", Glyph::Download)
+                        tool("export_attachment", Glyph::Download, cx)
                             .disabled(self.busy)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.go(Page::Export(export.clone()), window, cx)
@@ -586,6 +595,7 @@ impl Desktop {
                             } else {
                                 Glyph::LockOpen
                             },
+                            cx,
                         )
                         .disabled(self.busy)
                         .on_click(cx.listener(
@@ -595,7 +605,7 @@ impl Desktop {
                         )),
                     )
                     .child(
-                        tool("remove_attachment", Glyph::Trash)
+                        tool("remove_attachment", Glyph::Trash, cx)
                             .disabled(self.busy)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.go(Page::RemoveAttachment(remove.clone()), window, cx)
@@ -642,38 +652,37 @@ impl Desktop {
                 _ => ("backup_pending", cx.theme().muted_foreground),
             };
             let folder = folder.clone();
-            panel = panel.child(
-                h_flex()
-                    .id(("target", index))
-                    .gap_3()
-                    .py_2()
-                    .child(
-                        Icon::new(if folder.is_some() {
-                            Glyph::Folder
-                        } else {
-                            Glyph::Cloud
+            panel =
+                panel.child(
+                    h_flex()
+                        .id(("target", index))
+                        .gap_3()
+                        .py_2()
+                        .child(
+                            Icon::new(if folder.is_some() {
+                                Glyph::Folder
+                            } else {
+                                Glyph::Cloud
+                            })
+                            .small(),
+                        )
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(div().truncate().child(target.clone()))
+                                .child(div().text_xs().text_color(color).child(tr(label))),
+                        )
+                        .when(folder.is_none(), |row| {
+                            row.child(self.goto("edit", Glyph::Pencil, Page::WebDav, cx))
                         })
-                        .small(),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(div().truncate().child(target.clone()))
-                            .child(div().text_xs().text_color(color).child(tr(label))),
-                    )
-                    .when(folder.is_none(), |row| {
-                        row.child(self.goto("edit", Glyph::Pencil, Page::WebDav, cx))
-                    })
-                    .child(
-                        tool("remove", Glyph::X)
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        .child(tool("remove", Glyph::X, cx).disabled(self.busy).on_click(
+                            cx.listener(move |this, _, window, cx| {
                                 this.remove_target(folder.clone(), window, cx)
-                            })),
-                    ),
-            );
+                            }),
+                        )),
+                );
         }
         panel
             .child(
@@ -871,12 +880,12 @@ impl Desktop {
                                     .child(path.display().to_string()),
                             )
                             .child(
-                                tool("remove", Glyph::X)
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                tool("remove", Glyph::X, cx).disabled(self.busy).on_click(
+                                    cx.listener(|this, _, _, cx| {
                                         this.transfer.attachments = None;
                                         cx.notify();
-                                    })),
+                                    }),
+                                ),
                             )
                         }),
                 )

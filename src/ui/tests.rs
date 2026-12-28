@@ -420,6 +420,17 @@ fn appearance_and_palette(cx: &mut TestAppContext) {
         assert!(matches!(desktop.read(cx).page, Page::Settings));
         window.click("appearance", cx);
         window.render_frame(cx);
+        for (mode, blue) in [(1, 0x086DD6), (2, 0x4CA3FF)] {
+            super::appearance::set_theme(mode, window, cx);
+            window.render_frame(cx);
+            assert_eq!(
+                super::appearance::function_color(&super::Glyph::FileCode, cx),
+                Some(gpui_kit::rgb(blue).into())
+            );
+            assert!(super::appearance::function_color(&super::Glyph::SquarePen, cx).is_none());
+        }
+        super::appearance::set_theme(vault.list_preferences().appearance.theme, window, cx);
+        window.render_frame(cx);
         window.click("mono", cx);
         let prefs = vault.list_preferences();
         assert!(prefs.reverse && prefs.appearance.mono);

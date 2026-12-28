@@ -7,6 +7,19 @@ use gpui_component::{
 };
 use shadow_notes::Appearance;
 
+pub(super) fn function_color(icon: &Glyph, cx: &App) -> Option<Hsla> {
+    let (light, dark) = match icon {
+        Glyph::Tag | Glyph::Hash => (0x8754D6, 0xB38AFF),
+        Glyph::Pin | Glyph::PinOff => (0xD98200, 0xFFB347),
+        Glyph::Paperclip | Glyph::FileCode | Glyph::Download => (0x086DD6, 0x4CA3FF),
+        Glyph::ListChecks => (0x15945C, 0x4BD69A),
+        Glyph::Archive | Glyph::ArchiveRestore => (0x008C95, 0x42D3DB),
+        Glyph::Trash => (0xD63C46, 0xFF737D),
+        _ => return None,
+    };
+    Some(rgb(if cx.theme().is_dark() { dark } else { light }).into())
+}
+
 pub(super) fn set_theme(mode: u8, window: &mut Window, cx: &mut App) {
     match mode {
         1 => Theme::change(ThemeMode::Light, Some(window), cx),

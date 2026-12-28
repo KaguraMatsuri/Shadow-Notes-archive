@@ -240,7 +240,7 @@ fn sort_entries(entries: &mut [Entry], o: ListPreferences) {
 impl Desktop {
     fn display_button(&self, cx: &Context<Self>) -> AnyElement {
         let weak = cx.weak_entity();
-        tool("display", Glyph::SlidersHorizontal)
+        tool("display", Glyph::SlidersHorizontal, cx)
             .dropdown_menu(move |mut menu, _, cx| {
                 let Ok(o) = weak.read_with(cx, |v, _| v.list_options) else {
                     return menu;
@@ -319,7 +319,7 @@ impl Desktop {
     }
     fn filter_button(&self, cx: &Context<Self>) -> AnyElement {
         let weak = cx.weak_entity();
-        tool("filters", Glyph::ListFilter)
+        tool("filters", Glyph::ListFilter, cx)
             .dropdown_menu(move |mut menu, _, cx| {
                 let Ok((titles, archived, trashed, tags)) = weak.read_with(cx, |v, _| {
                     let f = &v.filters;
@@ -1009,7 +1009,7 @@ impl Desktop {
                         .label(tr("settings")),
                 )
                 .child(
-                    tool("lock", Glyph::Lock)
+                    tool("lock", Glyph::Lock, cx)
                         .on_click(cx.listener(|this, _, window, cx| this.lock(window, cx))),
                 ),
         )
@@ -1026,7 +1026,8 @@ impl Desktop {
     ) -> AnyElement {
         let active = self.folder == folder;
         let colors = cx.theme();
-        let hover = colors.sidebar_accent;
+        let tint = appearance::function_color(&glyph, cx);
+        let hover = tint.map_or(colors.sidebar_accent, |color| color.opacity(0.12));
         h_flex()
             .id(("folder", index))
             .test_support()
@@ -1060,11 +1061,15 @@ impl Desktop {
                     .text_color(colors.sidebar_accent_foreground)
                     .font_weight(FontWeight::SEMIBOLD)
             })
-            .child(Icon::new(glyph).size(px(16.)).text_color(if active {
-                colors.primary
-            } else {
-                colors.muted_foreground
-            }))
+            .child(
+                Icon::new(glyph)
+                    .size(px(16.))
+                    .text_color(tint.unwrap_or(if active {
+                        colors.primary
+                    } else {
+                        colors.muted_foreground
+                    })),
+            )
             .child(div().flex_1().truncate().child(folder.title(&self.folders)))
             .when_some(count, |row, count| {
                 row.child(
@@ -1104,7 +1109,7 @@ impl Desktop {
                                 .child(self.folder.title(&self.folders)),
                         )
                         .child(self.display_button(cx))
-                        .child(tool("new_note", Glyph::SquarePen).primary().on_click(
+                        .child(tool("new_note", Glyph::SquarePen, cx).primary().on_click(
                             cx.listener(|this, _, window, cx| this.new_note(window, cx)),
                         )),
                 )
@@ -1229,7 +1234,9 @@ impl Desktop {
                             .child(title),
                     )
                     .when(note.pinned, |row| {
-                        row.child(Icon::new(Glyph::Pin).xsmall().text_color(colors.primary))
+                        row.child(Icon::new(Glyph::Pin).xsmall().text_color(
+                            appearance::function_color(&Glyph::Pin, cx).unwrap_or(colors.primary),
+                        ))
                     })
                     .when(note.protected, |row| {
                         row.child(Icon::new(Glyph::Lock).xsmall())
@@ -1395,9 +1402,21 @@ impl Desktop {
                 ("checklist", "checklist", Glyph::ListChecks),
             ] {
                 toolbar = toolbar.child(
-                    tool(label, icon)
+                    tool(label, icon, cx)
                         .disabled(entry.read_only)
-                        .when(entry.format == value, |b| b.secondary())
+                        .when(
+                            entry.format == value,
+                            |b| match appearance::function_color(&icon, cx) {
+                                Some(color) => b.custom(
+                                    gpui_component::button::ButtonCustomVariant::new(cx)
+                                        .color(color)
+                                        .foreground(color)
+                                        .hover(color.opacity(0.25))
+                                        .active(color.opacity(0.3)),
+                                ),
+                                None => b.secondary(),
+                            },
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.update_entry(|e| e.format = value.to_owned(), cx) {
                                 this.preview = value == "checklist";
@@ -1411,12 +1430,13 @@ impl Desktop {
                 } else {
                     ("preview", Glyph::Eye)
                 };
-                toolbar = toolbar.child(tool(key, icon).on_click(cx.listener(|this, _, _, cx| {
-                    if this.flush(cx) {
-                        this.preview = !this.preview;
-                        cx.notify();
-                    }
-                })));
+                toolbar =
+                    toolbar.child(tool(key, icon, cx).on_click(cx.listener(|this, _, _, cx| {
+                        if this.flush(cx) {
+                            this.preview = !this.preview;
+                            cx.notify();
+                        }
+                    })));
             }
             toolbar = toolbar
                 .child(div().flex_1())
@@ -1444,6 +1464,7 @@ impl Desktop {
                         } else {
                             Glyph::Pin
                         },
+                        cx,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.update_entry(|e| e.pinned = !e.pinned, cx);
@@ -1461,16 +1482,19 @@ impl Desktop {
                         } else {
                             Glyph::Archive
                         },
+                        cx,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.update_entry(|e| e.archived = !e.archived, cx);
                     })),
                 )
-                .child(tool("move_to_trash", Glyph::Trash).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.update_entry(|e| e.trashed = true, cx);
-                    },
-                )));
+                .child(
+                    tool("move_to_trash", Glyph::Trash, cx).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.update_entry(|e| e.trashed = true, cx);
+                        },
+                    )),
+                );
         }
 
         let a = self.list_options.appearance;
@@ -1609,6 +1633,11 @@ impl Desktop {
             list = list.child(
                 Checkbox::new(("task", index))
                     .checked(checked)
+                    .when(checked, |item| {
+                        item.bg(appearance::function_color(&Glyph::ListChecks, cx)
+                            .unwrap_or(cx.theme().foreground)
+                            .opacity(0.12))
+                    })
                     .label(text.to_owned())
                     .disabled(draft.note.entry.trashed || draft.note.entry.read_only)
                     .on_change(cx.listener(move |this, checked, window, cx| {
@@ -1630,7 +1659,7 @@ impl Desktop {
                             .child(Input::new(&self.fields.name).aria_label(tr("add_task"))),
                     )
                     .child(
-                        tool("add_task", Glyph::Plus)
+                        tool("add_task", Glyph::Plus, cx)
                             .label(tr("add_task"))
                             .on_click(cx.listener(|this, _, window, cx| this.add_task(window, cx))),
                     ),
@@ -1909,6 +1938,7 @@ impl Desktop {
         let toggle = id.clone();
         let folder = Folder::Tag(tag.path.clone());
         let folded = self.collapsed.contains(&id);
+        let purple = appearance::function_color(&Glyph::Hash, cx).unwrap_or(cx.theme().foreground);
         let depth = tag.path.matches('/').count().min(6);
         h_flex()
             .id(("tree-tag", index))
@@ -1919,8 +1949,8 @@ impl Desktop {
             .rounded_md()
             .cursor_pointer()
             .flex_shrink_0()
-            .when(self.folder == folder, |r| r.bg(cx.theme().sidebar_accent))
-            .hover(|r| r.bg(cx.theme().sidebar_accent))
+            .when(self.folder == folder, |r| r.bg(purple.opacity(0.12)))
+            .hover(|r| r.bg(purple.opacity(0.12)))
             .when(branch, |r| {
                 r.child(
                     Button::new(("fold", index))
@@ -1941,7 +1971,9 @@ impl Desktop {
                         })),
                 )
             })
-            .when(!branch, |r| r.child(Icon::new(Glyph::Hash).small()))
+            .when(!branch, |r| {
+                r.child(Icon::new(Glyph::Hash).small().text_color(purple))
+            })
             .child(div().flex_1().truncate().child(tag.name.clone()))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.change_folder(folder.clone(), window, cx)
