@@ -908,17 +908,11 @@ impl Desktop {
                     *counts.entry(id).or_insert(0usize) += 1;
                 }
             }
-            let parents: HashSet<_> = self
-                .folders
-                .iter()
-                .filter_map(|f| f.parent.as_ref())
-                .collect();
             for (index, node) in self.folders.iter().enumerate() {
                 let folder = Folder::Directory(node.id.clone());
                 let count = counts.get(&node.id).copied().unwrap_or_default();
                 let weak = cx.weak_entity();
                 let id = node.id.clone();
-                let leaf = !parents.contains(&id);
                 list = list.child(
                     div()
                         .id(("folder-node", index))
@@ -931,9 +925,6 @@ impl Desktop {
                                 ("rename", Page::RenameFolder(id.clone())),
                                 ("delete", Page::DeleteFolder(id.clone())),
                             ] {
-                                if !leaf && key == "delete" {
-                                    continue;
-                                }
                                 let w = weak.clone();
                                 menu = menu.item(PopupMenuItem::new(tr(key)).on_click(
                                     move |_, window, cx| {

@@ -145,22 +145,24 @@ impl Vault {
         let mut guard = self.state()?;
         let room = guard.room()?;
         let mut next = room.catalog.clone();
+        let mut child_parent = None;
         if let TagChange::Delete(id) = &change {
-            ensure!(
-                !next.folders.values().any(|f| f.parent.as_ref() == Some(id)),
-                "invalid_data"
-            );
+            child_parent = next.folders.get(id).context("not_found")?.parent.clone();
             for row in next.rows.values_mut() {
                 if row.entry.folder_id.as_ref() == Some(id) {
                     row.entry.folder_id = None;
                 }
             }
         }
-        Self::edit_nodes(&mut next.folders, change)?;
+        Self::edit_nodes(&mut next.folders, change, child_parent)?;
         next.validate_folders()?;
         room.commit(self, next, None)
     }
-    fn edit_nodes(nodes: &mut BTreeMap<String, Tag>, change: TagChange) -> Result<()> {
+    fn edit_nodes(
+        nodes: &mut BTreeMap<String, Tag>,
+        change: TagChange,
+        child_parent: Option<String>,
+    ) -> Result<()> {
         let clean = |name: String| -> Result<String> {
             let name = name.trim();
             ensure!(!name.is_empty() && !name.contains('/'), "invalid_data");
@@ -191,7 +193,7 @@ impl Vault {
                 nodes.remove(&id).context("not_found")?;
                 for (child, t) in nodes.iter_mut() {
                     if t.parent.as_ref() == Some(&id) {
-                        t.parent = None;
+                        t.parent.clone_from(&child_parent);
                         touched.push(child.clone());
                     }
                 }
@@ -218,7 +220,7 @@ impl Vault {
                 row.tag_ids.retain(|v| v != id);
             }
         }
-        Self::edit_nodes(&mut next.tags, change)?;
+        Self::edit_nodes(&mut next.tags, change, None)?;
         let paths = Catalog::paths(&next.tags)?;
         for row in next.rows.values_mut() {
             row.entry.tags = row

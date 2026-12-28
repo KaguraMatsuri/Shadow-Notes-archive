@@ -1581,6 +1581,93 @@ mod tests {
         }
     }
     #[test]
+    fn deleting_folder_promotes_children_one_level_atomically() -> Result<()> {
+        let dir = tempdir()?;
+        let v = Vault::open(dir.path())?;
+        v.create("fixture", Tier::Low)?;
+        let create = |parent: Option<&String>, name: &str| -> Result<String> {
+            v.change_folder(TagChange::Create {
+                parent: parent.cloned(),
+                name: name.into(),
+            })?;
+            Ok(v.folders()?
+                .into_iter()
+                .find(|f| f.name == name && f.parent.as_ref() == parent)
+                .unwrap()
+                .id)
+        };
+        let root = create(None, "A")?;
+        let middle = create(Some(&root), "B")?;
+        let child = create(Some(&middle), "C")?;
+        let sibling = create(Some(&middle), "D")?;
+        let grandchild = create(Some(&child), "E")?;
+        let collision = create(Some(&root), "c")?;
+        let direct = v.save(&Note::default())?.entry.id;
+        let nested = v.save(&sample())?.entry.id;
+        for (id, folder) in [(&direct, &middle), (&nested, &grandchild)] {
+            v.change_notes(
+                &BTreeSet::from([id.clone()]),
+                &NoteAction::Folder(Some(folder.clone())),
+            )?;
+        }
+        assert_eq!(
+            v.change_folder(TagChange::Delete(middle.clone()))
+                .unwrap_err()
+                .to_string(),
+            "already_exists"
+        );
+        assert_eq!(
+            v.read(&direct, None)?.entry.folder_id.as_ref(),
+            Some(&middle)
+        );
+        assert_eq!(v.folders()?.len(), 6);
+        v.change_folder(TagChange::Delete(collision))?;
+        v.change_folder(TagChange::Delete(middle))?;
+        let backup = tempdir()?;
+        v.set_targets(Targets {
+            folders: vec![backup.path().into()],
+            webdav: None,
+        })?;
+        await_backups(&v, &[BackupState::Saved]);
+        let restored_dir = tempdir()?;
+        let restored = Vault::open(restored_dir.path())?;
+        restored.restore(backup.path(), "fixture")?;
+        assert_eq!(
+            restored
+                .folders()?
+                .iter()
+                .find(|f| f.id == grandchild)
+                .unwrap()
+                .path,
+            "A/C/E"
+        );
+        assert!(restored.read(&direct, None)?.entry.folder_id.is_none());
+        assert_eq!(
+            restored.read(&nested, None)?.entry.folder_id.as_ref(),
+            Some(&grandchild)
+        );
+        v.lock()?;
+        v.unlock("fixture")?;
+        let tree = v.folders()?;
+        assert_eq!(tree.len(), 4);
+        for id in [&child, &sibling] {
+            assert_eq!(
+                tree.iter().find(|f| &f.id == id).unwrap().parent.as_ref(),
+                Some(&root)
+            );
+        }
+        assert_eq!(
+            tree.iter().find(|f| f.id == grandchild).unwrap().path,
+            "A/C/E"
+        );
+        assert!(v.read(&direct, None)?.entry.folder_id.is_none());
+        assert_eq!(
+            v.read(&nested, None)?.entry.folder_id.as_ref(),
+            Some(&grandchild)
+        );
+        Ok(())
+    }
+    #[test]
     fn diary_survives_folder_changes_and_restore() -> Result<()> {
         let dir = tempdir()?;
         let backup = tempdir()?;
@@ -1634,6 +1721,9 @@ mod tests {
         let restored = Vault::open(dir.path().join("restored"))?;
         restored.restore(backup.path(), "fixture")?;
         assert_eq!(restored.folders()?[1].path, "2024/month");
+        let restored_root = restored.folders()?[0].id.clone();
+        restored.change_folder(TagChange::Delete(restored_root))?;
+        assert_eq!(restored.folders()?[0].path, "month");
         assert_eq!(restored.list()?[0].folder_id.as_ref(), Some(&child));
         assert!(restored.list()?[0].preview.is_empty());
         assert!(restored.set_created(&id, date + 60).is_err());
