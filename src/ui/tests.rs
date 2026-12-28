@@ -423,6 +423,13 @@ fn appearance_and_palette(cx: &mut TestAppContext) {
         for (mode, blue) in [(1, 0x086DD6), (2, 0x4CA3FF)] {
             super::appearance::set_theme(mode, window, cx);
             window.render_frame(cx);
+            use gpui_kit::component::ActiveTheme;
+            assert_eq!(cx.theme().radius, px(6.));
+            assert_eq!(cx.theme().input, cx.theme().border);
+            assert_eq!(
+                cx.theme().motion.duration_normal,
+                Duration::from_millis(200)
+            );
             assert_eq!(
                 super::appearance::function_color(&super::Glyph::FileCode, cx),
                 Some(gpui_kit::rgb(blue).into())

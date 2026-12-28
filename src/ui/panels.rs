@@ -344,7 +344,7 @@ impl Desktop {
             .w(px(width))
             .gap_4()
             .p_6()
-            .rounded_xl()
+            .rounded(theme.radius_lg)
             .bg(theme.background)
             .border_1()
             .border_color(theme.border)

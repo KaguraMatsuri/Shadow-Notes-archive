@@ -26,6 +26,17 @@ pub(super) fn set_theme(mode: u8, window: &mut Window, cx: &mut App) {
         2 => Theme::change(ThemeMode::Dark, Some(window), cx),
         _ => Theme::sync_system_appearance(Some(window), cx),
     }
+    let theme = Theme::global_mut(cx);
+    let border = if theme.is_dark() { 0x383838 } else { 0xE5E5E5 };
+    let ring = if theme.is_dark() { 0xA3A3A3 } else { 0x737373 };
+    theme.radius = px(6.);
+    theme.radius_lg = px(10.);
+    theme.border = rgb(border).into();
+    theme.input = theme.border;
+    theme.ring = rgb(ring).into();
+    theme.motion.duration_fast = Duration::from_millis(150);
+    theme.motion.duration_normal = Duration::from_millis(200);
+    theme.motion.distance_short = rems(0.25);
 }
 impl Desktop {
     fn save_appearance(
