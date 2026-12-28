@@ -26,6 +26,7 @@ hex = "0.4"
 icu_locale_core = "2"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 icu_plurals = "2"
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem1024"] }
 lz4_flex = { version = "1.0.1", default-features = false, features = ["std"] }
 mime_guess = "2"
 rand = "0.8"

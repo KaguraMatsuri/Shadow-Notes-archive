@@ -4,6 +4,24 @@ use super::*;
 use anyhow::Context;
 use std::path::Path;
 
+#[cfg(any(target_os = "macos", test))]
+mod compat;
+
+const WRAPPED: usize = 60;
+const MAX_HANDLE: usize = 8192;
+// Disjoint sizes keep previous native records readable without a public
+// format tag. Authenticate the padding and handle along with the envelope.
+const COMPAT_RECORD: usize = 3 * 4096 - WRAPPED;
+pub(crate) const COMPAT_FILE: u64 = (COMPAT_RECORD + WRAPPED) as u64;
+
+fn context(id: &str, record: &[u8]) -> String {
+    if record.len() == COMPAT_RECORD {
+        format!("shadow/3/device/{id}/{}", crate::store::digest(record))
+    } else {
+        format!("shadow/3/device/{id}")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceSecurity {
     Native,
@@ -22,6 +40,8 @@ pub(crate) struct System;
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn shadow_device_capability() -> i32;
+    fn shadow_protect_seed(seed: *const u8, record: *mut u8, capacity: usize) -> usize;
+    fn shadow_release_seed(record: *const u8, length: usize, seed: *mut u8) -> i32;
     fn shadow_mlkem1024_enroll(record: *mut u8, capacity: usize, secret: *mut u8) -> usize;
     fn shadow_mlkem1024_open(record: *const u8, length: usize, secret: *mut u8) -> i32;
 }
@@ -37,8 +57,12 @@ impl Device for System {
         }
     }
     fn enroll(&self) -> Result<(Vec<u8>, Key)> {
-        ensure!(self.security() == DeviceSecurity::Native, "unsupported");
-        let mut record = vec![0; 8192];
+        match self.security() {
+            DeviceSecurity::Compatible => return compat::enroll(compat::protect_seed),
+            DeviceSecurity::Unavailable => anyhow::bail!("unsupported"),
+            DeviceSecurity::Native => (),
+        }
+        let mut record = vec![0; MAX_HANDLE];
         let mut secret = Key::default();
         // SAFETY: synchronous bridge checks the record's capacity and writes
         // exactly 32 secret bytes on success. Neither pointer is retained.
@@ -50,7 +74,15 @@ impl Device for System {
         Ok((record, secret))
     }
     fn open(&self, record: &[u8]) -> Result<Key> {
-        ensure!(self.security() == DeviceSecurity::Native, "unsupported");
+        // Choose by the existing binding, even after an OS upgrade. Never
+        // retry a failed native operation through the compatibility provider.
+        let capability = self.security();
+        ensure!(capability != DeviceSecurity::Unavailable, "unsupported");
+        if record.len() == COMPAT_RECORD {
+            return compat::open(record, compat::release_seed);
+        }
+        ensure!(capability == DeviceSecurity::Native, "unsupported");
+        ensure!((1569..=MAX_HANDLE).contains(&record.len()), "invalid_data");
         let mut secret = Key::default();
         // SAFETY: immutable slice remains alive for this synchronous call;
         // the output buffer holds a full 256-bit shared secret.
@@ -76,8 +108,11 @@ impl Device for System {
 
 pub(crate) fn bind(dir: &Path, device: &dyn Device, id: &str, key: &Key) -> Result<()> {
     let (mut record, secret) = device.enroll()?;
-    ensure!(!record.is_empty() && record.len() <= 8192, "invalid_data");
-    let mut bytes = crypto::seal(&secret, &format!("shadow/3/device/{id}"), key.as_slice())?;
+    ensure!(
+        (1..=MAX_HANDLE).contains(&record.len()) || record.len() == COMPAT_RECORD,
+        "invalid_data"
+    );
+    let mut bytes = crypto::seal(&secret, &context(id, &record), key.as_slice())?;
     bytes.append(&mut record);
     crate::store::atomic(&dir.join(id), &bytes)
 }
@@ -86,17 +121,15 @@ pub(crate) fn release(dir: &Path, device: &dyn Device, id: &str) -> Result<Key> 
     let path = dir.join(id);
     let meta = path.symlink_metadata().context("authentication_failed")?;
     ensure!(
-        meta.is_file() && (61..=8192 + 60).contains(&meta.len()),
+        meta.is_file()
+            && ((61..=(MAX_HANDLE + WRAPPED) as u64).contains(&meta.len())
+                || meta.len() == COMPAT_FILE),
         "invalid_data"
     );
     let record = std::fs::read(path)?;
-    let (wrapped, handle) = record.split_at_checked(60).context("invalid_data")?;
+    let (wrapped, handle) = record.split_at_checked(WRAPPED).context("invalid_data")?;
     let secret = device.open(handle)?;
-    crypto::unkeyed_bytes(&crypto::open(
-        &secret,
-        &format!("shadow/3/device/{id}"),
-        wrapped,
-    )?)
+    crypto::unkeyed_bytes(&crypto::open(&secret, &context(id, handle), wrapped)?)
 }
 
 #[cfg(all(test, target_os = "macos"))]

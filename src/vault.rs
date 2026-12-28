@@ -225,6 +225,9 @@ impl Header {
 }
 #[derive(Serialize, Deserialize)]
 struct Head {
+    // V3 only. The whole Head is protected by Binding::encode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    privacy: Option<backup::Privacy>,
     header: Header,
     index: String,
 }
@@ -355,6 +358,7 @@ impl Room {
         stored.validate_locks()?;
         let index = STANDARD.encode(store::encode(&self.root, &context, stored)?);
         let head = Head {
+            privacy: self.binding.as_ref().and_then(|b| b.privacy.clone()),
             header: header.clone(),
             index,
         };
@@ -365,7 +369,10 @@ impl Room {
     }
     fn decrypt(bytes: &[u8], secret: Unlock<'_>) -> Result<Self> {
         let head: Head = serde_json::from_slice(bytes).context("invalid_data")?;
-        ensure!(matches!(head.header.version, 1 | 2), "unsupported");
+        ensure!(
+            matches!(head.header.version, 1 | 2) && head.privacy.is_none(),
+            "unsupported"
+        );
         Self::from_head(head, secret, None)
     }
     fn from_head(head: Head, secret: Unlock<'_>, binding: Option<Binding>) -> Result<Self> {
@@ -1580,6 +1587,7 @@ impl Vault {
             &self.dir,
             targets,
             backup::Snapshot {
+                privacy: room.binding.as_ref().and_then(|b| b.privacy.clone()),
                 v2: room.v2(),
                 head,
                 objects: room.catalog.objects(),
@@ -1599,6 +1607,9 @@ impl Vault {
         targets.validate(&self.dir)?;
         let mut guard = self.state()?;
         let room = guard.room()?;
+        if let Some(private) = room.binding.as_ref().and_then(|b| b.privacy.as_ref()) {
+            private.validate_targets(&targets, &self.dir)?;
+        }
         let bytes = store::encode(&room.root, "shadow/1/destinations", &targets)?;
         store::atomic(&self.dir.join("destinations.snc"), &bytes)?;
         room.targets = Some(targets);
@@ -1636,10 +1647,21 @@ impl Vault {
     fn restore_source(&self, mut source: backup::Source, secret: Unlock<'_>) -> Result<usize> {
         let mut guard = self.state()?;
         ensure!(!self.exists(), "already_exists");
-        let head = source.restore_head()?;
+        let mut head = match secret {
+            Unlock::Bound(..) => source.restore_bound_head()?,
+            _ => source.restore_head()?,
+        };
         let (mut room, device) = match secret {
             Unlock::Bound(password, recovery, device) => {
-                (Binding::recover(&head, password, recovery)?, Some(device))
+                let mut room = Binding::recover(&head, password, recovery)?;
+                // Only the local restored copy of a pre-release V3 snapshot
+                // needs the new backup capability. Keep source bytes intact.
+                let binding = room.binding.as_mut().context("invalid_data")?;
+                if binding.privacy.is_none() {
+                    binding.privacy = Some(backup::Privacy::new(recovery));
+                    head = room.bytes(&room.catalog, &room.header)?;
+                }
+                (room, Some(device))
             }
             _ => (Room::decrypt(&head, secret)?, None),
         };

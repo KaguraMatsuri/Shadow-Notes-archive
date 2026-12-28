@@ -8,6 +8,7 @@ const RECOVERY: &str = "shadow/3/recovery";
 const PREFIX: usize = 60;
 
 pub(super) struct Binding {
+    pub(super) privacy: Option<backup::Privacy>,
     key: Key,
     recovery: [u8; PREFIX],
 }
@@ -23,9 +24,11 @@ impl Binding {
         Ok(!dir.join(store::digest(prefix)).try_exists()?)
     }
     pub(super) fn new(recovery: &Key) -> Result<Self> {
+        let privacy = Some(backup::Privacy::new(recovery));
         let key = crypto::new_key();
         let recovery = crypto::seal(recovery, RECOVERY, key.as_slice())?;
         Ok(Self {
+            privacy,
             key,
             recovery: recovery.as_slice().try_into()?,
         })
@@ -48,11 +51,12 @@ impl Binding {
         Ok(buf)
     }
     fn decode(bytes: &[u8], password: &str, key: Key) -> Result<Room> {
-        let binding = Self {
+        let mut binding = Self {
+            privacy: None,
             key,
             recovery: bytes.get(..PREFIX).context("invalid_data")?.try_into()?,
         };
-        let head: Head = codec::padding::open(
+        let mut head: Head = codec::padding::open(
             &binding.key,
             &format!("shadow/3/head/{}", binding.id()),
             &bytes[PREFIX..],
@@ -62,6 +66,10 @@ impl Binding {
             head.header.version == 3 && head.header.recovery.is_none(),
             "invalid_data"
         );
+        if let Some(privacy) = head.privacy.take() {
+            privacy.folder()?;
+            binding.privacy = Some(privacy);
+        }
         Room::from_head(head, Unlock::Password(password), Some(binding))
     }
     pub(super) fn unlock(
@@ -99,7 +107,7 @@ impl Vault {
         recovery: &[u8; 32],
     ) -> Result<usize> {
         self.restore_source(
-            backup::Source::local(folder)?,
+            backup::Source::local_bound(folder, recovery)?,
             Unlock::Bound(password, &Zeroizing::new(*recovery), &device::System),
         )
     }
@@ -110,7 +118,7 @@ impl Vault {
         recovery: &[u8; 32],
     ) -> Result<usize> {
         self.restore_source(
-            backup::Source::remote(webdav)?,
+            backup::Source::remote_bound(webdav, recovery)?,
             Unlock::Bound(password, &Zeroizing::new(*recovery), &device::System),
         )
     }
@@ -125,7 +133,17 @@ pub struct CompatibilityWarning {
 impl CompatibilityWarning {
     fn for_device(dir: &Path, id: &str, profile: DeviceSecurity) -> Result<Option<Self>> {
         let record = dir.join(store::digest(format!("shadow/3/consent/{id}").as_bytes()));
-        if profile != DeviceSecurity::Compatible {
+        let key = dir.join(id);
+        let meta = key.symlink_metadata().context("authentication_failed")?;
+        ensure!(
+            meta.is_file() && meta.len() <= device::COMPAT_FILE,
+            "invalid_data"
+        );
+        // A system upgrade cannot turn an existing P-256 binding into a
+        // native ML-KEM key. Reconfirm if its hardware capability changes.
+        if profile == DeviceSecurity::Unavailable
+            || (profile == DeviceSecurity::Native && meta.len() != device::COMPAT_FILE)
+        {
             match fs::remove_file(&record) {
                 Ok(()) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -134,11 +152,13 @@ impl CompatibilityWarning {
             ensure!(profile == DeviceSecurity::Native, "unsupported");
             return Ok(None);
         }
-        let key = dir.join(id);
-        let meta = key.symlink_metadata().context("authentication_failed")?;
-        ensure!(meta.is_file() && meta.len() <= 8192 + 60, "invalid_data");
-        let proof =
-            store::digest(format!("shadow/3/compatible/{}", store::file_digest(&key)?).as_bytes());
+        let proof = store::digest(
+            format!(
+                "shadow/3/compatible/{profile:?}/{}",
+                store::file_digest(&key)?
+            )
+            .as_bytes(),
+        );
         let known = record
             .symlink_metadata()
             .is_ok_and(|m| m.is_file() && m.len() == 64)
@@ -245,6 +265,12 @@ mod tests {
         warn(Compatible)?.unwrap().acknowledge()?;
         assert!(warn(Unavailable).is_err());
         assert!(warn(Compatible)?.is_some());
+        fs::write(dir.path().join(&id), vec![1; device::COMPAT_FILE as usize])?;
+        warn(Compatible)?.unwrap().acknowledge()?;
+        assert!(warn(Compatible)?.is_none());
+        warn(Native)?.unwrap().acknowledge()?;
+        assert!(warn(Native)?.is_none());
+        assert!(warn(Compatible)?.is_some());
         Ok(())
     }
 
@@ -308,6 +334,55 @@ mod tests {
             assert!(Binding::recover(&data, "pass two", &recovery).is_err());
             data[i] ^= 1;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pre_release_v3_backup_restores_without_modifying_the_old_replica() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let original = Vault::open(tmp.path().join("src"))?;
+        let device = Fixture(crypto::new_key());
+        let recovery = original.create_on(&device, "fixture", Tier::Low)?;
+        let old = tmp.path().join("old").join("shadow-notes-v2");
+        fs::create_dir_all(&old)?;
+        let old_head = {
+            let mut state = original.state()?;
+            let room = state.room()?;
+            room.binding.as_mut().unwrap().privacy = None;
+            room.bytes(&room.catalog, &room.header)?
+        };
+        fs::write(old.join("current"), &old_head)?;
+        let restore = Vault::open(tmp.path().join("restored"))?;
+        let source = || backup::Source::local_bound(old.parent().unwrap(), &recovery);
+        let anonymous = old.parent().unwrap().join(store::digest(&recovery[..]));
+        fs::create_dir(&anonymous)?;
+        fs::write(anonymous.join("current"), b"damaged")?;
+        assert!(
+            restore
+                .restore_source(source()?, Unlock::Bound("fixture", &recovery, &device))
+                .is_err()
+        );
+        assert!(!restore.exists());
+        fs::remove_file(anonymous.join("current"))?;
+        fs::remove_dir(&anonymous)?;
+        restore.restore_source(source()?, Unlock::Bound("fixture", &recovery, &device))?;
+        let room = Binding::unlock(
+            &restore.dir,
+            &device,
+            &fs::read(restore.dir.join("current"))?,
+            "fixture",
+        )?;
+        assert_eq!(
+            room.binding
+                .as_ref()
+                .unwrap()
+                .privacy
+                .as_ref()
+                .unwrap()
+                .folder()?,
+            store::digest(&recovery[..])
+        );
+        assert_eq!(fs::read(old.join("current"))?, old_head);
         Ok(())
     }
 
@@ -394,7 +469,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let binding_id = v.state()?.room()?.binding.as_ref().unwrap().id();
-        let backup = cloud.path().join("shadow-notes-v2");
+        let backup = cloud.path().join(store::digest(&recovery[..]));
+        assert!(!cloud.path().join("shadow-notes-v2").exists());
         assert!(!backup.join(binding_id).exists());
         assert!(backup.join(&before.files[0]).exists());
         v.lock()?;
@@ -402,7 +478,7 @@ mod tests {
         let second = Fixture(crypto::new_key());
         let restore = |pw| {
             other.restore_source(
-                backup::Source::local(cloud.path())?,
+                backup::Source::local_bound(cloud.path(), &recovery)?,
                 Unlock::Bound(pw, &recovery, &second),
             )
         };

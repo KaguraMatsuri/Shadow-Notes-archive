@@ -53,3 +53,57 @@ public func openKey(_ record: UnsafePointer<UInt8>, _ length: Int,
         return 1
     } catch { return 0 }
 }
+
+// Older devices keep the P-256 private key inside the Secure Enclave.
+// CryptoKit HPKE wraps only the 64-byte ML-KEM seed. The Rust caller
+// clears its own buffers. No keychain item or exported private key is needed.
+private let seedInfo = Data("shadow/3/device/mlkem1024/seed".utf8)
+
+@_cdecl("shadow_protect_seed")
+public func protectSeed(_ seed: UnsafePointer<UInt8>, _ output: UnsafeMutablePointer<UInt8>,
+                        _ capacity: Int) -> Int {
+    guard SecureEnclave.isAvailable,
+          let access = SecAccessControlCreateWithFlags(nil,
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            [.privateKeyUsage, .userPresence], nil) else { return 0 }
+    let context = LAContext()
+    context.interactionNotAllowed = true
+    defer { context.invalidate() }
+    do {
+        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(
+            compactRepresentable: false, accessControl: access, authenticationContext: context)
+        var sender = try HPKE.Sender(recipientKey: key.publicKey,
+            ciphersuite: .P256_SHA256_AES_GCM_256, info: seedInfo)
+        let clear = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: seed),
+                         count: 64, deallocator: .none)
+        let sealed = try sender.seal(clear)
+        let handle = key.dataRepresentation
+        guard sender.encapsulatedKey.count == 65, sealed.count == 80, !handle.isEmpty,
+              145 + handle.count <= capacity else { return 0 }
+        sender.encapsulatedKey.copyBytes(to: output, count: 65)
+        sealed.copyBytes(to: output.advanced(by: 65), count: 80)
+        handle.copyBytes(to: output.advanced(by: 145), count: handle.count)
+        return 145 + handle.count
+    } catch { return 0 }
+}
+
+@_cdecl("shadow_release_seed")
+public func releaseSeed(_ record: UnsafePointer<UInt8>, _ length: Int,
+                        _ seed: UnsafeMutablePointer<UInt8>) -> Int32 {
+    guard SecureEnclave.isAvailable, length > 145 else { return 0 }
+    let context = LAContext()
+    defer { context.invalidate() }
+    do {
+        let handle = Data(bytes: record.advanced(by: 145), count: length - 145)
+        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(
+            dataRepresentation: handle, authenticationContext: context)
+        var recipient = try HPKE.Recipient(privateKey: key,
+            ciphersuite: .P256_SHA256_AES_GCM_256, info: seedInfo,
+            encapsulatedKey: Data(bytes: record, count: 65))
+        var clear = try recipient.open(Data(bytes: record.advanced(by: 65), count: 80))
+        defer { clear.resetBytes(in: clear.indices) }
+        guard clear.count == 64 else { return 0 }
+        clear.copyBytes(to: seed, count: 64)
+        return 1
+    } catch { return 0 }
+}

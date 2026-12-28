@@ -1,6 +1,9 @@
 //! Single-writer, one-way encrypted replicas. Each destination advances only
 //! after its blobs are present. A receipt records ownership before publication.
-use crate::store;
+use crate::{
+    crypto::{self, Key},
+    store,
+};
 use anyhow::{Context, Result, ensure};
 use reqwest::{
     Method, StatusCode, Url,
@@ -44,6 +47,9 @@ impl Drop for WebDav {
 }
 impl WebDav {
     fn base(&self, v2: bool) -> Result<Url> {
+        self.base_in(folder_name(v2))
+    }
+    fn base_in(&self, folder: &str) -> Result<Url> {
         let mut url = Url::parse(&self.url).context("invalid_target")?;
         ensure!(
             url.scheme() == "https"
@@ -61,7 +67,7 @@ impl WebDav {
             .ok()
             .context("invalid_target")?
             .pop_if_empty()
-            .push(folder_name(v2))
+            .push(folder)
             .push("");
         Ok(url)
     }
@@ -105,7 +111,36 @@ pub struct BackupStatus {
     pub target: String,
     pub state: BackupState,
 }
+// Only this capability goes to a V3 backup worker. The random recovery
+// secret, device handle, vault root and outer encryption key stay out of it.
+#[derive(Clone, Serialize, Deserialize, Zeroize)]
+#[zeroize(drop)]
+pub(crate) struct Privacy {
+    folder: String,
+    receipt: [u8; 32],
+}
+impl Privacy {
+    pub fn new(recovery: &[u8; 32]) -> Self {
+        Self {
+            folder: store::digest(recovery),
+            receipt: crypto::random(),
+        }
+    }
+    pub fn folder(&self) -> Result<&str> {
+        store::name(&self.folder, true)?;
+        Ok(&self.folder)
+    }
+    pub fn validate_targets(&self, targets: &Targets, dir: &Path) -> Result<()> {
+        let name = self.folder()?;
+        for base in &targets.folders {
+            ensure!(!dir.starts_with(base.join(name)), "invalid_target");
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Snapshot {
+    pub privacy: Option<Privacy>,
     pub v2: bool,
     pub head: Vec<u8>,
     pub objects: BTreeSet<String>,
@@ -124,19 +159,19 @@ impl Destination {
             Self::Remote(d) => d.url.clone(),
         }
     }
-    fn connect(&self, v2: bool) -> Result<Source> {
+    fn connect(&self, v2: bool, folder: &str) -> Result<Source> {
         match self {
             Self::Folder(path) => {
                 ensure!(
                     path.is_dir() && path.canonicalize()? == *path,
                     "invalid_target"
                 );
-                let dir = path.join(folder_name(v2));
+                let dir = path.join(folder);
                 store::private_directory(&dir)?;
                 Ok(Source::Local(dir, v2))
             }
             Self::Remote(d) => {
-                let source = Source::webdav(d, v2)?;
+                let source = Source::webdav(d, v2, folder)?;
                 if let Source::Remote(dav) = &source {
                     let res = dav.request(Method::from_bytes(b"MKCOL")?, "")?.send()?;
                     ensure!(
@@ -347,6 +382,20 @@ impl Source {
         let v2 = dir.join(store::head(true)).try_exists()?;
         Ok(Self::Local(dir, v2))
     }
+    pub fn local_bound(folder: &Path, recovery: &[u8; 32]) -> Result<Self> {
+        let dir = folder.join(store::digest(recovery));
+        if dir.try_exists()? {
+            ensure!(dir.symlink_metadata()?.is_dir(), "invalid_target");
+            return Ok(Self::Local(dir, true));
+        }
+        // Directly selected directories and pre-release V3 replicas used
+        // the old layout. Never retry a damaged anonymous snapshot as legacy.
+        if folder.join(store::head(true)).try_exists()? {
+            ensure!(folder.symlink_metadata()?.is_dir(), "invalid_target");
+            return Ok(Self::Local(folder.to_owned(), true));
+        }
+        Self::local(folder)
+    }
     pub fn v2(&self) -> bool {
         match self {
             Self::Local(_, v2) => *v2,
@@ -354,7 +403,22 @@ impl Source {
         }
     }
     pub fn remote(login: &WebDav) -> Result<Self> {
-        Self::webdav(login, true)
+        Self::webdav(login, true, FOLDER_V2)
+    }
+    pub fn remote_bound(login: &WebDav, recovery: &[u8; 32]) -> Result<Self> {
+        Self::webdav(login, true, &store::digest(recovery))
+    }
+    pub fn restore_bound_head(&mut self) -> Result<Vec<u8>> {
+        ensure!(self.v2(), "invalid_data");
+        if let Some(current) = self.current()? {
+            return Ok(current.head);
+        }
+        // Only an explicit WebDAV 404 permits trying the pre-release location.
+        let Self::Remote(dav) = self else {
+            anyhow::bail!("not_found")
+        };
+        dav.base = dav.login.base(true)?;
+        self.head()
     }
     pub fn restore_head(&mut self) -> Result<Vec<u8>> {
         if let Some(current) = self.current()? {
@@ -368,8 +432,8 @@ impl Source {
         dav.v2 = false;
         self.head()
     }
-    fn webdav(login: &WebDav, v2: bool) -> Result<Self> {
-        let base = login.base(v2)?;
+    fn webdav(login: &WebDav, v2: bool, folder: &str) -> Result<Self> {
+        let base = login.base_in(folder)?;
         let client = Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
@@ -500,10 +564,26 @@ struct Receipt {
 }
 
 fn push(dir: &Path, target: &Destination, s: &Snapshot) -> Result<()> {
-    let receipt = dir.join(format!(
-        "{}.ack",
-        store::digest(format!("{}/{}", s.id, target.name()).as_bytes())
-    ));
+    let folder = match &s.privacy {
+        Some(private) => private.folder()?,
+        None => folder_name(s.v2),
+    };
+    let owner = store::digest(format!("{}/{}", s.id, target.name()).as_bytes());
+    let context = format!("shadow/3/receipt/{folder}/{owner}");
+    let name = if s.privacy.is_some() {
+        store::digest(context.as_bytes())
+    } else {
+        owner
+    };
+    let receipt = dir.join(format!("{name}.ack"));
+    let key = s.privacy.as_ref().map(|private| Key::new(private.receipt));
+    let persist = |ack: &Receipt| -> Result<()> {
+        let bytes = match &key {
+            Some(k) => store::encode(k, &context, ack)?,
+            None => serde_json::to_vec(ack)?,
+        };
+        store::atomic(&receipt, &bytes)
+    };
     let lease = File::options()
         .read(true)
         .write(true)
@@ -512,12 +592,20 @@ fn push(dir: &Path, target: &Destination, s: &Snapshot) -> Result<()> {
         .open(receipt.with_extension("lease"))?;
     lease.try_lock().context("busy")?;
     let mut ack: Receipt = if receipt.try_exists()? {
-        serde_json::from_slice(&fs::read(&receipt)?)?
+        ensure!(receipt.symlink_metadata()?.is_file(), "invalid_data");
+        let data = fs::read(&receipt)?;
+        match &key {
+            Some(k) => store::decode(k, &context, &data)?,
+            None => serde_json::from_slice(&data)?,
+        }
     } else {
         Receipt::default()
     };
     ensure!(ack.revision <= s.revision, "conflict");
-    let dest = target.connect(s.v2)?;
+    if let Destination::Folder(base) = target {
+        ensure!(!dir.starts_with(base.join(folder)), "invalid_target");
+    }
+    let dest = target.connect(s.v2, folder)?;
     let current = dest.current()?;
     let expected = store::digest(&s.head);
     let actual = current.as_ref().map(|p| store::digest(&p.head));
@@ -572,7 +660,7 @@ fn push(dir: &Path, target: &Destination, s: &Snapshot) -> Result<()> {
     // the next unlock accepts either pointer, but never a foreign writer.
     ack.owned.extend(s.objects.iter().cloned());
     ack.pending = Some(expected.clone());
-    store::atomic(&receipt, &serde_json::to_vec(&ack)?)?;
+    persist(&ack)?;
     if actual.as_deref() != Some(&expected) {
         dest.commit(current.as_ref(), &s.head)?;
     }
@@ -583,13 +671,102 @@ fn push(dir: &Path, target: &Destination, s: &Snapshot) -> Result<()> {
     ack.revision = s.revision;
     ack.pending = None;
     ack.owned.clone_from(&s.objects);
-    store::atomic(&receipt, &serde_json::to_vec(&ack)?)?;
+    persist(&ack)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_receipts_are_bound_to_one_destination_and_checked_before_publish() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = tempfile::tempdir()?;
+        let b = tempfile::tempdir()?;
+        let first = Destination::Folder(a.path().canonicalize()?);
+        let second = Destination::Folder(b.path().canonicalize()?);
+        let recovery = crypto::new_key();
+        let private = Privacy::new(&recovery);
+        let folder = private.folder()?.to_owned();
+        let hash = store::digest(b"sample");
+        fs::write(dir.path().join(&hash), b"sample")?;
+        let mut snapshot = Snapshot {
+            privacy: Some(private),
+            v2: true,
+            head: b"first".to_vec(),
+            objects: BTreeSet::from([hash.clone()]),
+            id: Uuid::new_v4(),
+            revision: 1,
+        };
+        let receipts = || -> Result<Vec<PathBuf>> {
+            let mut entries = vec![];
+            for entry in fs::read_dir(dir.path())? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|ext| ext == "ack") {
+                    entries.push(path)
+                }
+            }
+            Ok(entries)
+        };
+        push(dir.path(), &first, &snapshot)?;
+        let paths = receipts()?;
+        assert_eq!(paths.len(), 1);
+        let path = &paths[0];
+        let original = fs::read(path)?;
+        assert!(serde_json::from_slice::<Receipt>(&original).is_err());
+        assert!(!original.windows(hash.len()).any(|w| w == hash.as_bytes()));
+        push(dir.path(), &second, &snapshot)?;
+        let another = receipts()?.into_iter().find(|other| other != path).unwrap();
+        let mut corrupt = original.clone();
+        corrupt[0] ^= 1;
+        snapshot.head = b"next".to_vec();
+        snapshot.objects.clear();
+        snapshot.revision += 1;
+        let root = a.path().join(&folder);
+        for data in [
+            fs::read(another)?,
+            corrupt,
+            serde_json::to_vec(&Receipt::default())?,
+        ] {
+            fs::write(path, data)?;
+            assert!(push(dir.path(), &first, &snapshot).is_err());
+            assert_eq!(fs::read(root.join("current"))?, b"first");
+            assert!(root.join(&hash).exists());
+        }
+        fs::write(path, original)?;
+        push(dir.path(), &first, &snapshot)?;
+        assert_eq!(fs::read(root.join("current"))?, b"next");
+        assert!(!root.join(&hash).exists());
+        assert!(b.path().join(&folder).join(hash).exists());
+        assert_eq!(Source::local_bound(&root, &recovery)?.head()?, b"next");
+        assert_eq!(Source::local_bound(a.path(), &recovery)?.head()?, b"next");
+        assert!(
+            Source::local_bound(a.path(), &crypto::new_key())?
+                .restore_bound_head()
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn private_replica_never_uses_an_invalid_or_overlapping_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().canonicalize()?;
+        let target = Targets {
+            folders: vec![base.clone()],
+            webdav: None,
+        };
+        let mut private = Privacy::new(&crypto::new_key());
+        assert!(
+            private
+                .validate_targets(&target, &base.join(private.folder()?).join("nested"))
+                .is_err()
+        );
+        private.folder = "../outside".into();
+        assert!(private.folder().is_err());
+        Ok(())
+    }
 
     #[test]
     fn webdav_requires_https_and_an_unambiguous_base() {
@@ -605,6 +782,19 @@ mod tests {
         assert_eq!(
             config.base(true).unwrap().as_str(),
             "https://cloud.example/path%20name/shadow-notes-v2/"
+        );
+        let recovery = crypto::new_key();
+        let private = Privacy::new(&recovery);
+        let Source::Remote(dav) = Source::remote_bound(&config, &recovery).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(dav.base, config.base_in(private.folder().unwrap()).unwrap());
+        assert_eq!(
+            dav.base.as_str(),
+            format!(
+                "https://cloud.example/path%20name/{}/",
+                store::digest(&recovery[..])
+            )
         );
         for url in [
             "http://cloud.example/path",
