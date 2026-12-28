@@ -1645,3 +1645,42 @@ fn compatibility_warning_is_modal_and_requires_explicit_ok(cx: &mut TestAppConte
         .unwrap();
     }
 }
+
+#[gpui_kit::test]
+fn storage_move_requires_confirmation(cx: &mut TestAppContext) {
+    let (local, handle, view) = motion_window(cx);
+    let dest = tempfile::tempdir().unwrap();
+    for button in ["cancel", "ok"] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.go(Page::Backups, window, cx);
+                v.confirm_storage(dest.path().to_owned(), window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(local.path().join("current").exists());
+            window.click(button, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let v = view.read(cx);
+            assert!(v.failure.is_none() && !v.busy);
+            assert_eq!(local.path().join("current").exists(), button == "cancel");
+            assert_eq!(
+                v.vault
+                    .storage_path()
+                    .starts_with(dest.path().canonicalize().unwrap()),
+                button == "ok"
+            );
+            v.vault.verify().unwrap();
+        })
+        .unwrap();
+    }
+}

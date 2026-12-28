@@ -9,6 +9,22 @@ pub(super) fn warn_compatible(
     cx: &mut App,
     proceed: impl FnOnce(&mut Window, &mut App) + 'static,
 ) {
+    confirm_action(
+        window,
+        cx,
+        tr("security"),
+        tr("lower_device_security"),
+        proceed,
+    )
+}
+
+fn confirm_action(
+    window: &mut Window,
+    cx: &mut App,
+    title: String,
+    description: String,
+    proceed: impl FnOnce(&mut Window, &mut App) + 'static,
+) {
     use std::{cell::RefCell, rc::Rc};
     if window.has_active_dialog(cx) {
         return;
@@ -18,8 +34,8 @@ pub(super) fn warn_compatible(
         let proceed = proceed.clone();
         alert
             .confirm()
-            .title(tr("security"))
-            .description(tr("lower_device_security"))
+            .title(title.clone())
+            .description(description.clone())
             .on_ok(move |_, window, cx| {
                 if let Some(job) = proceed.borrow_mut().take() {
                     job(window, cx)
@@ -403,22 +419,7 @@ impl Desktop {
                     },
                 );
             }
-            Page::UnlockFolder(id) => {
-                let password = self.fields.value(cx);
-                let target = id.clone();
-                self.work(
-                    window,
-                    cx,
-                    "unlock_failed",
-                    move |v| v.unlock_folder(&id, &password),
-                    move |this, _, window, cx| {
-                        this.reset_folder_scope(window, cx);
-                        this.folder = Folder::Directory(target);
-                        this.go(Page::Library, window, cx);
-                        this.refresh(cx);
-                    },
-                );
-            }
+            Page::UnlockFolder(id) => self.open_folder(id, false, window, cx),
             Page::FolderPassword(_)
             | Page::MasterPassword
             | Page::AttachmentPassword(_)
@@ -628,6 +629,68 @@ impl Desktop {
         }
     }
 
+    pub(super) fn open_folder(
+        &mut self,
+        id: String,
+        touch: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let password = (!touch).then(|| self.fields.value(cx));
+        let target = id.clone();
+        self.work(
+            window,
+            cx,
+            if touch {
+                "touch_failed"
+            } else {
+                "unlock_failed"
+            },
+            move |v| {
+                #[cfg(target_os = "macos")]
+                if touch {
+                    return v.unlock_folder_touch(&id);
+                }
+                v.unlock_folder(&id, password.as_deref().map_or("", String::as_str))
+            },
+            move |this, _, window, cx| {
+                this.reset_folder_scope(window, cx);
+                this.folder = Folder::Directory(target);
+                this.go(Page::Library, window, cx);
+                this.refresh(cx);
+            },
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn toggle_folder_touch(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Page::FolderPassword(id) = self.page.clone() else {
+            return;
+        };
+        let password = Zeroizing::new(self.fields.old.read(cx).value().to_string());
+        if password.is_empty() {
+            self.problem("password_required", cx);
+            return;
+        }
+        self.work(
+            window,
+            cx,
+            "touch_failed",
+            move |v| v.set_folder_touch(&id, &password, enabled),
+            move |this, _, window, cx| {
+                this.folder_touch = enabled;
+                this.fields
+                    .old
+                    .update(cx, |field, cx| field.set_value("", window, cx));
+            },
+        );
+    }
+
     pub(super) fn protect(&mut self, remove: bool, window: &mut Window, cx: &mut Context<Self>) {
         let tier = self.tier;
         let old = Zeroizing::new(self.fields.old.read(cx).value().to_string());
@@ -801,6 +864,45 @@ impl Desktop {
         }
     }
 
+    pub(super) fn confirm_storage(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page != Page::Backups {
+            return;
+        }
+        let desktop = cx.weak_entity();
+        confirm_action(
+            window,
+            cx,
+            tr("storage_location"),
+            format!("{}\n{}", tr("move_confirm"), path.display()),
+            move |window, cx| {
+                let _ = desktop.update(cx, |this, cx| {
+                    if this.busy || this.page != Page::Backups || !this.flush(cx) {
+                        return;
+                    }
+                    this.moving_storage = true;
+                    this.work(
+                        window,
+                        cx,
+                        "move_failed",
+                        move |v| {
+                            v.relocate(&path)
+                                .map_err(|err| match err.to_string().as_str() {
+                                    "storage_error" | "storage_offline" => err,
+                                    _ => err.context("move_failed"),
+                                })
+                        },
+                        |this, _, _, cx| this.watch_backups(cx),
+                    );
+                });
+            },
+        );
+    }
+
     pub(super) fn pick(&mut self, task: Picker, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -833,20 +935,7 @@ impl Desktop {
                     Picker::AddFile => this.go(Page::AddAttachment(path), window, cx),
                     Picker::ImportFile | Picker::Restore => this.transfer.source = Some(path),
                     Picker::ImportDirectory => this.transfer.attachments = Some(path),
-                    Picker::BackupFolder => this.work(
-                        window,
-                        cx,
-                        "error_backup",
-                        move |v| {
-                            let mut targets = v.targets()?;
-                            if !targets.folders.contains(&path) {
-                                targets.folders.push(path);
-                                v.set_targets(targets)?;
-                            }
-                            Ok(())
-                        },
-                        |this, _, _, cx| this.watch_backups(cx),
-                    ),
+                    Picker::BackupFolder => this.confirm_storage(path, window, cx),
                     Picker::Export(file) => {
                         let Some(id) = this.active_id() else {
                             return;

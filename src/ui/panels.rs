@@ -243,6 +243,18 @@ impl Desktop {
                     );
                 }
                 if matches!(self.page, Page::UnlockFolder(_)) {
+                    #[cfg(target_os = "macos")]
+                    if self.folder_touch {
+                        let target = id.clone();
+                        panel = panel.child(
+                            Button::new("folder-touch-open")
+                                .label(tr("touch_open"))
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_folder(target.clone(), true, window, cx)
+                                })),
+                        );
+                    }
                     panel
                         .child(self.field("password", &self.fields.password, true, cx))
                         .child(self.confirm("unlock", cx))
@@ -610,6 +622,22 @@ impl Desktop {
             .when(protected, |view| {
                 view.child(self.field("current_password", &self.fields.old, true, cx))
             })
+            .when(
+                protected && matches!(self.page, Page::FolderPassword(_)),
+                |view| {
+                    #[cfg(target_os = "macos")]
+                    let view = view.child(
+                        Checkbox::new("folder-touch")
+                            .label(tr("touch_enable"))
+                            .checked(self.folder_touch)
+                            .disabled(self.busy)
+                            .on_change(cx.listener(|this, checked, window, cx| {
+                                this.toggle_folder_touch(*checked, window, cx)
+                            })),
+                    );
+                    view
+                },
+            )
             .child(self.new_password("new_password", cx))
             .child(hint(tr("password_no_recovery"), cx))
             .child(self.confirm(
@@ -764,7 +792,14 @@ impl Desktop {
     }
 
     fn backup_panel(&self, cx: &Context<Self>) -> Div {
-        let mut panel = v_flex().gap_3().child(hint(tr("backup_folder_hint"), cx));
+        if self.moving_storage {
+            return v_flex().child(tr("move_progress"));
+        }
+        let mut panel = v_flex()
+            .gap_3()
+            .child(tr("storage_location"))
+            .child(hint(self.vault.storage_path().display().to_string(), cx))
+            .child(hint(tr("backup_folder_hint"), cx));
         let Ok(targets) = self.vault.targets() else {
             return panel.child(tr("error_backup"));
         };
@@ -825,7 +860,7 @@ impl Desktop {
                     .flex_wrap()
                     .child(
                         Button::new("choose-backup")
-                            .label(tr("add_folder"))
+                            .label(tr("choose_folder"))
                             .icon(Glyph::FolderPlus)
                             .disabled(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| {

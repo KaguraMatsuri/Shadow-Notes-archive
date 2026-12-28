@@ -208,6 +208,8 @@ struct Desktop {
     page: Page,
     trash_plan: Option<shadow_notes::TrashPlan>,
     busy: bool,
+    moving_storage: bool,
+    folder_touch: bool,
     failure: Option<String>,
     notice: Option<String>,
     preference: String,
@@ -285,6 +287,8 @@ impl Desktop {
             page: Page::Auth,
             trash_plan: None,
             busy: false,
+            moving_storage: false,
+            folder_touch: false,
             failure: None,
             notice: None,
             preference,
@@ -474,6 +478,12 @@ impl Desktop {
         self.note_entered = None;
         self.list_motion = None;
         self.trash_plan = None;
+        self.folder_touch = match &page {
+            Page::FolderPassword(id) | Page::UnlockFolder(id) => {
+                self.vault.folder_touch_enabled(id)
+            }
+            _ => false,
+        };
         self.page = page;
         self.focus.focus(window, cx);
         match &self.page {
@@ -605,6 +615,7 @@ impl Desktop {
             let outcome = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.busy = false;
+                this.moving_storage = false;
                 if let Some(focus) = this.paste_focus.take() {
                     focus.focus(window, cx);
                 }
@@ -634,6 +645,8 @@ impl Desktop {
             "locked"
             | "invalid_password"
             | "password_required"
+            | "storage_offline"
+            | "touch_failed"
             | "authentication_failed"
             | "invalid_data"
             | "already_exists"
