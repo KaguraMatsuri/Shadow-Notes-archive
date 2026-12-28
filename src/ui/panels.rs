@@ -109,6 +109,13 @@ impl Desktop {
     fn title(&self) -> String {
         let key = match &self.page {
             Page::Auth => return NAME.to_string(),
+            Page::Migration(p) => {
+                if p.attachment.is_some() {
+                    "unlock_attachment"
+                } else {
+                    "unlock_note"
+                }
+            }
             Page::Settings => "settings",
             Page::Appearance => "appearance",
             Page::Shortcuts => "shortcuts",
@@ -167,6 +174,23 @@ impl Desktop {
                         .child(self.confirm("save", cx)),
                 ),
             Page::Auth => self.login(cx),
+            Page::Migration(p) => v_flex()
+                .gap_4()
+                .child(div().truncate().child(p.title.clone()))
+                .when_some(p.attachment.clone(), |v, name| {
+                    v.child(div().truncate().child(name))
+                })
+                .child(self.field(
+                    if p.attachment.is_some() {
+                        "attachment_password"
+                    } else {
+                        "note_password"
+                    },
+                    &self.fields.password,
+                    true,
+                    cx,
+                ))
+                .child(self.confirm("unlock", cx)),
             Page::Appearance => self.appearance(cx),
             Page::Shortcuts => self.shortcuts(),
             Page::Language => self.languages(cx),

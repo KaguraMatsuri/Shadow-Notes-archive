@@ -124,6 +124,18 @@ pub(crate) fn write_attachment(
     file.persist(path(root, &id)?)?;
     Ok(id)
 }
+pub(crate) fn legacy_block(
+    input: &mut File,
+    size: u64,
+    offset: u64,
+    key: &Key,
+    context: &str,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let n = (size - offset).min(CHUNK as u64) as usize;
+    let mut data = vec![0; n + 28];
+    input.read_exact(&mut data)?;
+    crypto::open(key, &format!("{context}/{size}/{offset}"), &data)
+}
 pub(crate) fn export_attachment(
     source: &Path,
     dest: &Path,
@@ -136,18 +148,15 @@ pub(crate) fn export_attachment(
     ensure!(!dest.try_exists()?, "already_exists");
     let mut out = NamedTempFile::new_in(dest.parent().ok_or_else(|| anyhow!("invalid_target"))?)?;
     let mut offset = 0;
-    let mut data = vec![0; CHUNK + 28];
     loop {
-        let n = (size - offset).min(CHUNK as u64) as usize;
-        input.read_exact(&mut data[..n + 28])?;
-        let part = crypto::open(key, &format!("{context}/{size}/{offset}"), &data[..n + 28])?;
+        let part = legacy_block(&mut input, size, offset, key, context)?;
         out.write_all(&part)?;
-        offset += n as u64;
+        offset += part.len() as u64;
         if offset == size {
             break;
         }
     }
-    ensure!(input.read(&mut data[..1])? == 0, "invalid_data");
+    ensure!(input.read(&mut [0; 1])? == 0, "invalid_data");
     out.as_file().sync_all()?;
     out.persist_noclobber(dest)?;
     Ok(())

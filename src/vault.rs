@@ -21,10 +21,12 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 #[path = "codec/mod.rs"]
 mod codec;
+mod migration;
 mod tags;
 #[cfg(test)]
 use crate::store::HEAD;
 pub use codec::ExportedNote;
+pub use migration::MigrationPrompt;
 pub use tags::{TagChange, TagInfo};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -593,6 +595,7 @@ enum State {
     #[default]
     Cold,
     Active(Box<Room>),
+    Migrating(Box<migration::Migration>),
     Locked(auth::Ticket),
 }
 impl State {
@@ -705,16 +708,18 @@ impl Vault {
         *guard = State::Active(Box::new(room));
         Ok(())
     }
+    // Device configuration never accompanies a vault into a backup.
+    fn load_targets(&self, root: &Key) -> Option<Targets> {
+        match fs::read(self.dir.join("destinations.snc")) {
+            Ok(bytes) => store::decode(root, "shadow/1/destinations", &bytes).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Targets::default()),
+            Err(_) => None,
+        }
+    }
     fn activate(&self, guard: &mut State, secret: Unlock<'_>, full: bool) -> Result<()> {
         let bytes = fs::read(self.head_path()?)?;
         let mut room = Room::decrypt(&bytes, secret)?;
-        // Device configuration never accompanies a vault into a backup.
-        let config = self.dir.join("destinations.snc");
-        room.targets = match fs::read(config) {
-            Ok(bytes) => store::decode(&room.root, "shadow/1/destinations", &bytes).ok(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Targets::default()),
-            Err(_) => None,
-        };
+        room.targets = self.load_targets(&room.root);
         if full {
             room.preload(&self.dir)?;
         }
@@ -1734,6 +1739,59 @@ mod tests {
         restored.change_folder(TagChange::Delete(child))?;
         assert!(restored.list()?[0].folder_id.is_none());
         assert_eq!(restored.read(&id, None)?.entry.tags, n.entry.tags);
+        Ok(())
+    }
+    #[test]
+    fn desktop_migration_separates_replicas_and_preserves_metadata() -> Result<()> {
+        let tmp = tempdir()?;
+        let cloud = tempdir()?;
+        let path = tmp.path().join("vault");
+        let v = init(&path);
+        v.change_folder(TagChange::Create {
+            parent: None,
+            name: "Diary".into(),
+        })?;
+        let mut n = sample();
+        n.entry.folder_id = Some(v.folders()?[0].id.clone());
+        n.remarks = "remarks".into();
+        let id = v.save(&n)?.entry.id;
+        let before = v.set_created(&id, 1577836800)?;
+        let targets = Targets {
+            folders: vec![cloud.path().canonicalize()?],
+            webdav: None,
+        };
+        v.set_targets(targets.clone())?;
+        await_backups(&v, &[BackupState::Saved]);
+        let old = cloud.path().join("shadow-notes-v1/current.snh");
+        let header = fs::read(&old)?;
+        let new_target = cloud.path().join("shadow-notes-v2");
+        fs::create_dir(&new_target)?;
+        let unrelated = new_target.join(&v.state()?.room()?.catalog.rows[&id].body);
+        fs::write(&unrelated, b"unrelated")?;
+        drop(v);
+        let v = Vault::open(&path)?;
+        assert!(v.unlock_desktop("temporary test passphrase")?.is_none());
+        assert_eq!(v.targets()?.folders, targets.folders);
+        assert!(v.targets()?.webdav == targets.webdav);
+        assert!(!v.cached(&id));
+        assert_eq!(v.list()?[0].preview, "remarks");
+        assert!(v.read(&id, None)?.entry == before.entry);
+        await_backups(&v, &[BackupState::Saved]);
+        assert_eq!(fs::read(old)?, header);
+        assert_eq!(fs::read(unrelated)?, b"unrelated");
+        for folder in [
+            cloud.path().join("shadow-notes-v1"),
+            cloud.path().join("shadow-notes-v2"),
+        ] {
+            let restored = tempdir()?;
+            let copy = Vault::open(restored.path())?;
+            assert_eq!(copy.restore(&folder, "temporary test passphrase")?, 0);
+            let loaded = copy.read(&id, None)?;
+            assert!(loaded.entry == before.entry);
+            assert_eq!(loaded.remarks, n.remarks);
+            assert_eq!(loaded.body, n.body);
+            assert_eq!(copy.folders()?[0].name, "Diary");
+        }
         Ok(())
     }
     fn simulated_system_success(v: &Vault) -> Result<()> {

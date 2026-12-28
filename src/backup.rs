@@ -528,6 +528,11 @@ fn push(dir: &Path, target: &Destination, s: &Snapshot) -> Result<()> {
             || actual.as_deref() == Some(&expected),
         "conflict"
     );
+    // A V1 receipt names objects in a different directory. Without a V2 head
+    // there is no evidence that any existing V2 object belongs to this writer.
+    if s.v2 && actual.is_none() {
+        ack.owned.clear();
+    }
     if actual.is_some() && actual == ack.pending {
         ack.current = actual.clone();
     }

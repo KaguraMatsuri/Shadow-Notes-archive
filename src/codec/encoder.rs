@@ -11,13 +11,12 @@ pub(in crate::vault) struct Input<'a> {
 
 // Hash during write. Reusing a protected attachment requires neither its
 // password nor any plaintext, and a corrupted block cannot be carried forward.
-struct Encoder<'a> {
-    id: &'a str,
+struct Encoder {
     out: NamedTempFile,
     hash: Sha256,
     offset: u64,
 }
-impl Encoder<'_> {
+impl Encoder {
     fn emit(&mut self, bytes: &[u8]) -> Result<()> {
         self.out.write_all(bytes)?;
         self.hash.update(bytes);
@@ -29,7 +28,7 @@ impl Encoder<'_> {
     }
     fn stream(
         &mut self,
-        resource: &str,
+        identity: (&str, &str),
         mime: String,
         size: u64,
         key: &Key,
@@ -44,7 +43,7 @@ impl Encoder<'_> {
             let packed = compression::pack(&buf[..n]);
             let lz4 = packed.is_some();
             let payload = packed.as_ref().map_or(&buf[..n], |v| v.as_slice());
-            let aad = context(self.id, resource, size, blocks.len(), lz4);
+            let aad = context(identity.0, identity.1, size, blocks.len(), lz4);
             let cipher = crypto::seal(key, &aad, payload)?;
             blocks.push(Block {
                 offset: self.offset,
@@ -104,7 +103,6 @@ pub(in crate::vault) fn write_from(
         .checked_add(1)
         .context("too_large")?;
     let mut encoder = Encoder {
-        id,
         out: NamedTempFile::new_in(dir)?,
         hash: Sha256::new(),
         offset: 0,
@@ -126,7 +124,7 @@ pub(in crate::vault) fn write_from(
             note_key: Envelope::new(key, &body_context(id), None, Tier::default(), &content)?,
         },
         note: encoder.stream(
-            "note",
+            (id, "note"),
             "text/plain; charset=utf-8".into(),
             body.len() as u64,
             &content,
@@ -145,7 +143,13 @@ pub(in crate::vault) fn write_from(
                     .first_or_octet_stream()
                     .to_string()
             });
-            encoder.stream(&info.id, mime, info.size, &source.key, &mut source.reader)?
+            encoder.stream(
+                (part.owner(id), &info.id),
+                mime,
+                info.size,
+                &source.key,
+                &mut source.reader,
+            )?
         } else {
             encoder.retain(source.or(prior.as_ref()).context("invalid_data")?, &info.id)?
         };

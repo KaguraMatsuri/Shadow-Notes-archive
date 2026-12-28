@@ -135,6 +135,7 @@ pub fn run() -> Result<()> {
 #[derive(Clone, PartialEq, Eq)]
 enum Page {
     Auth,
+    Migration(shadow_notes::MigrationPrompt),
     Library,
     Settings,
     Language,
@@ -401,6 +402,7 @@ impl Desktop {
         self.focus.focus(window, cx);
         match &self.page {
             Page::Auth
+            | Page::Migration(_)
             | Page::Duplicate(_)
             | Page::UnlockCopy(_)
             | Page::UnlockNote(_)
@@ -463,6 +465,13 @@ impl Desktop {
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let page = match self.page {
+            Page::Migration(_) => {
+                if self.busy {
+                    return;
+                }
+                self.vault.cancel_upgrade();
+                Page::Auth
+            }
             Page::Language if !self.unlocked => Page::Auth,
             Page::Appearance
             | Page::Language
@@ -506,7 +515,17 @@ impl Desktop {
                 this.busy = false;
                 match outcome {
                     Ok(value) => done(this, value, window, cx),
-                    Err(error) => this.fail(error, failure, cx),
+                    Err(error) => {
+                        if matches!(this.page, Page::Migration(_))
+                            && !matches!(
+                                error.to_string().as_str(),
+                                "invalid_password" | "password_required"
+                            )
+                        {
+                            this.go(Page::Auth, window, cx);
+                        }
+                        this.fail(error, failure, cx);
+                    }
                 }
                 cx.notify();
             });

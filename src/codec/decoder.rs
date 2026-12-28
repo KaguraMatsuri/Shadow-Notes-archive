@@ -64,6 +64,26 @@ impl Reader {
         })
     }
 
+    pub(in crate::vault) fn created(&self) -> i64 {
+        self.main.data.created
+    }
+    pub(in crate::vault) fn verify_attachment(
+        &self,
+        id: &str,
+        part: &Part,
+        key: &Key,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        let stream = self.main.stream(&part.info.id)?;
+        self.decode(
+            (part.owner(id), &part.info.id),
+            stream,
+            key,
+            0..stream.size,
+            out,
+            &|| false,
+        )
+    }
     pub(in crate::vault) fn attachment(
         &self,
         parent: &Key,

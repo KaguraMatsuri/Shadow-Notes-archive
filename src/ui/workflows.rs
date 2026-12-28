@@ -115,6 +115,18 @@ impl Desktop {
         Some(password)
     }
 
+    fn after_password(
+        &mut self,
+        prompt: Option<shadow_notes::MigrationPrompt>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match prompt {
+            Some(p) => self.go(Page::Migration(p), window, cx),
+            None => self.enter(window, cx),
+        }
+    }
+
     fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.exists = true;
         self.unlocked = true;
@@ -237,12 +249,26 @@ impl Desktop {
                     "unlock_failed",
                     move |v| {
                         if create {
-                            v.create(&password, tier)
+                            v.create(&password, tier).map(|_| None)
                         } else {
-                            v.unlock(&password)
+                            v.unlock_desktop(&password)
                         }
                     },
-                    |this, _, window, cx| this.enter(window, cx),
+                    Self::after_password,
+                );
+            }
+            Page::Migration(_) => {
+                let password = self.fields.value(cx);
+                if password.is_empty() {
+                    self.problem("password_required", cx);
+                    return;
+                }
+                self.work(
+                    window,
+                    cx,
+                    "unlock_failed",
+                    move |v| v.continue_upgrade(&password),
+                    Self::after_password,
                 );
             }
             Page::UnlockNote(id) | Page::UnlockCopy(id) => {

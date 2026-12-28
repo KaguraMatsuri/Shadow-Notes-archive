@@ -10,8 +10,8 @@ mod vault;
 pub use backup::{BackupState, BackupStatus, Targets, WebDav};
 pub use crypto::Tier;
 pub use vault::{
-    Appearance, Attachment, Entry, ExportedNote, ListPreferences, Note, NoteAction, NoteOrder,
-    TagChange, TagInfo, Vault,
+    Appearance, Attachment, Entry, ExportedNote, ListPreferences, MigrationPrompt, Note,
+    NoteAction, NoteOrder, TagChange, TagInfo, Vault,
 };
 
 pub fn data_dir() -> anyhow::Result<std::path::PathBuf> {

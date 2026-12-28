@@ -641,3 +641,60 @@ fn diary_dates_and_folder_navigation(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(vault.read(&id, None).unwrap().entry.folder_id.is_none());
 }
+
+#[gpui_kit::test]
+fn desktop_upgrade_prompts_before_opening_library(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let v = Vault::open(dir.path()).unwrap();
+    v.create_legacy_fixture("master").unwrap();
+    let note = v.save(&Default::default()).unwrap();
+    v.protect(&note.entry.id, None, None, Some("secret"), Tier::Low)
+        .unwrap();
+    drop(v);
+    let vault = Arc::new(Vault::open(dir.path()).unwrap());
+    cx.update(init_ui);
+    let mut desktop = None;
+    let handle = cx.open_window(size(px(1180.), px(780.)), |window, cx| {
+        let view = cx.new(|cx| Desktop::new(vault.clone(), "auto".into(), window, cx));
+        desktop = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let desktop = desktop.unwrap();
+    let login = |cx: &mut TestAppContext, secret: &str| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let field = desktop.read(cx).fields.password.entity_id();
+            window.click(("input", field), cx);
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse("cmd-a").unwrap(), cx);
+            window.input(secret, cx);
+            window.click("unlock", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    login(cx, "master");
+    login(cx, "invalid");
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let view = desktop.read(cx);
+        assert!(
+            matches!(view.page, Page::Migration(_)) && !view.unlocked && view.failure.is_some()
+        );
+        assert!(vault.list().is_err());
+        window.click("back", cx);
+        assert!(desktop.read(cx).page == Page::Auth);
+    })
+    .unwrap();
+    assert!(dir.path().join("current.snh").exists() && !dir.path().join("current").exists());
+    login(cx, "master");
+    login(cx, "secret");
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let view = desktop.read(cx);
+        assert!(view.page == Page::Library && view.unlocked);
+        assert_eq!(view.entries.len(), 1);
+        assert!(view.entries[0].protected && !vault.cached(&note.entry.id));
+    })
+    .unwrap();
+    assert!(dir.path().join("current").is_file());
+}
