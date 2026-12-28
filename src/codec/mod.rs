@@ -130,9 +130,10 @@ impl Vault {
             let mut state = self.state()?;
             let room = state.room()?;
             ensure!(room.v2(), "unsupported");
+            let row = room.catalog.rows.get(id).context("not_found")?;
             (
-                room.catalog.rows.get(id).context("not_found")?.clone(),
-                room.root.clone(),
+                row.clone(),
+                room.note_parent(row)?.clone(),
                 room.cancelled.clone(),
             )
         };

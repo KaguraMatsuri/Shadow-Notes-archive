@@ -172,6 +172,14 @@ impl Desktop {
             Page::Restore => "restore_backup",
             Page::RestoreWebDav => "webdav",
             Page::Library => "general",
+            Page::UnlockFolder(_) => "unlock",
+            Page::FolderPassword(id) => {
+                if self.folders.iter().any(|f| &f.id == id && f.protected) {
+                    "change_password"
+                } else {
+                    "set_password"
+                }
+            }
             Page::CreateFolder(_) => "add_folder",
             Page::RenameFolder(_) => "rename",
             Page::DeleteFolder(_) => "delete",
@@ -224,6 +232,24 @@ impl Desktop {
             Page::Shortcuts => self.shortcuts(),
             Page::Language => self.languages(cx),
             Page::Settings => self.settings(cx),
+            Page::UnlockFolder(id) | Page::FolderPassword(id) => {
+                let mut panel = v_flex().gap_4();
+                if let Some(folder) = self.folders.iter().find(|f| f.id == *id) {
+                    panel = panel.child(
+                        div()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(folder.path.clone()),
+                    );
+                }
+                if matches!(self.page, Page::UnlockFolder(_)) {
+                    panel
+                        .child(self.field("password", &self.fields.password, true, cx))
+                        .child(self.confirm("unlock", cx))
+                } else {
+                    panel.child(self.password_form(cx))
+                }
+            }
             Page::MasterPassword | Page::NotePassword | Page::AttachmentPassword(_) => {
                 self.password_form(cx)
             }
@@ -568,6 +594,10 @@ impl Desktop {
         let (protected, removable) = match &self.page {
             Page::MasterPassword => (true, false),
             Page::AttachmentPassword(file) => (file.protected, true),
+            Page::FolderPassword(id) => (
+                self.folders.iter().any(|f| &f.id == id && f.protected),
+                true,
+            ),
             _ => (
                 self.draft
                     .as_ref()

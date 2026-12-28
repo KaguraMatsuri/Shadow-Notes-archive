@@ -3,7 +3,7 @@ use super::*;
 #[derive(Clone, Serialize, Deserialize, Zeroize)]
 pub(super) struct Tag {
     name: String,
-    parent: Option<String>,
+    pub(super) parent: Option<String>,
 }
 impl Drop for Tag {
     fn drop(&mut self) {
@@ -17,6 +17,8 @@ pub struct TagInfo {
     pub name: String,
     pub parent: Option<String>,
     pub path: String,
+    pub protected: bool,
+    pub locked: bool,
 }
 
 pub enum TagChange {
@@ -37,7 +39,7 @@ pub enum TagChange {
 
 impl Catalog {
     // Follow parent IDs iteratively so even corrupt cycles never recurse.
-    fn paths(nodes: &BTreeMap<String, Tag>) -> Result<BTreeMap<String, String>> {
+    pub(super) fn paths(nodes: &BTreeMap<String, Tag>) -> Result<BTreeMap<String, String>> {
         let mut paths = BTreeMap::<String, String>::new();
         let mut unique = BTreeSet::new();
         for id in nodes.keys() {
@@ -125,7 +127,16 @@ impl Vault {
         Self::list_nodes(&catalog.tags)
     }
     pub fn folders(&self) -> Result<Vec<TagInfo>> {
-        Self::list_nodes(&self.state()?.room()?.catalog.folders)
+        let mut guard = self.state()?;
+        let catalog = &guard.room()?.catalog;
+        let mut list = Self::list_nodes(&catalog.folders)?;
+        for folder in &mut list {
+            if let Some(lock) = catalog.locks.get(&folder.id) {
+                folder.protected = true;
+                folder.locked = lock.locked();
+            }
+        }
+        Ok(list)
     }
     fn list_nodes(nodes: &BTreeMap<String, Tag>) -> Result<Vec<TagInfo>> {
         let mut list = Vec::new();
@@ -136,6 +147,8 @@ impl Vault {
                 name: t.name.clone(),
                 parent: t.parent.clone(),
                 path,
+                protected: false,
+                locked: false,
             });
         }
         list.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
@@ -146,6 +159,21 @@ impl Vault {
         let room = guard.room()?;
         let mut next = room.catalog.clone();
         let mut child_parent = None;
+        match &change {
+            TagChange::Create { parent, .. } => {
+                next.parent_key(&room.root, parent.as_deref())?;
+            }
+            TagChange::Move { id, parent } => {
+                next.parent_key(&room.root, Some(id))?;
+                next.parent_key(&room.root, parent.as_deref())?;
+            }
+            TagChange::Delete(id) => {
+                ensure!(!next.locks.contains_key(id), "locked");
+            }
+            TagChange::Rename { id, .. } => {
+                next.parent_key(&room.root, Some(id))?;
+            }
+        }
         if let TagChange::Delete(id) = &change {
             child_parent = next.folders.get(id).context("not_found")?.parent.clone();
             for row in next.rows.values_mut() {
@@ -156,6 +184,9 @@ impl Vault {
         }
         Self::edit_nodes(&mut next.folders, change, child_parent)?;
         next.validate_folders()?;
+        if !next.locks.is_empty() {
+            next.rebind(&room.catalog, &room.root)?;
+        }
         room.commit(self, next, None)
     }
     fn edit_nodes(

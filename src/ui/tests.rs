@@ -1445,3 +1445,113 @@ fn inline_reinsert_and_remove_are_distinct(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn folder_lock_context_menu_unlock_and_leave(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    let id = cx
+        .update_window(handle.into(), |_, window, cx| {
+            let id = view.update(cx, |v, cx| {
+                v.vault
+                    .change_folder(shadow_notes::TagChange::Create {
+                        name: "private".into(),
+                        parent: None,
+                    })
+                    .unwrap();
+                v.refresh(cx);
+                v.folders[0].id.clone()
+            });
+            window.render_frame(cx);
+            window.click(("folder", 5usize), cx);
+            window.click("new_note", cx);
+            window.render_frame(cx);
+            let body = view.read(cx).draft.as_ref().unwrap().body.entity_id();
+            window.click(("input", body), cx);
+            window.input("secret", cx);
+            window.right_click(("folder", 5usize), cx);
+            id
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("popup-menu").visible());
+        window.press("up", cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).page == Page::FolderPassword(id.clone()));
+        for field in [
+            view.read(cx).fields.password.entity_id(),
+            view.read(cx).fields.confirm.entity_id(),
+        ] {
+            window.click(("input", field), cx);
+            window.input("folder", cx);
+        }
+        window.click("set_password", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).folders[0].locked);
+        assert!(view.read(cx).draft.is_none());
+        assert!(view.read(cx).vault.search("secret").unwrap().is_empty());
+        window.click(("folder", 5usize), cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).page == Page::UnlockFolder(id.clone()));
+        let password = view.read(cx).fields.password.entity_id();
+        window.click(("input", password), cx);
+        window.input("folder", cx);
+        window.click("unlock", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert!(v.folder == super::Folder::Directory(id));
+        assert!(!v.folders[0].locked);
+        assert_eq!(v.visible.len(), 1);
+        let note = v.entries[v.visible[0]].id.clone();
+        window.click(gpui_kit::SharedString::from(note), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.draft.as_ref().unwrap().note.body, "secret");
+        let search = v.search.entity_id();
+        window.click(("input", search), cx);
+        window.input("secret", cx);
+        window.click(("folder", 0usize), cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert!(v.folders[0].locked && v.draft.is_none());
+        assert!(v.search.read(cx).value().is_empty());
+        assert!(v.vault.search("secret").unwrap().is_empty());
+        assert!(v.entries.iter().all(|entry| entry.folder_id.is_none()));
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click(("folder", 5usize), cx);
+        window.render_frame(cx);
+        let password = view.read(cx).fields.password.entity_id();
+        window.click(("input", password), cx);
+        window.input("folder", cx);
+        window.click("unlock", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!view.read(cx).folders[0].locked);
+        window.click("settings", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).folders[0].locked);
+        assert!(view.read(cx).vault.search("secret").unwrap().is_empty());
+        window.click("back", cx);
+        assert!(view.read(cx).folder == super::Folder::All);
+    })
+    .unwrap();
+}

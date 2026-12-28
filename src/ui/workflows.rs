@@ -91,6 +91,7 @@ impl Desktop {
             Page::MasterPassword
             | Page::Duplicate(_)
             | Page::NotePassword
+            | Page::FolderPassword(_)
             | Page::AttachmentPassword(_)
             | Page::AddAttachment(_) => true,
             Page::Import => self.transfer.preview.is_some(),
@@ -336,9 +337,26 @@ impl Desktop {
                     },
                 );
             }
-            Page::MasterPassword | Page::AttachmentPassword(_) | Page::NotePassword => {
-                self.protect(false, window, cx)
+            Page::UnlockFolder(id) => {
+                let password = self.fields.value(cx);
+                let target = id.clone();
+                self.work(
+                    window,
+                    cx,
+                    "unlock_failed",
+                    move |v| v.unlock_folder(&id, &password),
+                    move |this, _, window, cx| {
+                        this.reset_folder_scope(window, cx);
+                        this.folder = Folder::Directory(target);
+                        this.go(Page::Library, window, cx);
+                        this.refresh(cx);
+                    },
+                );
             }
+            Page::FolderPassword(_)
+            | Page::MasterPassword
+            | Page::AttachmentPassword(_)
+            | Page::NotePassword => self.protect(false, window, cx),
             Page::Duplicate(id) => {
                 let Some(password) = self.verified_password(false, cx) else {
                     return;
@@ -555,6 +573,39 @@ impl Desktop {
             };
             password
         };
+        if let Page::FolderPassword(id) = self.page.clone() {
+            let protected = self.folders.iter().any(|f| f.id == id && f.protected);
+            if protected && old.is_empty() {
+                self.problem("password_required", cx);
+                return;
+            }
+            let parent = self
+                .folders
+                .iter()
+                .find(|f| f.id == id)
+                .and_then(|f| f.parent.clone());
+            self.work(
+                window,
+                cx,
+                "password_error",
+                move |v| {
+                    v.protect_folder(
+                        &id,
+                        protected.then_some(old.as_str()),
+                        (!remove).then_some(new.as_str()),
+                        tier,
+                    )
+                },
+                move |this, _, window, cx| {
+                    this.reset_folder_scope(window, cx);
+                    this.folder = parent.map_or(Folder::All, Folder::Directory);
+                    this.go(Page::Library, window, cx);
+                    this.refresh(cx);
+                    this.notice = Some(tr("password_saved"));
+                },
+            );
+            return;
+        }
         if self.page == Page::MasterPassword {
             if remove || old.is_empty() {
                 self.problem("password_required", cx);

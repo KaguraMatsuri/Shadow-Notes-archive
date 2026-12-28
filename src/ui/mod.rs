@@ -155,6 +155,8 @@ enum Page {
     NotePassword,
     Duplicate(String),
     UnlockCopy(String),
+    UnlockFolder(String),
+    FolderPassword(String),
     CreateFolder(Option<String>),
     RenameFolder(String),
     DeleteFolder(String),
@@ -438,6 +440,20 @@ impl Desktop {
         if self.busy || !self.flush(cx) {
             return;
         }
+        if self.unlocked && matches!(page, Page::Settings | Page::Shortcuts) {
+            match self.vault.leave_folders(None) {
+                Ok(true) => {
+                    self.reset_folder_scope(window, cx);
+                    self.folder = Folder::All;
+                    self.refresh(cx);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.fail(error, "lock_failed", cx);
+                    return;
+                }
+            }
+        }
         self.media.clear(window);
         self.timer = None;
         self.loading = None;
@@ -470,12 +486,21 @@ impl Desktop {
             | Page::Migration(_)
             | Page::Duplicate(_)
             | Page::UnlockCopy(_)
+            | Page::UnlockFolder(_)
             | Page::UnlockNote(_)
             | Page::UnlockTrash(_)
             | Page::Export(_) => {
                 self.fields
                     .password
                     .update(cx, |input, cx| input.focus(window, cx));
+            }
+            Page::FolderPassword(id) => {
+                let field = if self.folders.iter().any(|f| &f.id == id && f.protected) {
+                    &self.fields.old
+                } else {
+                    &self.fields.password
+                };
+                field.update(cx, |input, cx| input.focus(window, cx));
             }
             Page::Created => {
                 if let Some(draft) = self.draft.as_ref() {

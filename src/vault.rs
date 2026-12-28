@@ -21,6 +21,7 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 #[path = "codec/mod.rs"]
 mod codec;
+mod folders;
 mod inline;
 mod migration;
 mod tags;
@@ -174,6 +175,8 @@ impl Drop for Row {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Catalog {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    locks: BTreeMap<String, folders::FolderLock>,
     #[serde(default)]
     folders: BTreeMap<String, tags::Tag>,
     #[serde(default)]
@@ -185,6 +188,7 @@ impl Catalog {
         self.rows
             .values()
             .flat_map(|r| std::iter::once(&r.body).chain(r.files.iter()))
+            .chain(self.locks.values().flat_map(|lock| lock.objects.iter()))
             .cloned()
             .collect()
     }
@@ -192,6 +196,10 @@ impl Catalog {
 #[derive(Clone, Serialize, Deserialize)]
 struct Header {
     version: u8,
+    // Bound into the authenticated header so older clients cannot silently
+    // discard the encrypted subtrees during a save.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    folder_locks: bool,
     id: Uuid,
     revision: u64,
     master: Master,
@@ -329,7 +337,16 @@ impl Room {
 
     fn bytes(&self, catalog: &Catalog, header: &Header) -> Result<Vec<u8>> {
         let context = serde_json::to_string(header)?;
-        let index = STANDARD.encode(store::encode(&self.root, &context, catalog)?);
+        let mut disk;
+        let stored = if catalog.locks.values().any(|lock| !lock.locked()) {
+            disk = catalog.clone();
+            disk.seal_except(None)?;
+            &disk
+        } else {
+            catalog
+        };
+        stored.validate_locks()?;
+        let index = STANDARD.encode(store::encode(&self.root, &context, stored)?);
         Ok(serde_json::to_vec(&Head {
             header: header.clone(),
             index,
@@ -357,6 +374,12 @@ impl Room {
         )?;
         catalog.index_tags()?;
         catalog.validate_folders()?;
+        catalog.validate_locks()?;
+        ensure!(
+            head.header.folder_locks == !catalog.locks.is_empty()
+                && (!head.header.folder_locks || head.header.version == 2),
+            "invalid_data"
+        );
         for (id, row) in &catalog.rows {
             ensure!(
                 (head.header.version == 2) == row.index.is_some()
@@ -420,6 +443,7 @@ impl Room {
     ) -> Result<()> {
         catalog.index_tags()?;
         let mut next = self.header.clone();
+        next.folder_locks = !catalog.locks.is_empty();
         next.revision = next.revision.checked_add(1).context("invalid_data")?;
         if let Some(m) = master {
             next.master = m;
@@ -499,7 +523,9 @@ impl Vault {
         let source = room.catalog.rows.get(id).context("not_found")?;
         let old = match room.cache.get(id) {
             Some(loaded) => loaded.key.clone(),
-            None => source.key.unlock(&room.root, &note_context(id), None)?,
+            None => source
+                .key
+                .unlock(room.note_parent(source)?, &note_context(id), None)?,
         };
         let reader = room
             .v2()
@@ -519,7 +545,7 @@ impl Vault {
         let mut row = source.clone();
         row.entry.id = new_id.clone();
         row.key = Envelope::new(
-            &room.root,
+            room.note_parent(source)?,
             &note_context(&new_id),
             Some(password),
             tier,
@@ -565,6 +591,9 @@ impl Vault {
         ensure!(!ids.is_empty(), "not_found");
         let mut guard = self.state()?;
         let room = guard.room()?;
+        if let NoteAction::Folder(folder) = action {
+            room.catalog.parent_key(&room.root, folder.as_deref())?;
+        }
         for id in ids {
             let row = room.catalog.rows.get(id).context("not_found")?;
             ensure!(
@@ -611,7 +640,10 @@ impl Vault {
                     let current = if let Some(v) = room.cache.get(id) {
                         v
                     } else {
-                        let key = row.key.unlock(&room.root, &note_context(id), None)?;
+                        let old = &room.catalog.rows[id];
+                        let key =
+                            row.key
+                                .unlock(room.note_parent(old)?, &note_context(id), None)?;
                         let text =
                             codec::Reader::open(&self.dir, row, &key)?.text(&key, &|| false)?;
                         loaded = Loaded { key, text };
@@ -620,6 +652,9 @@ impl Vault {
                     room.store_note(self, row, current, vec![])?;
                     staged.push(row.body.clone());
                 }
+            }
+            if matches!(action, NoteAction::Folder(_)) && !next.locks.is_empty() {
+                next.rebind(&room.catalog, &room.root)?;
             }
             room.commit(self, next, None)
         })();
@@ -735,6 +770,7 @@ impl Vault {
         let mut room = Room {
             header: Header {
                 version,
+                folder_locks: false,
                 recovery: recovery
                     .map(|key| {
                         crypto::seal(key, &format!("shadow/2/recovery/{id}"), root.as_slice())
@@ -914,7 +950,8 @@ impl Vault {
                 }
                 (
                     row.clone(),
-                    row.key.unlock(&room.root, &note_context(&id), None)?,
+                    row.key
+                        .unlock(room.note_parent(row)?, &note_context(&id), None)?,
                 )
             };
             // Search one body at a time without opening attachments or filling the editor cache.
@@ -962,9 +999,10 @@ impl Vault {
                 room.touch(id);
                 return Ok(room.cache[id].note(&room.catalog.rows[id]));
             }
+            let row = room.catalog.rows.get(id).context("not_found")?;
             (
-                room.catalog.rows.get(id).context("not_found")?.clone(),
-                room.root.clone(),
+                row.clone(),
+                room.note_parent(row)?.clone(),
                 room.cancelled.clone(),
             )
         };
@@ -1049,7 +1087,9 @@ impl Vault {
             let row = room.catalog.rows.get(id).context("not_found")?;
             let key = match room.cache.get(id) {
                 Some(v) => v.key.clone(),
-                None => row.key.unlock(&room.root, &note_context(id), None)?,
+                None => row
+                    .key
+                    .unlock(room.note_parent(row)?, &note_context(id), None)?,
             };
             (row.clone(), key, room.cancelled.clone())
         };
@@ -1117,7 +1157,8 @@ impl Vault {
             entry.id = fresh_id();
             let key = crypto::new_key();
             let envelope = Envelope::new(
-                &room.root,
+                room.catalog
+                    .parent_key(&room.root, entry.folder_id.as_deref())?,
                 &note_context(&entry.id),
                 None,
                 Tier::default(),
@@ -1204,7 +1245,8 @@ impl Vault {
             let mut guard = self.state()?;
             let room = guard.room()?;
             plan.check(room)?;
-            (room.catalog.rows[id].key.clone(), room.root.clone())
+            let row = &room.catalog.rows[id];
+            (row.key.clone(), room.note_parent(row)?.clone())
         };
         // Authenticate the note key outside the vault lock. The body and
         // attachment data stay encrypted and no plaintext enters the cache.
@@ -1269,8 +1311,9 @@ impl Vault {
             room.save_loaded(self, row, loaded)?;
         } else {
             // Even when the editor is open, changing protection requires the previous factor.
-            let key = row.key.unlock(&room.root, &note_context(id), old)?;
-            row.key = Envelope::new(&room.root, &note_context(id), new, tier, &key)?;
+            let parent = room.note_parent(&row)?;
+            let key = row.key.unlock(parent, &note_context(id), old)?;
+            row.key = Envelope::new(parent, &note_context(id), new, tier, &key)?;
             row.entry.protected = new.is_some();
             if room.v2() {
                 let loaded = if let Some(current) = room.cache.get(id) {
@@ -1573,6 +1616,14 @@ impl Vault {
                 if !source.restore_object(staging.path(), object)? {
                     missing += 1;
                 }
+            }
+        }
+        for lock in room.catalog.locks.values() {
+            for object in &lock.objects {
+                ensure!(
+                    source.restore_object(staging.path(), object)?,
+                    "invalid_data"
+                );
             }
         }
         room.preload(staging.path())?;

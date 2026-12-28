@@ -121,6 +121,7 @@ impl Desktop {
                         v.read(cx)
                             .folders
                             .iter()
+                            .filter(|f| !f.locked)
                             .map(|f| (Some(f.id.clone()), f.path.clone())),
                     )
                     .collect::<Vec<_>>();
@@ -594,9 +595,49 @@ impl Desktop {
         self.list_motion = before.and_then(|old| motion::ListMotion::between(old, self, cx));
     }
 
+    pub(super) fn reset_folder_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.loading = None;
+        self.filtering = None;
+        self.selected.clear();
+        self.filters = Default::default();
+        self.collapsed.clear();
+        self.list_motion = None;
+        self.draft = None;
+        self.media.clear(window);
+        self.preview = false;
+        self.task_target = None;
+        self.failure = None;
+        self.notice = None;
+        (self.search, self._search_listener) = Self::make_search(window, cx);
+        (self.tag_query, self._tag_listener) = Self::make_tag_query(window, cx);
+        self.focus.focus(window, cx);
+    }
+
     fn change_folder(&mut self, folder: Folder, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || !self.flush(cx) {
             return;
+        }
+        let target = if let Folder::Directory(id) = &folder {
+            if self.folders.iter().any(|f| &f.id == id && f.locked) {
+                self.go(Page::UnlockFolder(id.clone()), window, cx);
+                return;
+            }
+            Some(id.as_str())
+        } else {
+            None
+        };
+        match self.vault.leave_folders(target) {
+            Ok(true) => {
+                self.reset_folder_scope(window, cx);
+                self.folder = folder;
+                self.refresh(cx);
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.fail(error, "lock_failed", cx);
+                return;
+            }
         }
         self.loading = None;
         self.media.clear(window);
@@ -979,7 +1020,17 @@ impl Desktop {
             }
             for (index, node) in self.folders.iter().enumerate() {
                 let folder = Folder::Directory(node.id.clone());
-                let count = counts.get(&node.id).copied().unwrap_or_default();
+                let count =
+                    (!node.locked).then(|| counts.get(&node.id).copied().unwrap_or_default());
+                let locked = node.locked;
+                let protected = node.protected;
+                let icon = if locked {
+                    Glyph::Lock
+                } else if protected {
+                    Glyph::LockOpen
+                } else {
+                    Glyph::Folder
+                };
                 let weak = cx.weak_entity();
                 let id = node.id.clone();
                 list = list.child(
@@ -987,13 +1038,27 @@ impl Desktop {
                         .id(("folder-node", index))
                         .flex_shrink_0()
                         .pl(px(14. * node.path.matches('/').count().min(6) as f32))
-                        .child(self.nav_link(index + 5, folder, Glyph::Folder, Some(count), cx))
+                        .child(self.nav_link(index + 5, folder, icon, count, cx))
                         .context_menu(move |mut menu, _, _| {
-                            for (key, page) in [
-                                ("add_folder", Page::CreateFolder(Some(id.clone()))),
-                                ("rename", Page::RenameFolder(id.clone())),
-                                ("delete", Page::DeleteFolder(id.clone())),
-                            ] {
+                            let mut actions = Vec::new();
+                            if locked {
+                                actions.push(("unlock", Page::UnlockFolder(id.clone())));
+                            } else {
+                                actions.push(("add_folder", Page::CreateFolder(Some(id.clone()))));
+                                actions.push(("rename", Page::RenameFolder(id.clone())));
+                                if !protected {
+                                    actions.push(("delete", Page::DeleteFolder(id.clone())));
+                                }
+                            }
+                            actions.push((
+                                if protected {
+                                    "change_password"
+                                } else {
+                                    "set_password"
+                                },
+                                Page::FolderPassword(id.clone()),
+                            ));
+                            for (key, page) in actions {
                                 let w = weak.clone();
                                 menu = menu.item(PopupMenuItem::new(tr(key)).on_click(
                                     move |_, window, cx| {
@@ -1128,7 +1193,7 @@ impl Desktop {
             .id(("folder", index))
             .test_support()
             .when(
-                matches!(folder, Folder::All | Folder::Directory(_)),
+                matches!(folder, Folder::All | Folder::Directory(_)) && glyph != Glyph::Lock,
                 |row| {
                     let dest = match &folder {
                         Folder::Directory(id) => Some(id.clone()),

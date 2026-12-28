@@ -1,0 +1,498 @@
+//! Only the folder's name, envelope and opaque package hashes remain in the
+//! parent catalog. Opening a folder expands its authenticated subtree in memory.
+use super::*;
+use tags::Tag;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct FolderLock {
+    envelope: Envelope,
+    contents: Vec<u8>,
+    pub objects: BTreeSet<String>,
+    #[serde(skip)]
+    key: Option<Key>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Contents {
+    folders: BTreeMap<String, Tag>,
+    rows: BTreeMap<String, Row>,
+    locks: BTreeMap<String, FolderLock>,
+}
+
+fn context(id: &str) -> String {
+    format!("shadow/2/folder/{id}")
+}
+
+impl Catalog {
+    fn ancestors<'a>(&'a self, mut folder: Option<&'a str>) -> Result<Vec<String>> {
+        let mut chain = Vec::new();
+        while let Some(id) = folder {
+            ensure!(chain.len() < self.folders.len(), "invalid_data");
+            chain.push(id.to_owned());
+            folder = self.folders.get(id).context("not_found")?.parent.as_deref();
+        }
+        Ok(chain)
+    }
+
+    pub(super) fn parent_key<'a>(&'a self, root: &'a Key, folder: Option<&str>) -> Result<&'a Key> {
+        for id in self.ancestors(folder)? {
+            if let Some(lock) = self.locks.get(&id) {
+                return lock.key.as_ref().context("locked");
+            }
+        }
+        Ok(root)
+    }
+
+    fn outer_key<'a>(&'a self, root: &'a Key, id: &str) -> Result<&'a Key> {
+        self.parent_key(
+            root,
+            self.folders.get(id).context("not_found")?.parent.as_deref(),
+        )
+    }
+
+    // Reparent only the outer layer. Independent note and child-folder
+    // passwords remain intact, including when the child has never been opened.
+    pub(super) fn rebind(&mut self, previous: &Self, root: &Key) -> Result<()> {
+        for id in self.rows.keys().cloned().collect::<Vec<_>>() {
+            let Some(old) = previous.rows.get(&id) else {
+                continue;
+            };
+            let row = &self.rows[&id];
+            let from = previous.parent_key(root, old.entry.folder_id.as_deref())?;
+            let to = self.parent_key(root, row.entry.folder_id.as_deref())?;
+            if from != to {
+                let envelope = row.key.reparent(from, to, &note_context(&id))?;
+                self.rows.get_mut(&id).context("invalid_data")?.key = envelope;
+            }
+        }
+        for id in self.locks.keys().cloned().collect::<Vec<_>>() {
+            if previous.locks.contains_key(&id) {
+                let from = previous.outer_key(root, &id)?;
+                let to = self.outer_key(root, &id)?;
+                if from != to {
+                    let envelope = self.locks[&id].envelope.reparent(from, to, &context(&id))?;
+                    self.locks.get_mut(&id).context("invalid_data")?.envelope = envelope;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn seal_folder(&mut self, id: &str) -> Result<()> {
+        let mut contents = Contents::default();
+        let mut children = BTreeSet::from([id.to_owned()]);
+        let mut by_parent = HashMap::<&str, Vec<&str>>::new();
+        for (child, tag) in &self.folders {
+            if let Some(parent) = &tag.parent {
+                by_parent.entry(parent).or_default().push(child);
+            }
+        }
+        let mut todo = vec![id];
+        while let Some(parent) = todo.pop() {
+            for child in by_parent.remove(parent).unwrap_or_default() {
+                ensure!(children.insert(child.to_owned()), "invalid_data");
+                todo.push(child);
+            }
+        }
+        for child in children.iter().filter(|child| child.as_str() != id) {
+            contents.folders.insert(
+                child.clone(),
+                self.folders.remove(child).context("invalid_data")?,
+            );
+            if let Some(lock) = self.locks.remove(child) {
+                ensure!(lock.key.is_none(), "invalid_data");
+                contents.locks.insert(child.clone(), lock);
+            }
+        }
+        let mut objects = BTreeSet::new();
+        for (key, row) in self.rows.extract_if(.., |_, row| {
+            row.entry
+                .folder_id
+                .as_ref()
+                .is_some_and(|folder| children.contains(folder))
+        }) {
+            objects.insert(row.body.clone());
+            contents.rows.insert(key, row);
+        }
+        for lock in contents.locks.values() {
+            objects.extend(lock.objects.iter().cloned());
+        }
+        let lock = self.locks.get_mut(id).context("invalid_data")?;
+        let key = lock.key.take().context("locked")?;
+        lock.contents = store::encode(&key, &context(id), &contents)?;
+        lock.objects = objects;
+        Ok(())
+    }
+
+    pub(super) fn seal_except(&mut self, target: Option<&str>) -> Result<bool> {
+        let retain = self.ancestors(target)?;
+        let mut close = Vec::new();
+        for (id, lock) in &self.locks {
+            if lock.key.is_some() && !retain.contains(id) {
+                close.push((self.ancestors(Some(id))?.len(), id.clone()));
+            }
+        }
+        close.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, id) in &close {
+            self.seal_folder(id)?;
+        }
+        Ok(!close.is_empty())
+    }
+
+    pub(super) fn validate_locks(&self) -> Result<()> {
+        for (id, lock) in &self.locks {
+            ensure!(
+                self.folders.contains_key(id) && lock.envelope.protected(),
+                "invalid_data"
+            );
+            if lock.key.is_none() {
+                ensure!(lock.contents.len() >= 28, "invalid_data");
+                ensure!(
+                    !self.folders.values().any(|f| f.parent.as_ref() == Some(id)),
+                    "invalid_data"
+                );
+                ensure!(
+                    !self
+                        .rows
+                        .values()
+                        .any(|row| row.entry.folder_id.as_ref() == Some(id)),
+                    "invalid_data"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn expand(&mut self, id: &str, key: Key) -> Result<()> {
+        let lock = self.locks.get_mut(id).context("not_found")?;
+        if lock.key.is_some() {
+            return Ok(());
+        }
+        let contents: Contents = store::decode(&key, &context(id), &lock.contents)?;
+        let expected = std::mem::take(&mut lock.objects);
+        lock.contents.clear();
+        lock.key = Some(key);
+        let mut objects = BTreeSet::new();
+        for (child, tag) in contents.folders {
+            ensure!(self.folders.insert(child, tag).is_none(), "invalid_data");
+        }
+        for (child, lock) in contents.locks {
+            objects.extend(lock.objects.iter().cloned());
+            ensure!(self.locks.insert(child, lock).is_none(), "invalid_data");
+        }
+        let tags = Self::paths(&self.tags)?;
+        for (note, mut row) in contents.rows {
+            ensure!(
+                row.entry.id == note
+                    && row.index.is_some()
+                    && row.files.is_empty()
+                    && row.entry.protected == row.key.protected(),
+                "invalid_data"
+            );
+            objects.insert(row.body.clone());
+            row.entry.tags = row
+                .tag_ids
+                .iter()
+                .filter_map(|id| tags.get(id).cloned())
+                .collect();
+            ensure!(self.rows.insert(note, row).is_none(), "invalid_data");
+        }
+        ensure!(objects == expected, "invalid_data");
+        self.validate_folders()?;
+        self.validate_locks()?;
+        self.index_tags()?;
+        Ok(())
+    }
+}
+
+impl Room {
+    pub(super) fn note_parent(&self, row: &Row) -> Result<&Key> {
+        self.catalog
+            .parent_key(&self.root, row.entry.folder_id.as_deref())
+    }
+
+    fn discard_closed(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.cancelled = Default::default();
+        self.cache
+            .retain(|id, _| self.catalog.rows.contains_key(id));
+        self.recent.retain(|id| self.cache.contains_key(id));
+    }
+}
+
+impl Vault {
+    pub fn unlock_folder(&self, id: &str, password: &str) -> Result<()> {
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        let lock = room.catalog.locks.get(id).context("not_found")?;
+        let key = lock.envelope.unlock(
+            room.catalog.outer_key(&room.root, id)?,
+            &context(id),
+            Some(password),
+        )?;
+        let mut catalog = room.catalog.clone();
+        catalog.expand(id, key)?;
+        let closed = catalog.seal_except(Some(id))?;
+        room.catalog = catalog;
+        if closed {
+            room.discard_closed();
+        }
+        Ok(())
+    }
+
+    /// Keep only the passwords needed for the destination and its ancestors.
+    pub fn leave_folders(&self, target: Option<&str>) -> Result<bool> {
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        if !room.catalog.locks.values().any(|lock| lock.key.is_some()) {
+            return Ok(false);
+        }
+        let mut catalog = room.catalog.clone();
+        if !catalog.seal_except(target)? {
+            return Ok(false);
+        }
+        room.catalog = catalog;
+        room.discard_closed();
+        Ok(true)
+    }
+
+    pub fn protect_folder(
+        &self,
+        id: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+        tier: Tier,
+    ) -> Result<()> {
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        ensure!(room.v2(), "unsupported");
+        let mut catalog = room.catalog.clone();
+        let parent = catalog.outer_key(&room.root, id)?.clone();
+        if let Some(lock) = catalog.locks.get(id) {
+            let key = lock.envelope.unlock(&parent, &context(id), old)?;
+            catalog.expand(id, key)?;
+        } else {
+            ensure!(old.is_none() && new.is_some(), "invalid_data");
+        }
+        // A previously closed branch must be opened before its parent key can
+        // change. Stage the expanded catalog, then publish only the sealed copy.
+        let previous = catalog.clone();
+        if let Some(password) = new {
+            let key = crypto::new_key();
+            let envelope = Envelope::new(&parent, &context(id), Some(password), tier, &key)?;
+            catalog.locks.insert(
+                id.to_owned(),
+                FolderLock {
+                    envelope,
+                    key: Some(key),
+                    contents: vec![],
+                    objects: BTreeSet::new(),
+                },
+            );
+        } else {
+            catalog.locks.remove(id);
+        }
+        catalog.rebind(&previous, &room.root)?;
+        let parent_id = catalog.folders[id].parent.clone();
+        catalog.seal_except(parent_id.as_deref())?;
+        room.commit(self, catalog, None)?;
+        room.discard_closed();
+        Ok(())
+    }
+}
+
+impl FolderLock {
+    pub(super) fn locked(&self) -> bool {
+        self.key.is_none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn folder(v: &Vault, name: &str, parent: Option<&str>) -> Result<String> {
+        v.change_folder(TagChange::Create {
+            name: name.into(),
+            parent: parent.map(str::to_owned),
+        })?;
+        Ok(v.folders()?
+            .into_iter()
+            .find(|item| item.name == name)
+            .unwrap()
+            .id)
+    }
+
+    #[test]
+    fn folder_lock_hides_metadata_and_revokes_open_media() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let v = Vault::open(dir.path())?;
+        v.create("session", Tier::Low)?;
+        let root = folder(&v, "private", None)?;
+        let child = folder(&v, "hidden child", Some(&root))?;
+        let mut note = Note::default();
+        note.entry.title = "hidden title".into();
+        note.entry.folder_id = Some(child.clone());
+        note.entry.tags = vec!["shared".into()];
+        note.body = "a private body".into();
+        let id = v.save(&note)?.entry.id;
+        let data = dir.path().join("file.bin");
+        fs::write(&data, b"file")?;
+        let file = v.add_attachment(&id, &data, Some("file password"), Tier::Low)?;
+        let media = v.open_media(&id, &file.id, Some("file password"))?;
+        v.protect_folder(&root, None, Some("folder password"), Tier::Low)?;
+        assert!(media.read(0..1).is_err());
+        assert!(v.list()?.is_empty() && v.search("hidden").is_ok_and(|items| items.is_empty()));
+        assert!(v.read(&id, None).is_err() && !v.cached(&id));
+        assert!(
+            v.attachment_range(&id, &file.id, Some("file password"), 0..1)
+                .is_err()
+        );
+        assert!(
+            v.change_notes(&BTreeSet::from([id.clone()]), &NoteAction::Folder(None))
+                .is_err()
+        );
+        assert!(v.change_folder(TagChange::Delete(root.clone())).is_err());
+        assert!(
+            v.change_folder(TagChange::Move {
+                id: root.clone(),
+                parent: None
+            })
+            .is_err()
+        );
+        assert!(
+            v.export_note(&id, None, "copy", Tier::Low, &dir.path().join("copy"))
+                .is_err()
+        );
+        assert!(v.duplicate_note(&id, "copy", Tier::Low).is_err());
+        assert!(
+            v.change_folder(TagChange::Create {
+                name: "bypass".into(),
+                parent: Some(root.clone())
+            })
+            .is_err()
+        );
+        let head = fs::read(dir.path().join("current"))?;
+        let disk = Room::decrypt(&head, Unlock::Password("session"))?;
+        assert!(disk.catalog.rows.is_empty() && disk.catalog.folders.len() == 1);
+        assert!(disk.catalog.locks[&root].key.is_none());
+        let plain = Zeroizing::new(serde_json::to_string(&disk.catalog)?);
+        assert!(
+            !plain.contains("hidden title")
+                && !plain.contains("hidden child")
+                && !plain.contains(&id)
+        );
+        assert!(v.unlock_folder(&root, "session").is_err());
+        v.unlock_folder(&root, "folder password")?;
+        assert_eq!(v.read(&id, None)?.body, note.body);
+        assert!(v.attachment_range(&id, &file.id, None, 0..4).is_err());
+        assert_eq!(
+            &*v.attachment_range(&id, &file.id, Some("file password"), 0..4)?,
+            b"file"
+        );
+        let opened = v.open_media(&id, &file.id, Some("file password"))?;
+        assert!(!v.leave_folders(Some(&child))?);
+        assert!(v.leave_folders(None)?);
+        assert!(opened.read(0..1).is_err() && v.list()?.is_empty());
+        v.lock()?;
+        v.unlock("session")?;
+        assert!(v.list()?.is_empty());
+        v.unlock_folder(&root, "folder password")?;
+        assert_eq!(v.search("private body")?.len(), 1);
+        v.change_notes(&BTreeSet::from([id.clone()]), &NoteAction::Trash(true))?;
+        let plan = v.prepare_empty_trash()?;
+        assert_eq!(plan.count(), 1);
+        v.leave_folders(None)?;
+        assert!(v.empty_trash(plan).is_err());
+        assert_eq!(v.prepare_empty_trash()?.count(), 0);
+        v.unlock_folder(&root, "folder password")?;
+        assert!(v.read(&id, None)?.entry.trashed);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_folder_passwords_and_moves_preserve_note_factors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let v = Vault::open(dir.path())?;
+        v.create("session", Tier::Low)?;
+        let root = folder(&v, "parent", None)?;
+        let child = folder(&v, "nested", Some(&root))?;
+        let mut n = Note::default();
+        n.entry.folder_id = Some(child.clone());
+        n.body = "nested body".into();
+        let id = v.save(&n)?.entry.id;
+        v.protect(&id, None, None, Some("note"), Tier::Low)?;
+        v.protect_folder(&child, None, Some("child"), Tier::Low)?;
+        v.protect_folder(&root, None, Some("root"), Tier::Low)?;
+        assert!(v.unlock_folder(&child, "child").is_err());
+        v.unlock_folder(&root, "root")?;
+        assert_eq!(v.folders()?.len(), 2);
+        assert!(v.read(&id, Some("note")).is_err());
+        v.unlock_folder(&child, "child")?;
+        assert!(v.read(&id, Some("child")).is_err());
+        assert_eq!(v.read(&id, Some("note"))?.body, n.body);
+        let ids = BTreeSet::from([id.clone()]);
+        v.change_notes(&ids, &NoteAction::Folder(None))?;
+        v.leave_folders(None)?;
+        v.lock()?;
+        v.unlock("session")?;
+        assert!(v.read(&id, None).is_err());
+        assert_eq!(v.read(&id, Some("note"))?.body, n.body);
+        assert!(
+            v.change_notes(&ids, &NoteAction::Folder(Some(root.clone())))
+                .is_err()
+        );
+        v.unlock_folder(&root, "root")?;
+        v.change_notes(&ids, &NoteAction::Folder(Some(root.clone())))?;
+        v.leave_folders(None)?;
+        assert!(v.read(&id, Some("note")).is_err());
+        assert!(
+            v.protect_folder(&root, Some("wrong"), None, Tier::Low)
+                .is_err()
+        );
+        v.protect_folder(&root, Some("root"), Some("new"), Tier::Low)?;
+        assert!(v.unlock_folder(&root, "root").is_err());
+        v.unlock_folder(&root, "new")?;
+        v.unlock_folder(&child, "child")?;
+        v.protect_folder(&root, Some("new"), None, Tier::Low)?;
+        v.lock()?;
+        v.unlock("session")?;
+        assert_eq!(v.read(&id, Some("note"))?.body, n.body);
+        v.unlock_folder(&child, "child")?;
+        Ok(())
+    }
+
+    #[test]
+    fn folder_backup_restores_opaque_packages_after_edit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let backup = tempfile::tempdir()?;
+        let v = Vault::open(dir.path().join("source"))?;
+        v.create("session", Tier::Low)?;
+        let root = folder(&v, "archive", None)?;
+        v.protect_folder(&root, None, Some("folder"), Tier::Low)?;
+        v.unlock_folder(&root, "folder")?;
+        let mut n = Note::default();
+        n.entry.folder_id = Some(root.clone());
+        n.body = "saved after unlocking".into();
+        let id = v.save(&n)?.entry.id;
+        v.set_targets(Targets {
+            folders: vec![backup.path().into()],
+            webdav: None,
+        })?;
+        let start = std::time::Instant::now();
+        while !v
+            .backup_status()
+            .iter()
+            .any(|s| s.state == crate::BackupState::Saved)
+        {
+            assert!(start.elapsed() < std::time::Duration::from_secs(8));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let restored = Vault::open(dir.path().join("restored"))?;
+        restored.restore(backup.path(), "session")?;
+        assert!(restored.list()?.is_empty());
+        restored.verify()?;
+        restored.unlock_folder(&root, "folder")?;
+        assert_eq!(restored.read(&id, None)?.body, n.body);
+        Ok(())
+    }
+}
