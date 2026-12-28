@@ -2,7 +2,7 @@ use super::*;
 use gpui_component::{
     Theme, ThemeMode,
     command::{Command, CommandItem, CommandState},
-    menu::{DropdownMenu, PopupMenuItem},
+    menu::PopupMenuItem,
     resizable::{ResizablePanelGroup, h_resizable, resizable_panel},
 };
 use shadow_notes::Appearance;
@@ -129,35 +129,35 @@ impl Desktop {
             } else {
                 current
             };
-            rows = rows.child(
-                h_flex().justify_between().child(tr(key)).child(
-                    Button::new(key)
-                        .label(tr(choices[current as usize]))
-                        .dropdown_menu(move |mut menu, _, _| {
-                            for (index, choice) in choices.iter().enumerate() {
-                                let w = weak.clone();
-                                let value = index as u8;
-                                menu = menu.item(
-                                    PopupMenuItem::new(tr(choice))
-                                        .checked(value == current)
-                                        .on_click(move |_, window, cx| {
-                                            let _ = w.update(cx, |this, cx| {
-                                                let mut a = this.list_options.appearance;
-                                                match key {
-                                                    "themes" => a.theme = value,
-                                                    "font_size" => a.font_size = value,
-                                                    "line_height" => a.line_height = value,
-                                                    _ => a.width = value,
-                                                }
-                                                this.save_appearance(a, window, cx);
-                                            });
-                                        }),
-                                );
-                            }
-                            menu
-                        }),
+            rows = rows.child(h_flex().justify_between().child(tr(key)).child(
+                super::dropdown::dropdown(
+                    key,
+                    Button::new(key).label(tr(choices[current as usize])),
+                    move |mut menu, _, _| {
+                        for (index, choice) in choices.iter().enumerate() {
+                            let w = weak.clone();
+                            let value = index as u8;
+                            menu = menu.item(
+                                PopupMenuItem::new(tr(choice))
+                                    .checked(value == current)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = w.update(cx, |this, cx| {
+                                            let mut a = this.list_options.appearance;
+                                            match key {
+                                                "themes" => a.theme = value,
+                                                "font_size" => a.font_size = value,
+                                                "line_height" => a.line_height = value,
+                                                _ => a.width = value,
+                                            }
+                                            this.save_appearance(a, window, cx);
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    },
                 ),
-            );
+            ));
         }
         rows.child(
             Checkbox::new("mono")

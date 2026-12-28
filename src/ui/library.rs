@@ -1,6 +1,6 @@
 use super::*;
+use gpui_component::menu::PopupMenuItem;
 use gpui_component::menu::{ContextMenuExt, PopupMenu};
-use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use shadow_notes::NoteAction;
 use shadow_notes::{ListPreferences, NoteOrder};
 use std::{
@@ -240,8 +240,10 @@ fn sort_entries(entries: &mut [Entry], o: ListPreferences) {
 impl Desktop {
     fn display_button(&self, cx: &Context<Self>) -> AnyElement {
         let weak = cx.weak_entity();
-        tool("display", Glyph::SlidersHorizontal, cx)
-            .dropdown_menu(move |mut menu, _, cx| {
+        super::dropdown::dropdown(
+            "display",
+            tool("display", Glyph::SlidersHorizontal, cx),
+            move |mut menu, _, cx| {
                 let Ok(o) = weak.read_with(cx, |v, _| v.list_options) else {
                     return menu;
                 };
@@ -304,8 +306,9 @@ impl Desktop {
                     ));
                 }
                 menu
-            })
-            .into_any_element()
+            },
+        )
+        .into_any_element()
     }
     fn apply_list(&mut self, next: ListPreferences, cx: &mut Context<Self>) {
         if let Err(err) = self.vault.save_list_preferences(&next) {
@@ -319,8 +322,10 @@ impl Desktop {
     }
     fn filter_button(&self, cx: &Context<Self>) -> AnyElement {
         let weak = cx.weak_entity();
-        tool("filters", Glyph::ListFilter, cx)
-            .dropdown_menu(move |mut menu, _, cx| {
+        super::dropdown::dropdown(
+            "filters",
+            tool("filters", Glyph::ListFilter, cx),
+            move |mut menu, _, cx| {
                 let Ok((titles, archived, trashed, tags)) = weak.read_with(cx, |v, _| {
                     let f = &v.filters;
                     (
@@ -389,8 +394,9 @@ impl Desktop {
                     ));
                 }
                 menu
-            })
-            .into_any_element()
+            },
+        )
+        .into_any_element()
     }
 }
 

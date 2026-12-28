@@ -1,5 +1,6 @@
 //! Native GPUI window. Sensitive input models live only for the active page.
 mod appearance;
+mod dropdown;
 mod library;
 mod panels;
 #[cfg(all(test, feature = "desktop-tests"))]

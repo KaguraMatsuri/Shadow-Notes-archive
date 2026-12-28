@@ -480,6 +480,31 @@ fn appearance_and_palette(cx: &mut TestAppContext) {
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        cx.set_reduce_motion(false);
+        window.click("display", cx);
+        window.render_frame(cx);
+        for key in ["down", "enter"] {
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx);
+            window.render_frame(cx);
+        }
+        assert!(!vault.list_preferences().reverse);
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(160));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("display", cx);
+        window.render_frame(cx);
+        for key in ["down", "enter"] {
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx);
+            window.render_frame(cx);
+        }
+        assert!(vault.list_preferences().reverse);
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(160));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
         for (key, page) in [
             ("cmd-/", Page::Shortcuts),
             ("cmd-/", Page::Library),
