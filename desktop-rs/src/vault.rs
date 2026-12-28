@@ -714,6 +714,47 @@ impl Vault {
         password: Option<&str>,
         range: std::ops::Range<u64>,
     ) -> Result<Zeroizing<Vec<u8>>> {
+        self.range_while(id, attachment, password, range, &|| false)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub async fn attachment_range_async(
+        self: &Arc<Self>,
+        executor: &gpui_kit::BackgroundExecutor,
+        id: &str,
+        attachment: &str,
+        password: Option<&str>,
+        range: std::ops::Range<u64>,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let vault = Arc::clone(self);
+        let id = id.to_owned();
+        let resource = attachment.to_owned();
+        let password = password.map(|p| Zeroizing::new(p.to_owned()));
+        let request = Arc::new(());
+        let active = Arc::downgrade(&request);
+        let result = executor
+            .spawn(async move {
+                vault.range_while(
+                    &id,
+                    &resource,
+                    password.as_ref().map(|p| p.as_str()),
+                    range,
+                    &|| active.upgrade().is_none(),
+                )
+            })
+            .await;
+        drop(request);
+        result
+    }
+
+    fn range_while(
+        &self,
+        id: &str,
+        attachment: &str,
+        password: Option<&str>,
+        range: std::ops::Range<u64>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Zeroizing<Vec<u8>>> {
         let (row, key, session) = {
             let mut guard = self.state()?;
             let room = guard.room()?;
@@ -725,16 +766,32 @@ impl Vault {
             };
             (row.clone(), key, room.cancelled.clone())
         };
-        let stopped = || session.load(Ordering::Acquire);
+        let stopped = || cancelled() || session.load(Ordering::Acquire);
+        ensure!(!stopped(), "locked");
         let mut out = Zeroizing::new(Vec::new());
         let reader = codec::Reader::open(&self.dir, &row, &key)?;
         reader.attachment(&key, attachment, password, Some(range), &mut *out, &stopped)?;
+        let mut guard = self.state()?;
         ensure!(!stopped(), "locked");
+        ensure!(
+            guard
+                .room()?
+                .catalog
+                .rows
+                .get(id)
+                .is_some_and(|r| r.body == row.body),
+            "conflict"
+        );
         Ok(out)
     }
 
     pub fn save(&self, note: &Note) -> Result<Note> {
+        self.save_while(note, &|| false)
+    }
+    pub fn save_while(&self, note: &Note, cancelled: &impl Fn() -> bool) -> Result<Note> {
         let mut guard = self.state()?;
+        // A delayed editor task cannot overwrite a newer synchronous flush.
+        ensure!(!cancelled(), "conflict");
         let room = guard.room()?;
         let mut entry = note.entry.clone();
         if entry.format.is_empty() {
@@ -882,6 +939,7 @@ impl Vault {
             &loaded.key,
             NewFile {
                 name,
+                mime: None,
                 input: file,
                 size: meta.len(),
                 password,
@@ -1002,6 +1060,7 @@ impl Vault {
                     &key,
                     NewFile {
                         name: &file.name,
+                        mime: Some(&file.mime),
                         input: file.bytes.as_slice(),
                         size: file.bytes.len() as u64,
                         password: None,
@@ -1115,10 +1174,10 @@ impl Vault {
             Unlock::Recovery(&Zeroizing::new(*key)),
         )
     }
-    fn restore_source(&self, source: backup::Source, secret: Unlock<'_>) -> Result<usize> {
+    fn restore_source(&self, mut source: backup::Source, secret: Unlock<'_>) -> Result<usize> {
         let mut guard = self.state()?;
         ensure!(!self.exists(), "already_exists");
-        let head = source.head()?;
+        let head = source.restore_head()?;
         let mut room = Room::decrypt(&head, secret)?;
         ensure!(room.v2() == source.v2(), "invalid_data");
         let staging = tempfile::tempdir_in(&self.dir)?;
@@ -1154,6 +1213,7 @@ fn copy_loaded(room: &Room, id: &str) -> Result<Loaded> {
 }
 struct NewFile<'a, R: std::io::Read> {
     name: &'a str,
+    mime: Option<&'a str>,
     input: R,
     size: u64,
     password: Option<&'a str>,
@@ -1173,6 +1233,10 @@ fn make_part<'a, R: std::io::Read + 'a>(
     let object = if let Some(inputs) = inputs {
         inputs.push(codec::Input {
             id: aid.clone(),
+            mime: file
+                .mime
+                .filter(|m| m.contains('/') && *m != "application/octet-stream")
+                .map(str::to_owned),
             key,
             reader: Box::new(file.input),
         });

@@ -196,3 +196,85 @@ fn app_password_does_not_open_a_protected_note(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn switching_and_lock_discard_pending_reads_and_preserve_the_latest_draft(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let v = Arc::new(Vault::open(dir.path().join("vault")).unwrap());
+    v.create("session fixture", Tier::Low).unwrap();
+    let first = v.save(&Default::default()).unwrap().entry.id;
+    let second = v.save(&Default::default()).unwrap().entry.id;
+    let path = dir.path().join("clip.mp4");
+    let chunk = 1024 * 1024;
+    let mut payload = vec![0x24; chunk + 5];
+    payload[chunk..].fill(0x45);
+    std::fs::write(&path, payload).unwrap();
+    let file = v.add_attachment(&second, &path, None, Tier::Low).unwrap();
+    v.lock().unwrap();
+    cx.update(init_ui);
+    let mut desktop = None;
+    let handle = cx.open_window(size(px(1180.), px(780.)), |window, cx| {
+        let view = cx.new(|cx| Desktop::new(v.clone(), "en_US".into(), window, cx));
+        desktop = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let desktop = desktop.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let password = desktop.read(cx).fields.password.entity_id();
+        window.click(("input", password), cx);
+        window.input("session fixture", cx);
+        window.click("unlock", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let executor = cx.executor();
+    let read = cx
+        .foreground_executor()
+        .block_test(v.attachment_range_async(&executor, &second, &file.id, None, 1048574..1048578))
+        .unwrap();
+    assert_eq!(read.as_slice(), [0x24, 0x24, 0x45, 0x45]);
+    assert!(!v.cached(&second));
+    cx.update_window(handle.into(), |_, window, cx| {
+        desktop.update(cx, |view, cx| {
+            view.select_note(&first, window, cx);
+            view.select_note(&second, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let draft = desktop.read(cx).draft.as_ref().unwrap();
+        assert_eq!(draft.note.entry.id, second);
+        let body = draft.body.entity_id();
+        window.click(("input", body), cx);
+        window.input("saved alongside video", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(710));
+    cx.run_until_parked();
+    assert_eq!(v.read(&second, None).unwrap().body, "saved alongside video");
+    cx.update_window(handle.into(), |_, window, cx| {
+        desktop.update(cx, |view, cx| {
+            view.select_note(&first, window, cx);
+            view.lock(window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, _, cx| {
+        let view = desktop.read(cx);
+        assert!(view.draft.is_none() && view.entries.is_empty() && view.page == Page::Auth);
+    })
+    .unwrap();
+    assert!(v.attachment_range(&second, &file.id, None, 0..1).is_err());
+    v.unlock("session fixture").unwrap();
+    assert_eq!(
+        v.attachment_range(&second, &file.id, None, 1048576..1048577)
+            .unwrap()
+            .as_slice(),
+        [0x45]
+    );
+}

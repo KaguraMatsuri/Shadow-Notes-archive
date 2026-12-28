@@ -445,6 +445,70 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn import_preserves_media_and_interrupted_publication_keeps_the_old_head() -> Result<()> {
+        use crate::import::{ImportedAttachment, ImportedNote, Preview};
+        let tmp = tempdir()?;
+        let vault = Vault::open(tmp.path())?;
+        vault.create(MASTER, Tier::Low)?;
+        let preview = Preview {
+            warnings: vec![],
+            notes: vec![ImportedNote {
+                id: "legacy".into(),
+                title: "海".into(),
+                body: "  attachment:pic \r\n".into(),
+                format: "markdown".into(),
+                tags: vec!["media".into()],
+                original: Some("untouched".into()),
+                created_at: Some("2020-01-01T00:00:00Z".into()),
+                updated_at: Some("2020-02-01T00:00:00Z".into()),
+                archived: false,
+                pinned: false,
+                trashed: false,
+                protected: false,
+                attachments: vec![ImportedAttachment {
+                    id: "pic".into(),
+                    name: "untitled".into(),
+                    mime: "image/png".into(),
+                    bytes: vec![3, 4, 5],
+                }],
+            }],
+        };
+        assert_eq!(vault.import_notes(&preview, None, Tier::Low)?, 1);
+        let id = vault.list()?[0].id.clone();
+        let note = vault.read(&id, None)?;
+        let attachment = &note.attachments[0].id;
+        assert_eq!(note.body, format!("  attachment:{attachment} \r\n"));
+        let decoded = reader(&vault, &id);
+        assert!(decoded.main.pictures.contains_key(attachment));
+        assert_eq!(decoded.main.data.original.as_deref(), Some("untouched"));
+        assert_eq!(decoded.main.data.created, 1577836800);
+        assert_eq!(decoded.main.data.entry.updated, 1580515200);
+        let old = row(&vault, &id);
+        {
+            let mut state = vault.state()?;
+            let room = state.room()?;
+            let mut pending = old.clone();
+            let mut loaded = crate::vault::copy_loaded(room, &id)?;
+            loaded.text.body = "pending edit".into();
+            // Interrupt between syncing the new immutable file and publishing its catalog.
+            room.store_note(&vault, &mut pending, &loaded, vec![])?;
+            assert_ne!(pending.body, old.body);
+            assert!(tmp.path().join(&pending.body).is_file());
+        }
+        drop(vault);
+        let vault = Vault::open(tmp.path())?;
+        vault.unlock(MASTER)?;
+        assert_eq!(vault.read(&id, None)?.body, note.body);
+        assert_eq!(
+            vault
+                .attachment_range(&id, attachment, None, 0..3)?
+                .as_slice(),
+            [3, 4, 5]
+        );
+        vault.verify()
+    }
+
+    #[test]
     fn compression_boundaries_and_normalization() -> Result<()> {
         for n in [0, 1, 5, 6, 7, 255, 256, 257, 4096] {
             let value = "🦀".repeat(n);

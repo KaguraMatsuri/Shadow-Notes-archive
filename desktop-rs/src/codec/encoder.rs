@@ -4,6 +4,7 @@ use tempfile::NamedTempFile;
 
 pub(in crate::vault) struct Input<'a> {
     pub id: String,
+    pub mime: Option<String>,
     pub key: Key,
     pub reader: Box<dyn Read + 'a>,
 }
@@ -127,9 +128,11 @@ pub(in crate::vault) fn write(
     for part in &loaded.text.files {
         let info = &part.info;
         let stream = if let Some(mut source) = inputs.next_if(|source| source.id == info.id) {
-            let mime = mime_guess::from_path(&info.name)
-                .first_or_octet_stream()
-                .to_string();
+            let mime = source.mime.unwrap_or_else(|| {
+                mime_guess::from_path(&info.name)
+                    .first_or_octet_stream()
+                    .to_string()
+            });
             encoder.stream(&info.id, mime, info.size, &source.key, &mut source.reader)?
         } else {
             encoder.retain(prior.as_ref().context("invalid_data")?, &info.id)?

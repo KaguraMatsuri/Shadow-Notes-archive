@@ -61,7 +61,7 @@ pub(super) struct Draft {
     pub(super) title: Entity<InputState>,
     pub(super) body: Entity<TextareaState>,
     dirty_since: Option<Instant>,
-    pending: Option<Task<()>>,
+    pending: Option<Pending>,
     _events: [Subscription; 2],
 }
 
@@ -207,12 +207,49 @@ impl Desktop {
         };
         let elapsed = draft.dirty_since.get_or_insert_with(Instant::now).elapsed();
         let timer = cx.background_executor().timer(debounce(elapsed));
-        draft.pending = Some(cx.spawn(async move |weak, cx| {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let executor = cx.background_executor().clone();
+        let vault = self.vault.clone();
+        let task = cx.spawn(async move |weak, cx| {
             timer.await;
+            let Ok(Some(note)) = weak.update(cx, |this, cx| {
+                let draft = this.draft.as_ref()?;
+                let mut note = Zeroizing::new(draft.note.clone());
+                note.entry.title = draft.title.read(cx).value().to_string();
+                note.body = draft.body.read(cx).value().to_string();
+                Some(note)
+            }) else {
+                return;
+            };
+            let result = executor
+                .spawn(async move {
+                    vault
+                        .save_while(&note, &|| stop.load(Ordering::Acquire))
+                        .map(Zeroizing::new)
+                })
+                .await;
             let _ = weak.update(cx, |this, cx| {
-                this.flush(cx);
+                let Some(draft) = this.draft.as_mut() else {
+                    return;
+                };
+                match result {
+                    Ok(mut note) if note.entry.id == draft.note.entry.id => {
+                        draft.note.zeroize();
+                        draft.note = std::mem::take(&mut *note);
+                        draft.dirty_since = None;
+                        this.failure = None;
+                        this.refresh(cx);
+                    }
+                    Ok(_) => (),
+                    Err(error) => this.fail(error, "save_failed", cx),
+                }
             });
-        }));
+        });
+        draft.pending = Some(Pending {
+            cancel,
+            _task: task,
+        });
         cx.notify();
     }
 

@@ -145,10 +145,14 @@ pub(crate) mod pin {
         anyhow::anyhow!("authentication_failed")
     }
 
-    pub fn enroll(account: &str, pin: &str, tier: Tier, root: &Key) -> Result<()> {
+    fn record(account: &str, pin: &str, tier: Tier, root: &Key) -> Result<Zeroizing<Vec<u8>>> {
         let pin = crypto::normalize_pin(pin)?;
         let wrapped = Master::new(account, &pin, tier, root)?;
-        let bytes = Zeroizing::new(serde_json::to_vec(&wrapped)?);
+        Ok(Zeroizing::new(serde_json::to_vec(&wrapped)?))
+    }
+
+    pub fn enroll(account: &str, pin: &str, tier: Tier, root: &Key) -> Result<()> {
+        let bytes = record(account, pin, tier, root)?;
         let mut opts = options(account);
         opts.set_access_control(
             SecAccessControl::create_with_protection(
@@ -161,9 +165,31 @@ pub(crate) mod pin {
     }
 
     pub fn release(account: &str, pin: &str) -> Result<Key> {
+        release_with(account, pin, || {
+            passwords::generic_password(options(account))
+                .map(Zeroizing::new)
+                .map_err(denied)
+        })
+    }
+    fn release_with(
+        account: &str,
+        pin: &str,
+        prompt: impl FnOnce() -> Result<Zeroizing<Vec<u8>>>,
+    ) -> Result<Key> {
         let pin = crypto::normalize_pin(pin)?;
-        let raw = Zeroizing::new(passwords::generic_password(options(account)).map_err(denied)?);
+        let raw = prompt()?;
         let wrapped: Master = serde_json::from_slice(&raw).map_err(denied)?;
         wrapped.unlock(account, &pin)
+    }
+    #[test]
+    fn pin_needs_a_released_device_record_and_is_bound_to_the_master() -> Result<()> {
+        let key = crypto::new_key();
+        let bytes = record("fixture", "Abc 1é", Tier::Low, &key)?;
+        assert!(release_with("fixture", "short", || panic!()).is_err());
+        assert!(release_with("fixture", "Abc 1é", || Err(denied(()))).is_err());
+        assert!(release_with("fixture", "abc 1é", || Ok(bytes.clone())).is_err());
+        assert!(release_with("other", "Abc 1é", || Ok(bytes.clone())).is_err());
+        assert_eq!(release_with("fixture", "Abc 1e\u{301}", || Ok(bytes))?, key);
+        Ok(())
     }
 }

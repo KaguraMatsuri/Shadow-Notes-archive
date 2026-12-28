@@ -354,11 +354,19 @@ impl Source {
         }
     }
     pub fn remote(login: &WebDav) -> Result<Self> {
-        let modern = Self::webdav(login, true)?;
-        if modern.current()?.is_some() {
-            return Ok(modern);
+        Self::webdav(login, true)
+    }
+    pub fn restore_head(&mut self) -> Result<Vec<u8>> {
+        if let Some(current) = self.current()? {
+            return Ok(current.head);
         }
-        Self::webdav(login, false)
+        // Only a missing modern pointer permits looking up a legacy snapshot.
+        let Self::Remote(dav) = self else {
+            anyhow::bail!("not_found")
+        };
+        dav.base = dav.login.base(false)?;
+        dav.v2 = false;
+        self.head()
     }
     fn webdav(login: &WebDav, v2: bool) -> Result<Self> {
         let base = login.base(v2)?;
@@ -588,6 +596,10 @@ mod tests {
         assert_eq!(
             config.base(false).unwrap().as_str(),
             "https://cloud.example/path%20name/shadow-notes-v1/"
+        );
+        assert_eq!(
+            config.base(true).unwrap().as_str(),
+            "https://cloud.example/path%20name/shadow-notes-v2/"
         );
         for url in [
             "http://cloud.example/path",
