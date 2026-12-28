@@ -27,6 +27,7 @@ use bound::Binding;
 pub use bound::CompatibilityWarning;
 mod folders;
 mod inline;
+mod location;
 mod migration;
 mod tags;
 #[cfg(test)]
@@ -473,14 +474,17 @@ impl Room {
             next.master = m;
         }
         let bytes = self.bytes(&catalog, &next)?;
-        store::atomic(&vault.dir.join(store::head(self.v2())), &bytes).context("save_failed")?;
+        vault.location().check().context("storage_offline")?;
+        store::atomic(&vault.storage_path().join(store::head(self.v2())), &bytes)
+            .context("save_failed")?;
+        vault.location().remember(&bytes);
         let old = std::mem::replace(&mut self.catalog, catalog);
         self.header = next;
         vault.schedule(self, bytes);
         let retained = self.catalog.objects();
         // Old immutable objects are garbage only after the new head is durable.
         for hash in old.objects().difference(&retained) {
-            if let Ok(file) = store::object_path(&vault.dir, hash, self.v2()) {
+            if let Ok(file) = store::object_path(&vault.storage_path(), hash, self.v2()) {
                 let _ = fs::remove_file(file);
             }
         }
@@ -497,16 +501,17 @@ impl Room {
         inputs: Vec<codec::Input<'_>>,
     ) -> Result<()> {
         if self.v2() {
+            vault.location().check().context("storage_offline")?;
             if !row.entry.protected {
                 row.snippet = snippet(&loaded.text);
             } else {
                 row.snippet.zeroize();
             }
-            codec::write(&vault.dir, row, loaded, inputs)
+            codec::write(&vault.storage_path(), row, loaded, inputs)
         } else {
             row.files = loaded.text.files.iter().map(|p| p.object.clone()).collect();
             let data = store::encode(&loaded.key, &body_context(&row.entry.id), &loaded.text)?;
-            row.body = store::put(&vault.dir, &data)?;
+            row.body = store::put(&vault.storage_path(), &data)?;
             Ok(())
         }
     }
@@ -553,7 +558,7 @@ impl Vault {
         };
         let reader = room
             .v2()
-            .then(|| codec::Reader::open(&self.dir, source, &old))
+            .then(|| codec::Reader::open(&self.storage_path(), source, &old))
             .transpose()?;
         let mut text: Text = if let Some(input) = &reader {
             input.text(&old, &|| false)?
@@ -561,7 +566,7 @@ impl Vault {
             store::decode(
                 &old,
                 &body_context(id),
-                &store::get(&self.dir, &source.body)?,
+                &store::get(&self.storage_path(), &source.body)?,
             )?
         };
         let new_id = fresh_id();
@@ -589,20 +594,28 @@ impl Vault {
                 .reparent(&old, &key, &file_context(owner, &part.info.id))?;
             if !room.v2() {
                 ensure!(
-                    store::file_digest(&store::path(&self.dir, &part.object)?)? == part.object,
+                    store::file_digest(&store::path(&self.storage_path(), &part.object)?)?
+                        == part.object,
                     "invalid_data"
                 );
             }
         }
         let loaded = Loaded { key, text };
         if let Some(reader) = reader {
-            codec::write_from(&self.dir, &mut row, &loaded, vec![], Some(&reader))?;
+            self.location().check().context("storage_offline")?;
+            codec::write_from(
+                &self.storage_path(),
+                &mut row,
+                &loaded,
+                vec![],
+                Some(&reader),
+            )?;
         } else {
             room.store_note(self, &mut row, &loaded, vec![])?;
         }
         let note = loaded.note(&row);
         let mut catalog = room.catalog.clone();
-        let path = store::object_path(&self.dir, &row.body, room.v2())?;
+        let path = store::object_path(&self.storage_path(), &row.body, room.v2())?;
         catalog.rows.insert(new_id.clone(), row);
         if let Err(err) = room.commit(self, catalog, None) {
             let _ = fs::remove_file(path);
@@ -668,8 +681,8 @@ impl Vault {
                         let key =
                             row.key
                                 .unlock(room.note_parent(old)?, &note_context(id), None)?;
-                        let text =
-                            codec::Reader::open(&self.dir, row, &key)?.text(&key, &|| false)?;
+                        let text = codec::Reader::open(&self.storage_path(), row, &key)?
+                            .text(&key, &|| false)?;
                         loaded = Loaded { key, text };
                         &loaded
                     };
@@ -684,7 +697,7 @@ impl Vault {
         })();
         if result.is_err() {
             for name in staged {
-                let _ = fs::remove_file(self.dir.join(name));
+                let _ = fs::remove_file(self.storage_path().join(name));
             }
         }
         result
@@ -716,6 +729,7 @@ impl State {
 
 pub struct Vault {
     dir: PathBuf,
+    location: Mutex<location::Location>,
     _lease: File,
     state: Mutex<State>,
     replicas: Replicas,
@@ -746,6 +760,7 @@ impl Vault {
             .open(dir.join("writer.lock"))?;
         lease.try_lock().map_err(|_| anyhow!("busy"))?;
         Ok(Self {
+            location: Mutex::new(location::Location::load(&dir)?),
             dir,
             _lease: lease,
             state: Mutex::default(),
@@ -757,16 +772,18 @@ impl Vault {
         self.state.lock().map_err(|_| anyhow!("storage_error"))
     }
     pub fn exists(&self) -> bool {
-        [true, false]
-            .iter()
-            .any(|v2| self.dir.join(store::head(*v2)).try_exists().unwrap_or(true))
+        self.location().path.is_some()
+            || [true, false]
+                .iter()
+                .any(|v2| self.dir.join(store::head(*v2)).try_exists().unwrap_or(true))
     }
     fn head_path(&self) -> Result<PathBuf> {
-        let modern = self.dir.join(store::head(true));
+        self.location().check().context("storage_offline")?;
+        let modern = self.storage_path().join(store::head(true));
         if modern.try_exists()? {
             Ok(modern)
         } else {
-            Ok(self.dir.join(store::head(false)))
+            Ok(self.storage_path().join(store::head(false)))
         }
     }
     pub fn create(&self, password: &str, tier: Tier) -> Result<()> {
@@ -842,8 +859,9 @@ impl Vault {
         };
         room.targets = self.load_targets(&room.root);
         if full {
-            room.preload(&self.dir)?;
+            room.preload(&self.storage_path())?;
         }
+        self.location().remember(&bytes);
         self.schedule(&room, bytes);
         *guard = State::Active(Box::new(room));
         Ok(())
@@ -994,7 +1012,8 @@ impl Vault {
                 )
             };
             // Search one body at a time without opening attachments or filling the editor cache.
-            let body = codec::Reader::open(&self.dir, &row, &key)?.text(&key, &stopped)?;
+            let body =
+                codec::Reader::open(&self.storage_path(), &row, &key)?.text(&key, &stopped)?;
             if Zeroizing::new(body.body.to_lowercase()).contains(query.as_str()) {
                 let mut entry = row.entry.clone();
                 entry.created = row.created;
@@ -1031,7 +1050,7 @@ impl Vault {
             let room = guard.room()?;
             ensure!(!cancelled(), "locked");
             if !room.v2() {
-                room.load(&self.dir, id, password)?;
+                room.load(&self.storage_path(), id, password)?;
                 return Ok(room.cache[id].note(&room.catalog.rows[id]));
             }
             if password.is_none() && room.cache.contains_key(id) {
@@ -1049,7 +1068,7 @@ impl Vault {
         let key = row.key.unlock(&root, &note_context(id), password)?;
         drop(root);
         ensure!(!stopped(), "locked");
-        let text = codec::Reader::open(&self.dir, &row, &key)?.text(&key, &stopped)?;
+        let text = codec::Reader::open(&self.storage_path(), &row, &key)?.text(&key, &stopped)?;
         let mut guard = self.state()?;
         let room = guard.room()?;
         ensure!(!stopped(), "locked");
@@ -1135,7 +1154,7 @@ impl Vault {
         let stopped = || cancelled() || session.load(Ordering::Acquire);
         ensure!(!stopped(), "locked");
         let mut out = Zeroizing::new(Vec::new());
-        let reader = codec::Reader::open(&self.dir, &row, &key)?;
+        let reader = codec::Reader::open(&self.storage_path(), &row, &key)?;
         reader.attachment(&key, attachment, password, Some(range), &mut *out, &stopped)?;
         let mut guard = self.state()?;
         ensure!(!stopped(), "locked");
@@ -1362,7 +1381,8 @@ impl Vault {
                         text: current.text.clone(),
                     }
                 } else {
-                    let text = codec::Reader::open(&self.dir, &row, &key)?.text(&key, &|| false)?;
+                    let text = codec::Reader::open(&self.storage_path(), &row, &key)?
+                        .text(&key, &|| false)?;
                     Loaded { key, text }
                 };
                 room.save_loaded(self, row, loaded)?;
@@ -1394,7 +1414,7 @@ impl Vault {
         let mut inputs = Vec::new();
         let part = make_part(
             room.v2().then_some(&mut inputs),
-            &self.dir,
+            &self.storage_path(),
             id,
             &loaded.key,
             NewFile {
@@ -1421,12 +1441,9 @@ impl Vault {
         let mut guard = self.state()?;
         let room = guard.room()?;
         let loaded = room.cache.get(id).context("locked")?;
+        let parent = dest.parent().context("invalid_target")?.canonicalize()?;
         ensure!(
-            !dest
-                .parent()
-                .context("invalid_target")?
-                .canonicalize()?
-                .starts_with(&self.dir),
+            !parent.starts_with(self.storage_path()) && !parent.starts_with(&self.dir),
             "invalid_target"
         );
         if room.v2() {
@@ -1438,7 +1455,7 @@ impl Vault {
             let mut out =
                 tempfile::NamedTempFile::new_in(dest.parent().context("invalid_target")?)?;
             let stopped = || session.load(Ordering::Acquire);
-            codec::Reader::open(&self.dir, &row, &key)?
+            codec::Reader::open(&self.storage_path(), &row, &key)?
                 .attachment(&key, attachment, password, None, &mut out, &stopped)?;
             out.as_file().sync_all()?;
             let _guard = self.state()?;
@@ -1454,7 +1471,7 @@ impl Vault {
             .context("not_found")?;
         let context = file_context(part.owner(id), attachment);
         let key = part.key.unlock(&loaded.key, &context, password)?;
-        let source = store::path(&self.dir, &part.object)?;
+        let source = store::path(&self.storage_path(), &part.object)?;
         ensure!(source.symlink_metadata()?.is_file(), "invalid_data");
         store::export_attachment(&source, dest, part.info.size, &key, &context)
     }
@@ -1516,7 +1533,7 @@ impl Vault {
             for file in &note.attachments {
                 let part = make_part(
                     room.v2().then_some(&mut inputs),
-                    &self.dir,
+                    &self.storage_path(),
                     &id,
                     &key,
                     NewFile {
@@ -1584,9 +1601,10 @@ impl Vault {
             return;
         }
         self.replicas.update(
-            &self.dir,
+            &self.storage_path(),
             targets,
             backup::Snapshot {
+                local: self.dir.clone(),
                 privacy: room.binding.as_ref().and_then(|b| b.privacy.clone()),
                 v2: room.v2(),
                 head,
@@ -1604,11 +1622,14 @@ impl Vault {
             .context("backup_failed")
     }
     pub fn set_targets(&self, mut targets: Targets) -> Result<()> {
-        targets.validate(&self.dir)?;
         let mut guard = self.state()?;
+        targets.validate(&self.dir)?;
+        if self.storage_path() != self.dir {
+            targets.validate(&self.storage_path())?;
+        }
         let room = guard.room()?;
         if let Some(private) = room.binding.as_ref().and_then(|b| b.privacy.as_ref()) {
-            private.validate_targets(&targets, &self.dir)?;
+            private.validate_targets(&targets, &self.storage_path())?;
         }
         let bytes = store::encode(&room.root, "shadow/1/destinations", &targets)?;
         store::atomic(&self.dir.join("destinations.snc"), &bytes)?;
@@ -1762,7 +1783,8 @@ impl Vault {
         let room = guard.room()?;
         for hash in room.catalog.objects() {
             ensure!(
-                store::file_digest(&store::object_path(&self.dir, &hash, room.v2())?)? == hash,
+                store::file_digest(&store::object_path(&self.storage_path(), &hash, room.v2())?)?
+                    == hash,
                 "invalid_data"
             );
         }

@@ -30,7 +30,7 @@ impl Vault {
     pub fn unlock_desktop(&self, password: &str) -> Result<Option<MigrationPrompt>> {
         let mut guard = self.state()?;
         ensure!(matches!(*guard, State::Cold | State::Locked(_)), "conflict");
-        if self.head_path()? == self.dir.join(store::head(true)) {
+        if self.head_path()? == self.storage_path().join(store::head(true)) {
             self.activate(&mut guard, Unlock::Password(password), true)?;
             return Ok(None);
         }

@@ -146,7 +146,9 @@ impl Vault {
         use std::sync::atomic::Ordering;
         let directory = dest.parent().context("invalid_target")?.canonicalize()?;
         ensure!(
-            !directory.starts_with(&self.dir) && dest.extension().is_none(),
+            !directory.starts_with(&self.dir)
+                && !directory.starts_with(self.storage_path())
+                && dest.extension().is_none(),
             "invalid_target"
         );
         ensure!(!dest.try_exists()?, "already_exists");
@@ -169,7 +171,7 @@ impl Vault {
         drop(root);
         if row.opaque {
             let stopped = || session.load(Ordering::Acquire);
-            let reader = Reader::open(&self.dir, &row, &key)?;
+            let reader = Reader::open(&self.storage_path(), &row, &key)?;
             let (mut out, index) =
                 encoder::portable(&reader, &key, &row.entry.tags, &directory, &stopped)?;
             let mut params = crypto::random::<17>();
@@ -199,7 +201,7 @@ impl Vault {
         let parent = crypto::new_key();
         // Catalog-only tag changes must also be reflected inside the note-key
         // protected manifest of a portable copy, never outside its protection.
-        let mut main = Reader::open(&self.dir, &row, &key)?.main;
+        let mut main = Reader::open(&self.storage_path(), &row, &key)?.main;
         main.data.entry.tags.clone_from(&row.entry.tags);
         let index = store::encode(&key, &index_context(id), &main)?;
         ensure!(index.len() as u64 <= MAX_INDEX, "too_large");
@@ -213,7 +215,7 @@ impl Vault {
             access: store::encode(&parent, EXPORT_CONTEXT, &access)?,
         })?;
         let mut out = tempfile::NamedTempFile::new_in(directory)?;
-        let path = store::object_path(&self.dir, &row.body, true)?;
+        let path = store::object_path(&self.storage_path(), &row.body, true)?;
         ensure!(path.symlink_metadata()?.is_file(), "invalid_data");
         let mut input = File::open(path)?;
         let mut locator = [0; 16];

@@ -50,6 +50,24 @@ impl Binding {
         ensure!(buf.len() <= 128 * 1024 * 1024, "too_large");
         Ok(buf)
     }
+    pub(super) fn verify_copy(&self, bytes: &[u8], root: &Key) -> Result<Room> {
+        ensure!(bytes.starts_with(&self.recovery), "invalid_data");
+        let head: Head = codec::padding::open(
+            &self.key,
+            &format!("shadow/3/head/{}", self.id()),
+            &bytes[PREFIX..],
+            PREFIX as u64,
+        )?;
+        Room::from_head(
+            head,
+            Unlock::Session(root.clone()),
+            Some(Self {
+                recovery: self.recovery,
+                key: self.key.clone(),
+                privacy: self.privacy.clone(),
+            }),
+        )
+    }
     fn decode(bytes: &[u8], password: &str, key: Key) -> Result<Room> {
         let mut binding = Self {
             privacy: None,
@@ -208,6 +226,22 @@ mod tests {
         fn open(&self, handle: &[u8]) -> Result<Key> {
             crypto::unkeyed_bytes(&crypto::open(&self.0, "fixture", handle)?)
         }
+    }
+
+    #[test]
+    fn relocate_keeps_device_record_local() -> Result<()> {
+        let local = tempfile::tempdir()?;
+        let cloud = tempfile::tempdir()?;
+        let device = Fixture(crypto::new_key());
+        let v = Vault::open(local.path())?;
+        v.create_on(&device, "session", Tier::Low)?;
+        v.save(&Note::default())?;
+        v.relocate(cloud.path())?;
+        v.verify()?;
+        let bytes = fs::read(v.storage_path().join("current"))?;
+        assert!(Binding::unlock(&v.storage_path(), &device, &bytes, "session").is_err());
+        Binding::unlock(local.path(), &device, &bytes, "session")?;
+        Ok(())
     }
 
     #[test]

@@ -111,7 +111,7 @@ impl Vault {
             };
             let part = make_part(
                 room.v2().then_some(&mut inputs),
-                &self.dir,
+                &self.storage_path(),
                 id,
                 &loaded.key,
                 NewFile {
@@ -160,7 +160,7 @@ impl Vault {
             let key = room.cache.get(id).context("locked")?.key.clone();
             (row, key, room.cancelled.clone())
         };
-        let reader = codec::Reader::open(&self.dir, &row, &key)?;
+        let reader = codec::Reader::open(&self.storage_path(), &row, &key)?;
         let (owner, key) = reader.open_part(&key, file, password)?;
         ensure!(!cancelled.load(Ordering::Acquire), "locked");
         Ok(Media {

@@ -140,6 +140,7 @@ impl Privacy {
 }
 
 pub(crate) struct Snapshot {
+    pub local: PathBuf,
     pub privacy: Option<Privacy>,
     pub v2: bool,
     pub head: Vec<u8>,
@@ -575,7 +576,7 @@ fn push(dir: &Path, target: &Destination, s: &Snapshot) -> Result<()> {
     } else {
         owner
     };
-    let receipt = dir.join(format!("{name}.ack"));
+    let receipt = s.local.join(format!("{name}.ack"));
     let key = s.privacy.as_ref().map(|private| Key::new(private.receipt));
     let persist = |ack: &Receipt| -> Result<()> {
         let bytes = match &key {
@@ -692,6 +693,7 @@ mod tests {
         let hash = store::digest(b"sample");
         fs::write(dir.path().join(&hash), b"sample")?;
         let mut snapshot = Snapshot {
+            local: dir.path().to_owned(),
             privacy: Some(private),
             v2: true,
             head: b"first".to_vec(),
