@@ -599,7 +599,9 @@ impl Desktop {
             return;
         }
         self.loading = None;
+        self.media.clear(window);
         self.folder = folder;
+        self.task_target = None;
         self.preview = false;
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -612,6 +614,8 @@ impl Desktop {
 
     pub(super) fn focus_note(&mut self, note: Note, window: &mut Window, cx: &mut Context<Self>) {
         self.loading = None;
+        self.media.clear(window);
+        self.task_target = None;
         if self
             .draft
             .as_ref()
@@ -635,6 +639,11 @@ impl Desktop {
                 .soft_wrap(true)
                 .default_value(note.body.clone())
         });
+        if !note.attachments.is_empty() {
+            body.update(cx, |state, cx| {
+                let _ = state.set_tokens(inline::content(&note.body, &note.attachments), cx);
+            });
+        }
         let remarks = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .soft_wrap(true)
@@ -653,13 +662,28 @@ impl Desktop {
                     this.edited(cx);
                 }
             }),
-            cx.subscribe_in(&body, window, |this, _, event, _, cx| {
+            cx.subscribe_in(&body, window, |this, body, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
+                    if let Some(draft) = &mut this.draft {
+                        let text = body.read(cx).value();
+                        if !draft.note.attachments.is_empty() {
+                            let content = inline::content(&text, &draft.note.attachments);
+                            body.update(cx, |state, cx| {
+                                let _ = state.set_tokens(content, cx);
+                            });
+                        }
+                        if this.preview {
+                            draft.note.body = text.to_string();
+                        }
+                    }
                     this.edited(cx);
                 }
             }),
         ];
         self.preview = note.entry.format == "checklist";
+        if self.preview {
+            self.focus.focus(window, cx);
+        }
         self.draft = Some(Draft {
             remarks,
             note,
@@ -674,7 +698,7 @@ impl Desktop {
         cx.notify();
     }
 
-    fn edited(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn edited(&mut self, cx: &mut Context<Self>) {
         self.loading = None;
         let Some(draft) = self.draft.as_mut() else {
             return;
@@ -734,7 +758,12 @@ impl Desktop {
         let Some(draft) = self.draft.as_mut() else {
             return true;
         };
-        if draft.dirty_since.is_none() {
+        // A paste can follow an IME commit before the queued Change event.
+        if draft.dirty_since.is_none()
+            && draft.body.read(cx).value().as_ref() == draft.note.body
+            && draft.title.read(cx).value().as_ref() == draft.note.entry.title
+            && draft.remarks.read(cx).value().as_ref() == draft.note.remarks
+        {
             return true;
         }
         draft.pending = None;
@@ -1598,9 +1627,13 @@ impl Desktop {
             for (value, label, icon) in formats {
                 let button = tool(label, icon, cx)
                     .disabled(entry.read_only)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         if this.update_entry(|e| e.format = value.to_owned(), cx) {
+                            this.task_target = None;
                             this.preview = value == "checklist";
+                            if this.preview {
+                                this.focus.focus(window, cx);
+                            }
                         }
                     }));
                 strip = strip.child(motion::Tool(label, icon, button));
@@ -1615,9 +1648,13 @@ impl Desktop {
                 toolbar = toolbar.child(motion::Tool(
                     key,
                     icon,
-                    tool(key, icon, cx).on_click(cx.listener(|this, _, _, cx| {
+                    tool(key, icon, cx).on_click(cx.listener(|this, _, window, cx| {
                         if this.flush(cx) {
                             this.preview = !this.preview;
+                            this.task_target = None;
+                            if this.preview {
+                                this.focus.focus(window, cx);
+                            }
                             cx.notify();
                         }
                     })),
@@ -1729,18 +1766,10 @@ impl Desktop {
             );
         }
         let body = match (self.preview, entry.format.as_str()) {
-            (true, "markdown") => {
-                // Treat imported documents as untrusted. Embedded images must not
-                // silently reach the network or expose arbitrary local files.
-                TextView::markdown("preview", draft.note.body.clone())
-                    .selectable(true)
-                    .scrollable(true)
-                    .link(|_, _| None)
-                    .image_source(|_| ImageSource::from("icons/image.svg"))
-                    .into_any_element()
-            }
+            (true, "markdown") => self.markdown_preview(draft, cx),
             (true, "checklist") => self.checklist(draft, cx),
-            _ => Textarea::new(&draft.body)
+            _ => self
+                .body_input(draft, cx)
                 .aria_label(tr("body"))
                 .h(relative(1.))
                 .appearance(false)
@@ -1768,10 +1797,23 @@ impl Desktop {
         };
         pane.child(
             column()
+                .id("note-content")
                 .flex_1()
                 .min_h_0()
                 .px_6()
                 .pb_3()
+                .on_drop(cx.listener(|this, item: &inline::Drag, window, cx| {
+                    this.drop_inline(item, None, window, cx);
+                }))
+                .when(self.preview, |view| {
+                    view.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.task_target = None;
+                            this.focus.focus(window, cx);
+                        }),
+                    )
+                })
                 .opacity(0.65 + 0.35 * Self::progress(self.note_entered, motion::SELECT, cx))
                 .child(body),
         )
@@ -1815,38 +1857,95 @@ impl Desktop {
             .size_full()
             .overflow_y_scroll()
             .gap_2();
-        for (index, line) in draft.note.body.lines().enumerate() {
+        let editable = !draft.note.entry.trashed && !draft.note.entry.read_only && !self.busy;
+        let mut start = 0;
+        for (index, line) in draft.note.body.split('\n').enumerate() {
+            let base = start;
+            start += line.len() + 1;
             let (checked, text) = task_line(line);
             if text.trim().is_empty() {
                 continue;
             }
-            list = list.child(
-                Checkbox::new(("task", index))
+            let (label, files) = self.inline_row(draft, text, base + line.len() - text.len(), cx);
+            let mut row = v_flex()
+                .id(("task-row", index))
+                .test_support()
+                .gap_1()
+                .w_full()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.task_target = Some(index);
+                        this.focus.focus(window, cx);
+                        cx.stop_propagation();
+                    }),
+                );
+            if !label.trim().is_empty() {
+                let checkbox = Checkbox::new(("task", index))
                     .checked(checked)
                     .when(checked, |item| {
                         item.bg(appearance::function_color(&Glyph::ListChecks, cx)
                             .unwrap_or(cx.theme().foreground)
                             .opacity(0.12))
                     })
-                    .label(text.to_owned())
-                    .disabled(draft.note.entry.trashed || draft.note.entry.read_only)
+                    .label(label.clone())
+                    .disabled(!editable)
                     .on_change(cx.listener(move |this, checked, window, cx| {
+                        if this.busy {
+                            return;
+                        }
                         let Some(draft) = &this.draft else {
                             return;
                         };
                         let body = toggle(&draft.note.body, index, *checked);
                         this.change_tasks(body, window, cx);
-                    })),
-            );
+                    }));
+                row = row.child(checkbox);
+            }
+            if let Some(files) = files {
+                row = row.child(files);
+            }
+            if editable {
+                let drag = inline::TaskDrag {
+                    note: draft.note.entry.id.clone(),
+                    index,
+                    label,
+                };
+                row = row
+                    .on_drag(drag, |item, _, _, cx| cx.new(|_| item.clone()))
+                    .on_drop(
+                        cx.listener(move |this, item: &inline::TaskDrag, window, cx| {
+                            this.drop_task(item, index, window, cx);
+                        }),
+                    )
+                    .on_drop(cx.listener(move |this, item: &inline::Drag, window, cx| {
+                        this.drop_inline(item, Some(index), window, cx);
+                    }));
+            }
+            list = list.child(row);
         }
         if !draft.note.entry.trashed && !draft.note.entry.read_only {
             list = list.child(
                 h_flex()
                     .gap_2()
                     .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.fields.name).aria_label(tr("add_task"))),
+                        div().flex_1().child(
+                            Input::new(&self.fields.name)
+                                .aria_label(tr("add_task"))
+                                .on_paste({
+                                    let weak = cx.weak_entity();
+                                    move |item, window, cx| {
+                                        let files = inline::files(item);
+                                        if files.is_empty() {
+                                            return false;
+                                        }
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.paste_files(files, None, window, cx)
+                                        });
+                                        true
+                                    }
+                                }),
+                        ),
                     )
                     .child(
                         tool("add_task", Glyph::Plus, cx)
@@ -1863,7 +1962,8 @@ impl Desktop {
             return;
         };
         let text = self.fields.name.read(cx).value();
-        if !self.preview
+        if self.busy
+            || !self.preview
             || draft.note.entry.format != "checklist"
             || text.trim().is_empty()
             || draft.note.entry.trashed
@@ -1883,12 +1983,22 @@ impl Desktop {
             .update(cx, |state, cx| state.set_value("", window, cx));
     }
 
-    fn change_tasks(&mut self, body: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn change_tasks(
+        &mut self,
+        body: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(draft) = &mut self.draft {
+            draft.note.body.zeroize();
             draft.note.body = body.clone();
-            draft
-                .body
-                .update(cx, |state, cx| state.set_value(body, window, cx));
+            draft.body.update(cx, |state, cx| {
+                state.replace_all(body, window, cx);
+                let _ = state.set_tokens(
+                    inline::content(&draft.note.body, &draft.note.attachments),
+                    cx,
+                );
+            });
             self.edited(cx);
         }
     }

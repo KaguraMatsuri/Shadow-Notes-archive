@@ -159,6 +159,7 @@ impl Desktop {
             Page::Attachments => "attachments",
             Page::AddAttachment(_) => "add_attachment",
             Page::Export(_) => "export_attachment",
+            Page::Media(_) => "preview",
             Page::AttachmentPassword(_) => "attachment_password",
             Page::RemoveAttachment(_) => "remove_attachment",
             Page::Purge => "delete_forever",
@@ -281,6 +282,19 @@ impl Desktop {
                 .child(hint(tr("attachment_optional"), cx))
                 .child(self.new_password("attachment_password", cx))
                 .child(self.confirm("add_attachment", cx)),
+            Page::Media(file) => {
+                let mut view = v_flex()
+                    .gap_3()
+                    .child(div().truncate().child(file.name.clone()));
+                if let Some(media) = self.media.current.as_ref() {
+                    view = view.child(media.element());
+                } else if file.protected {
+                    view = view
+                        .child(self.field("attachment_password", &self.fields.password, true, cx))
+                        .child(self.confirm("unlock", cx));
+                }
+                view
+            }
             Page::Export(file) => v_flex()
                 .gap_3()
                 .child(div().truncate().child(file.name.clone()))
@@ -315,6 +329,7 @@ impl Desktop {
             Page::Library => unreachable!(),
         };
         let width = match self.page {
+            Page::Media(_) => 720.,
             Page::Backups | Page::Attachments | Page::Import => 630.,
             Page::Auth => 418.,
             _ => 488.,
@@ -643,6 +658,7 @@ impl Desktop {
             let export = AttachmentRef::from(file);
             let change = export.clone();
             let remove = export.clone();
+            let insert = file.id.clone();
             list = list.child(
                 h_flex()
                     .id(("file", index))
@@ -651,6 +667,23 @@ impl Desktop {
                     .child(Icon::new(Glyph::Paperclip).small())
                     .child(div().flex_1().min_w_0().truncate().child(file.name.clone()))
                     .child(hint(format!("{} B", file.size), cx))
+                    .when(
+                        !draft.note.entry.trashed && !draft.note.entry.read_only,
+                        |row| {
+                            row.child(
+                                Button::new(("reinsert", index))
+                                    .ghost()
+                                    .small()
+                                    .icon(Glyph::Plus)
+                                    .accessibility_label(tr("add_attachment"))
+                                    .tooltip(tr("add_attachment"))
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.reinsert(&insert, window, cx)
+                                    })),
+                            )
+                        },
+                    )
                     .child(
                         tool("export_attachment", Glyph::Download, cx)
                             .disabled(self.busy)

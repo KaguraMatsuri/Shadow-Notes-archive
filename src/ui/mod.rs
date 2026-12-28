@@ -1,11 +1,17 @@
 //! Native GPUI window. Sensitive input models live only for the active page.
 mod appearance;
 mod dropdown;
+mod inline;
 mod library;
+mod media;
 mod motion;
 mod panels;
 #[cfg(all(test, feature = "desktop-tests"))]
 mod tests;
+#[cfg(target_os = "macos")]
+mod titlebar;
+#[cfg(target_os = "macos")]
+mod video;
 mod workflows;
 
 use anyhow::Result;
@@ -87,6 +93,7 @@ fn init_ui(cx: &mut App) {
     };
     cx.bind_keys([
         KeyBinding::new("cmd-/", Shortcuts, None),
+        KeyBinding::new("cmd-v", input::Paste, None),
         KeyBinding::new("cmd-shift-;", Palette, None),
         KeyBinding::new(new, NewNote, None),
         KeyBinding::new(save, Save, None),
@@ -159,6 +166,7 @@ enum Page {
     Attachments,
     AddAttachment(PathBuf),
     Export(AttachmentRef),
+    Media(AttachmentRef),
     AttachmentPassword(AttachmentRef),
     RemoveAttachment(AttachmentRef),
     Purge,
@@ -190,6 +198,8 @@ impl From<&Attachment> for AttachmentRef {
 
 struct Desktop {
     vault: Arc<Vault>,
+    #[cfg(target_os = "macos")]
+    _titlebar: Option<titlebar::Monitor>,
     unlocked: bool,
     exists: bool,
     quick: bool,
@@ -200,6 +210,9 @@ struct Desktop {
     notice: Option<String>,
     preference: String,
     palette: Option<Entity<gpui_component::command::CommandState>>,
+    paste_focus: Option<FocusHandle>,
+    task_target: Option<usize>,
+    media: media::Previews,
     menu: Entity<AppMenuBar>,
     focus: FocusHandle,
     fields: Fields,
@@ -255,12 +268,17 @@ impl Desktop {
         .detach();
         let this = Self {
             palette: None,
+            paste_focus: None,
+            task_target: None,
+            media: Default::default(),
             list_options,
             filters: Default::default(),
             selected: Default::default(),
             exists: vault.exists(),
             quick: false,
             vault,
+            #[cfg(target_os = "macos")]
+            _titlebar: titlebar::Monitor::install(),
             unlocked: false,
             page: Page::Auth,
             trash_plan: None,
@@ -420,6 +438,7 @@ impl Desktop {
         if self.busy || !self.flush(cx) {
             return;
         }
+        self.media.clear(window);
         self.timer = None;
         self.loading = None;
         self.failure = None;
@@ -432,6 +451,7 @@ impl Desktop {
             Tier::Medium
         };
         self.palette = None;
+        self.task_target = None;
         self.leaving_settings =
             self.unlocked && self.page == Page::Settings && page != Page::Library;
         self.palette_closing = false;
@@ -441,6 +461,11 @@ impl Desktop {
         self.page = page;
         self.focus.focus(window, cx);
         match &self.page {
+            Page::Media(file) if file.protected => {
+                self.fields
+                    .password
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
             Page::Auth
             | Page::Migration(_)
             | Page::Duplicate(_)
@@ -506,6 +531,7 @@ impl Desktop {
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let page = match self.page {
+            Page::Media(_) => Page::Library,
             Page::Migration(_) => {
                 if self.busy {
                     return;
@@ -554,6 +580,9 @@ impl Desktop {
             let outcome = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.busy = false;
+                if let Some(focus) = this.paste_focus.take() {
+                    focus.focus(window, cx);
+                }
                 match outcome {
                     Ok(value) => done(this, value, window, cx),
                     Err(error) => {
@@ -654,6 +683,15 @@ impl Render for Desktop {
             .text_color(colors.foreground)
             .text_sm()
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &input::Paste, window, cx| {
+                if this.page != Page::Library
+                    || !this.preview
+                    || !this.focus.is_focused(window)
+                    || !this.paste_preview(window, cx)
+                {
+                    cx.propagate();
+                }
+            }))
             .on_action(cx.listener(|this, _: &Palette, window, cx| this.toggle_palette(window, cx)))
             .on_action(
                 cx.listener(|this, _: &Shortcuts, window, cx| match this.page {
@@ -696,6 +734,7 @@ impl Render for Desktop {
             );
         }
         if self.page == Page::Library {
+            self.load_thumbnails(window, cx);
             let library = self.library(window, cx);
             frame
                 .overflow_hidden()

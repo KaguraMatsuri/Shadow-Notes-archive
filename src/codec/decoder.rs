@@ -115,3 +115,45 @@ impl Reader {
         )
     }
 }
+
+impl Reader {
+    pub(in crate::vault) fn open_part(
+        &self,
+        parent: &Key,
+        id: &str,
+        password: Option<&str>,
+    ) -> Result<(String, Key)> {
+        let part = self
+            .main
+            .data
+            .files
+            .iter()
+            .find(|p| p.info.id == id)
+            .context("not_found")?;
+        let owner = part.owner(&self.entry().id);
+        let key = part
+            .key
+            .unlock(parent, &file_context(owner, id), password)?;
+        Ok((owner.to_owned(), key))
+    }
+
+    pub(in crate::vault) fn read_part(
+        &self,
+        owner: &str,
+        id: &str,
+        key: &Key,
+        range: Range<u64>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let mut bytes = Zeroizing::new(Vec::new());
+        self.decode(
+            (owner, id),
+            self.main.stream(id)?,
+            key,
+            range,
+            &mut *bytes,
+            cancelled,
+        )?;
+        Ok(bytes)
+    }
+}

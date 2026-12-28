@@ -144,6 +144,7 @@ impl Desktop {
             self.fail(error, "lock_failed", cx);
             return;
         }
+        self.media.clear(window);
         self.palette = None;
         self.unlocked = false;
         self.filters = Default::default();
@@ -437,6 +438,7 @@ impl Desktop {
                     |this, _, window, cx| this.reload_note(Page::Attachments, window, cx),
                 );
             }
+            Page::Media(file) => self.preview_file(file, window, cx),
             Page::Export(file) => self.pick(Picker::Export(file), window, cx),
             Page::RemoveAttachment(file) => {
                 let Some(id) = self.active_id() else {
@@ -615,6 +617,16 @@ impl Desktop {
         match self.vault.read(&id, None) {
             Ok(note) => {
                 if let Some(draft) = &mut self.draft {
+                    if draft.note.body != note.body {
+                        // An explicit deletion must also invalidate stale undo entries.
+                        draft.body.update(cx, |body, cx| {
+                            body.set_value(
+                                inline::content(&note.body, &note.attachments),
+                                window,
+                                cx,
+                            );
+                        });
+                    }
                     draft.note = note;
                 }
                 self.go(page, window, cx);

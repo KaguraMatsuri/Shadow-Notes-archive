@@ -21,11 +21,13 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 #[path = "codec/mod.rs"]
 mod codec;
+mod inline;
 mod migration;
 mod tags;
 #[cfg(test)]
 use crate::store::HEAD;
 pub use codec::ExportedNote;
+pub use inline::{Media, PasteAt, PasteFile, reference, references};
 pub use migration::MigrationPrompt;
 pub use tags::{TagChange, TagInfo};
 
@@ -262,7 +264,24 @@ fn snippet(text: &Text) -> String {
     } else {
         &text.remarks
     };
-    body.chars()
+    let mut display = Zeroizing::new(String::new());
+    let mut start = 0;
+    for (range, id) in references(body) {
+        if range.start.saturating_sub(start) >= 480 {
+            break;
+        }
+        if let Some(file) = text.files.iter().find(|p| p.info.id == id) {
+            display.push_str(&body[start..range.start]);
+            display.push_str(&file.info.name);
+            start = range.end;
+            if display.len() >= 480 {
+                break;
+            }
+        }
+    }
+    display.extend(body[start..].chars().take(120));
+    display
+        .chars()
         .take(120)
         .collect::<String>()
         .replace(['\r', '\n'], " ")
@@ -1367,6 +1386,7 @@ impl Vault {
             .position(|p| p.info.id == attachment)
             .context("not_found")?;
         loaded.text.files.remove(i);
+        inline::remove_references(&mut loaded.text.body, attachment);
         room.save_loaded(self, room.catalog.rows[id].clone(), loaded)?;
         Ok(())
     }

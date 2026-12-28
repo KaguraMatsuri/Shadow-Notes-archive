@@ -1218,3 +1218,230 @@ fn motion_virtual_search_and_batch_trash(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn inline_paste_keeps_selection_history_and_files(cx: &mut TestAppContext) {
+    use gpui_kit::{ClipboardEntry, ClipboardItem, ExternalPaths, SharedString};
+    let (dir, handle, view) = motion_window(cx);
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.mp4");
+    std::fs::write(&a, b"abc").unwrap();
+    std::fs::write(&b, b"movie").unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        let body = view.read(cx).draft.as_ref().unwrap().body.clone();
+        window.click(("input", body.entity_id()), cx);
+        window.input("前后", cx);
+        body.update(cx, |input, cx| input.set_selected_range(3..3, cx));
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![
+                ClipboardEntry::ExternalPaths(ExternalPaths(vec![a, b].into())),
+                ClipboardEntry::String(gpui_kit::ClipboardString::new("fallback".into())),
+            ],
+        });
+        window.press("cmd-v", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let id = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let v = view.read(cx);
+            let draft = v.draft.as_ref().unwrap();
+            assert_eq!(draft.note.attachments.len(), 2);
+            assert_eq!(draft.body.read(cx).tokens().len(), 2);
+            assert!(draft.note.body.starts_with("前") && draft.note.body.ends_with("后"));
+            assert!(!draft.note.body.contains("fallback"));
+            let id = draft.note.entry.id.clone();
+            assert_eq!(v.vault.read(&id, None).unwrap().body, draft.note.body);
+            let resource = &draft.note.attachments[1].id;
+            assert_eq!(
+                &*v.vault.attachment_range(&id, resource, None, 1..4).unwrap(),
+                b"ovi"
+            );
+            window.press("cmd-z", cx);
+            assert_eq!(
+                view.read(cx).draft.as_ref().unwrap().body.read(cx).value(),
+                "前后"
+            );
+            window.press("cmd-shift-z", cx);
+            assert_eq!(
+                view.read(cx).draft.as_ref().unwrap().body.read(cx).value(),
+                view.read(cx).draft.as_ref().unwrap().note.body
+            );
+            id
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx)
+                .draft
+                .as_ref()
+                .unwrap()
+                .body
+                .read(cx)
+                .tokens()
+                .len(),
+            2
+        );
+        window.click("markdown", cx);
+        window.click("preview", cx);
+        window.render_frame(cx);
+        assert!(window.find(("inline", 3usize)).visible());
+        window.click("edit", cx);
+        window.render_frame(cx);
+        let body = view.read(cx).draft.as_ref().unwrap().body.clone();
+        window.click(("input", body.entity_id()), cx);
+        cx.write_to_clipboard(ClipboardItem::new_string("text".into()));
+        window.press("cmd-v", cx);
+        assert!(body.read(cx).value().contains("text"));
+        assert_eq!(
+            view.read(cx).draft.as_ref().unwrap().note.attachments.len(),
+            2
+        );
+        assert!(window.try_find(SharedString::from(id)).is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn inline_checklist_paste_and_drag(cx: &mut TestAppContext) {
+    let (dir, handle, view) = motion_window(cx);
+    let path = dir.path().join("doc.txt");
+    std::fs::write(&path, b"document").unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.change_tasks("- [ ] one\n- [x] two".into(), window, cx)
+        });
+        window.click("checklist", cx);
+        window.render_frame(cx);
+        window.click(("task", 0usize), cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem {
+            entries: vec![gpui_kit::ClipboardEntry::ExternalPaths(
+                gpui_kit::ExternalPaths(vec![path].into()),
+            )],
+        });
+        window.press("cmd-v", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let draft = view.read(cx).draft.as_ref().unwrap();
+        assert_eq!(draft.note.attachments.len(), 1);
+        let marker = shadow_notes::reference(&draft.note.attachments[0].id);
+        assert!(draft.note.body.lines().next().unwrap().ends_with(&marker));
+        let start = draft.note.body.find(&marker).unwrap();
+        window.drag_to(("inline", start), ("task-row", 1usize), cx);
+        window.render_frame(cx);
+        let draft = view.read(cx).draft.as_ref().unwrap();
+        assert!(draft.note.body.lines().nth(1).unwrap().ends_with(&marker));
+        window.drag_to(("task-row", 1usize), ("task-row", 0usize), cx);
+        window.render_frame(cx);
+        let draft = view.read(cx).draft.as_ref().unwrap();
+        assert!(draft.note.body.lines().next().unwrap().ends_with(&marker));
+        assert_eq!(draft.note.attachments.len(), 1);
+        window.click("lock", cx);
+        assert!(view.read(cx).draft.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn inline_screenshot_preview_and_lock(cx: &mut TestAppContext) {
+    use base64::Engine;
+    let (_dir, handle, view) = motion_window(cx);
+    let bytes = base64::engine::general_purpose::STANDARD.decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    ).unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        let body = view.read(cx).draft.as_ref().unwrap().body.clone();
+        window.click(("input", body.entity_id()), cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(
+            &gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, bytes),
+        ));
+        window.dispatch_action(Box::new(super::input::Paste), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let v = view.read(cx);
+        let file = &v.draft.as_ref().unwrap().note.attachments[0];
+        assert!(v.media.thumbnails[&file.id].is_some());
+        window.click(("inline", 0usize), cx);
+        window.render_frame(cx);
+        assert!(matches!(view.read(cx).page, Page::Media(_)));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(matches!(
+            view.read(cx).media.current,
+            Some(super::media::Preview::Image(_))
+        ));
+        window.click("lock", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert!(v.media.current.is_none() && v.media.thumbnails.is_empty() && v.draft.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn inline_reinsert_and_remove_are_distinct(cx: &mut TestAppContext) {
+    let (dir, handle, view) = motion_window(cx);
+    let path = dir.path().join("test.txt");
+    std::fs::write(&path, b"document").unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        let body = view.read(cx).draft.as_ref().unwrap().body.clone();
+        window.click(("input", body.entity_id()), cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem {
+            entries: vec![gpui_kit::ClipboardEntry::ExternalPaths(
+                gpui_kit::ExternalPaths(vec![path].into()),
+            )],
+        });
+        window.press("cmd-v", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("cmd-z", cx);
+        window.click("attachments", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).draft.as_ref().unwrap().note.body.is_empty());
+        window.click(("reinsert", 0usize), cx);
+        window.render_frame(cx);
+        let draft = view.read(cx).draft.as_ref().unwrap();
+        assert_eq!(draft.note.attachments.len(), 1);
+        assert_eq!(draft.body.read(cx).tokens().len(), 1);
+        window.click("attachments", cx);
+        window.render_frame(cx);
+        window.click("remove_attachment", cx);
+        window.render_frame(cx);
+        window.click("remove_attachment", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let v = view.read(cx);
+        let draft = v.draft.as_ref().unwrap();
+        assert!(draft.note.attachments.is_empty() && draft.note.body.is_empty());
+        assert!(draft.body.read(cx).value().is_empty());
+        assert!(
+            v.vault
+                .read(&draft.note.entry.id, None)
+                .unwrap()
+                .body
+                .is_empty()
+        );
+    })
+    .unwrap();
+}
