@@ -21,9 +21,11 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 #[path = "codec/mod.rs"]
 mod codec;
+mod tags;
 #[cfg(test)]
 use crate::store::HEAD;
 pub use codec::ExportedNote;
+pub use tags::{TagChange, TagInfo};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NoteOrder {
@@ -80,10 +82,18 @@ pub struct Note {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Part {
+    // Original authenticated resource identity survives a copy. No file reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
     info: Attachment,
     key: Envelope,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     object: String,
+}
+impl Part {
+    fn owner<'a>(&'a self, note: &'a str) -> &'a str {
+        self.origin.as_deref().unwrap_or(note)
+    }
 }
 impl Drop for Part {
     fn drop(&mut self) {
@@ -122,6 +132,8 @@ impl Loaded {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Row {
+    #[serde(default)]
+    tag_ids: Vec<String>,
     entry: Entry,
     created: i64,
     key: Envelope,
@@ -140,6 +152,8 @@ impl Drop for Row {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Catalog {
+    #[serde(default)]
+    tags: BTreeMap<String, tags::Tag>,
     rows: BTreeMap<String, Row>,
 }
 impl Catalog {
@@ -262,11 +276,12 @@ impl Room {
                 )?)?
             }
         };
-        let catalog: Catalog = store::decode(
+        let mut catalog: Catalog = store::decode(
             &root,
             &serde_json::to_string(&head.header)?,
             &STANDARD.decode(head.index)?,
         )?;
+        catalog.index_tags()?;
         for (id, row) in &catalog.rows {
             ensure!(
                 (head.header.version == 2) == row.index.is_some()
@@ -322,7 +337,13 @@ impl Room {
         }
         Ok(())
     }
-    fn commit(&mut self, vault: &Vault, catalog: Catalog, master: Option<Master>) -> Result<()> {
+    fn commit(
+        &mut self,
+        vault: &Vault,
+        mut catalog: Catalog,
+        master: Option<Master>,
+    ) -> Result<()> {
+        catalog.index_tags()?;
         let mut next = self.header.clone();
         next.revision = next.revision.checked_add(1).context("invalid_data")?;
         if let Some(m) = master {
@@ -395,6 +416,75 @@ pub enum NoteAction {
     Tag(String, bool),
 }
 impl Vault {
+    pub fn duplicate_note(&self, id: &str, password: &str, tier: Tier) -> Result<Note> {
+        ensure!(!password.is_empty(), "password_required");
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        let source = room.catalog.rows.get(id).context("not_found")?;
+        let old = match room.cache.get(id) {
+            Some(loaded) => loaded.key.clone(),
+            None => source.key.unlock(&room.root, &note_context(id), None)?,
+        };
+        let reader = room
+            .v2()
+            .then(|| codec::Reader::open(&self.dir, source, &old))
+            .transpose()?;
+        let mut text: Text = if let Some(input) = &reader {
+            input.text(&old, &|| false)?
+        } else {
+            store::decode(
+                &old,
+                &body_context(id),
+                &store::get(&self.dir, &source.body)?,
+            )?
+        };
+        let new_id = fresh_id();
+        let key = crypto::new_key();
+        let mut row = source.clone();
+        row.entry.id = new_id.clone();
+        row.key = Envelope::new(
+            &room.root,
+            &note_context(&new_id),
+            Some(password),
+            tier,
+            &key,
+        )?;
+        row.entry.protected = true;
+        row.entry.preview.zeroize();
+        row.snippet.zeroize();
+        row.created = chrono::Utc::now().timestamp();
+        row.entry.created = row.created;
+        row.entry.updated = row.created;
+        row.index = None;
+        for part in &mut text.files {
+            let owner = part.origin.get_or_insert_with(|| id.into());
+            part.key = part
+                .key
+                .reparent(&old, &key, &file_context(owner, &part.info.id))?;
+            if !room.v2() {
+                ensure!(
+                    store::file_digest(&store::path(&self.dir, &part.object)?)? == part.object,
+                    "invalid_data"
+                );
+            }
+        }
+        let loaded = Loaded { key, text };
+        if let Some(reader) = reader {
+            codec::write_from(&self.dir, &mut row, &loaded, vec![], Some(&reader))?;
+        } else {
+            room.store_note(self, &mut row, &loaded, vec![])?;
+        }
+        let note = loaded.note(&row);
+        let mut catalog = room.catalog.clone();
+        let path = store::object_path(&self.dir, &row.body, room.v2())?;
+        catalog.rows.insert(new_id.clone(), row);
+        if let Err(err) = room.commit(self, catalog, None) {
+            let _ = fs::remove_file(path);
+            return Err(err);
+        }
+        room.remember(new_id, loaded);
+        Ok(note)
+    }
     pub fn change_notes(&self, ids: &BTreeSet<String>, action: &NoteAction) -> Result<()> {
         ensure!(!ids.is_empty(), "not_found");
         let mut guard = self.state()?;
@@ -922,6 +1012,7 @@ impl Vault {
                 &key,
             )?;
             let row = Row {
+                tag_ids: vec![],
                 entry,
                 created: chrono::Utc::now().timestamp(),
                 key: envelope,
@@ -1004,7 +1095,7 @@ impl Vault {
                 .iter_mut()
                 .find(|p| p.info.id == file)
                 .context("not_found")?;
-            let context = file_context(id, file);
+            let context = file_context(part.owner(id), file);
             let key = part.key.unlock(&loaded.key, &context, old)?;
             part.key = Envelope::new(&loaded.key, &context, new, tier, &key)?;
             part.info.protected = new.is_some();
@@ -1111,7 +1202,7 @@ impl Vault {
             .iter()
             .find(|p| p.info.id == attachment)
             .context("not_found")?;
-        let context = file_context(id, attachment);
+        let context = file_context(part.owner(id), attachment);
         let key = part.key.unlock(&loaded.key, &context, password)?;
         let source = store::path(&self.dir, &part.object)?;
         ensure!(source.symlink_metadata()?.is_file(), "invalid_data");
@@ -1208,6 +1299,7 @@ impl Vault {
                 preview: String::new(),
             };
             let mut row = Row {
+                tag_ids: vec![],
                 entry,
                 created: date(note.created_at.as_deref()),
                 key: envelope,
@@ -1366,6 +1458,7 @@ fn make_part<'a, R: std::io::Read + 'a>(
         store::write_attachment(dir, &mut file.input, file.size, &key, &context)?
     };
     Ok(Part {
+        origin: None,
         info: Attachment {
             id: aid,
             name: file.name.into(),

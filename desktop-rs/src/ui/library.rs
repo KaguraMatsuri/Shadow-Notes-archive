@@ -80,6 +80,23 @@ impl Desktop {
             )
             .separator();
         if !trash {
+            if entries.len() == 1 {
+                let id = entries[0].id.clone();
+                let w = weak.clone();
+                menu = menu.item(PopupMenuItem::new(tr("duplicate")).on_click(
+                    move |_, window, cx| {
+                        let _ = w.update(cx, |v, cx| {
+                            if v.entries.iter().any(|e| e.id == id && e.protected)
+                                && !v.vault.cached(&id)
+                            {
+                                v.go(Page::UnlockCopy(id.clone()), window, cx);
+                            } else {
+                                v.go(Page::Duplicate(id.clone()), window, cx);
+                            }
+                        });
+                    },
+                ));
+            }
             menu = menu
                 .item(action(
                     tr(if pinned { "unpin" } else { "pin" }),
@@ -412,10 +429,16 @@ fn debounce(elapsed: Duration) -> Duration {
 
 impl Desktop {
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
-        match self.vault.list() {
-            Ok(entries) => {
+        match self
+            .vault
+            .list()
+            .and_then(|entries| Ok((entries, self.vault.tags()?)))
+        {
+            Ok((entries, tree)) => {
                 self.entries.zeroize();
                 self.entries = entries;
+                self.tree.zeroize();
+                self.tree = tree;
                 sort_entries(&mut self.entries, self.list_options);
                 self.refresh_filter(cx);
             }
@@ -737,11 +760,7 @@ impl Desktop {
     }
 
     pub(super) fn tags(&self) -> BTreeSet<String> {
-        self.entries
-            .iter()
-            .filter(|note| !note.trashed)
-            .flat_map(|entry| entry.tags.iter().cloned())
-            .collect()
+        self.tree.iter().map(|t| t.path.clone()).collect()
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -796,21 +815,47 @@ impl Desktop {
             .overflow_y_scroll()
             .child(self.nav_link(4, Folder::Untagged, Glyph::Tag, None, cx));
         let query = self.tag_query.read(cx).value().trim().to_lowercase();
-        for (index, tag) in self.tags().into_iter().enumerate() {
-            if !query.is_empty() && !tag.to_lowercase().contains(&query) {
+        let parents: HashSet<_> = self.tree.iter().filter_map(|t| t.parent.as_ref()).collect();
+        let mut hidden = HashSet::new();
+        for (index, tag) in self.tree.iter().enumerate() {
+            if query.is_empty()
+                && tag
+                    .parent
+                    .as_ref()
+                    .is_some_and(|p| hidden.contains(p) || self.collapsed.contains(p))
+            {
+                hidden.insert(tag.id.clone());
                 continue;
             }
-            tags = tags.child(self.nav_link(index + 5, Folder::Tag(tag), Glyph::Hash, None, cx));
+            if !query.is_empty() && !tag.path.to_lowercase().contains(&query) {
+                continue;
+            }
+            tags = tags.child(self.tag_row(index, tag, parents.contains(&tag.id), cx));
         }
         nav.child(
-            div()
-                .px_5()
-                .pt_6()
+            h_flex()
+                .px_3()
+                .pt_4()
                 .pb_2()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.muted_foreground)
-                .child(tr("tags")),
+                .on_drop(cx.listener(|this, drag: &TagDrag, window, cx| {
+                    this.edit_tag(
+                        shadow_notes::TagChange::Move {
+                            id: drag.id.clone(),
+                            parent: None,
+                        },
+                        window,
+                        cx,
+                    )
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.muted_foreground)
+                        .child(tr("tags")),
+                )
+                .child(self.goto("new_tag", Glyph::Plus, Page::CreateTag(None), cx)),
         )
         .child(
             div().px_2().pb_2().child(
@@ -1540,5 +1585,165 @@ mod option_tests {
         assert!(f.accepts(&entries[0], &Folder::All, o, false));
         entries[0].trashed = true;
         assert!(!f.accepts(&entries[0], &Folder::All, o, true));
+    }
+}
+
+#[derive(Clone)]
+struct TagDrag {
+    id: String,
+    name: String,
+}
+impl Render for TagDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .bg(cx.theme().background)
+            .px_2()
+            .child(self.name.clone())
+    }
+}
+impl Desktop {
+    pub(super) fn edit_tag(
+        &mut self,
+        change: shadow_notes::TagChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || !self.flush(cx) {
+            return;
+        }
+        self.loading = None;
+        let selected = self
+            .tree
+            .iter()
+            .find(|t| self.folder == Folder::Tag(t.path.clone()))
+            .map(|t| t.id.clone());
+        let filters: HashSet<_> = self
+            .tree
+            .iter()
+            .filter(|t| self.filters.tags.contains(&t.path))
+            .map(|t| t.id.clone())
+            .collect();
+        let parent = match &change {
+            shadow_notes::TagChange::Create { parent, .. }
+            | shadow_notes::TagChange::Move { parent, .. } => parent.clone(),
+            _ => None,
+        };
+        self.work(
+            window,
+            cx,
+            "save_failed",
+            move |v| v.change_tag(change),
+            move |this, _, window, cx| {
+                if let Some(parent) = parent {
+                    this.collapsed.remove(&parent);
+                }
+                this.go(Page::Library, window, cx);
+                this.refresh(cx);
+                if let Some(id) = selected {
+                    this.folder = this
+                        .tree
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map(|t| Folder::Tag(t.path.clone()))
+                        .unwrap_or_default();
+                }
+                this.filters.tags = this
+                    .tree
+                    .iter()
+                    .filter(|t| filters.contains(&t.id))
+                    .map(|t| t.path.clone())
+                    .collect();
+                if let Some(d) = this.draft.as_mut()
+                    && let Some(entry) = this.entries.iter().find(|e| e.id == d.note.entry.id)
+                {
+                    d.note.entry.tags.clone_from(&entry.tags);
+                }
+                this.refresh_filter(cx);
+            },
+        );
+    }
+    fn tag_row(
+        &self,
+        index: usize,
+        tag: &shadow_notes::TagInfo,
+        branch: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let weak = cx.weak_entity();
+        let id = tag.id.clone();
+        let dest = id.clone();
+        let toggle = id.clone();
+        let folder = Folder::Tag(tag.path.clone());
+        let folded = self.collapsed.contains(&id);
+        let depth = tag.path.matches('/').count().min(6);
+        h_flex()
+            .id(("tree-tag", index))
+            .mx_2()
+            .h(px(34.))
+            .pl(px(6. + depth as f32 * 14.))
+            .gap_1()
+            .rounded_md()
+            .cursor_pointer()
+            .flex_shrink_0()
+            .when(self.folder == folder, |r| r.bg(cx.theme().sidebar_accent))
+            .hover(|r| r.bg(cx.theme().sidebar_accent))
+            .when(branch, |r| {
+                r.child(
+                    Button::new(("fold", index))
+                        .ghost()
+                        .xsmall()
+                        .icon(if folded {
+                            Glyph::ChevronRight
+                        } else {
+                            Glyph::ChevronDown
+                        })
+                        .accessibility_label(tag.name.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if !this.collapsed.remove(&toggle) {
+                                this.collapsed.insert(toggle.clone());
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(!branch, |r| r.child(Icon::new(Glyph::Hash).small()))
+            .child(div().flex_1().truncate().child(tag.name.clone()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.change_folder(folder.clone(), window, cx)
+            }))
+            .on_drag(
+                TagDrag {
+                    id: id.clone(),
+                    name: tag.name.clone(),
+                },
+                |drag, _, _, cx| cx.new(|_| drag.clone()),
+            )
+            .on_drop(cx.listener(move |this, drag: &TagDrag, window, cx| {
+                this.edit_tag(
+                    shadow_notes::TagChange::Move {
+                        id: drag.id.clone(),
+                        parent: Some(dest.clone()),
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .context_menu(move |mut menu, _, _| {
+                for (label, page) in [
+                    ("rename_tag", Page::RenameTag(id.clone())),
+                    ("subtag", Page::CreateTag(Some(id.clone()))),
+                    ("delete_tag", Page::DeleteTag(id.clone())),
+                ] {
+                    let w = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(tr(label)).on_click(
+                        move |_, window, cx| {
+                            let _ = w.update(cx, |v, cx| v.go(page.clone(), window, cx));
+                        },
+                    ));
+                }
+                menu
+            })
+            .into_any_element()
     }
 }

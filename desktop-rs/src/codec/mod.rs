@@ -23,7 +23,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(super) use encoder::{Input, write};
+pub(super) use encoder::{Input, write, write_from};
 pub(super) use reader::Reader;
 
 // A portable copy has its own wrapping key. It must never carry the root of
@@ -140,9 +140,15 @@ impl Vault {
         let key = row.key.unlock(&root, &note_context(id), note_password)?;
         drop(root);
         let parent = crypto::new_key();
+        // Catalog-only tag changes must also be reflected inside the note-key
+        // protected manifest of a portable copy, never outside its protection.
+        let mut main = Reader::open(&self.dir, &row, &key)?.main;
+        main.data.entry.tags.clone_from(&row.entry.tags);
+        let index = store::encode(&key, &index_context(id), &main)?;
+        ensure!(index.len() as u64 <= MAX_INDEX, "too_large");
         let access = Access {
             id: id.to_owned(),
-            index: row.index.clone().context("invalid_data")?,
+            index: store::digest(&index),
             key: Envelope::new(&parent, &note_context(id), note_password, tier, &key)?,
         };
         let footer = serde_json::to_vec(&Footer {
@@ -153,6 +159,13 @@ impl Vault {
         let path = store::object_path(&self.dir, &row.body, true)?;
         ensure!(path.symlink_metadata()?.is_file(), "invalid_data");
         let mut input = File::open(path)?;
+        let mut locator = [0; 16];
+        let end = input.seek(SeekFrom::End(-16))?;
+        input.read_exact(&mut locator)?;
+        let mut remaining = end
+            .checked_sub(u64::from_le_bytes(locator[..8].try_into()?))
+            .context("invalid_data")?;
+        input.rewind()?;
         let mut hash = Sha256::new();
         let mut buffer = vec![0; CHUNK];
         loop {
@@ -162,9 +175,15 @@ impl Vault {
                 break;
             }
             hash.update(&buffer[..len]);
-            out.write_all(&buffer[..len])?;
+            let n = remaining.min(len as u64) as usize;
+            out.write_all(&buffer[..n])?;
+            remaining -= n as u64;
         }
         ensure!(hex::encode(hash.finalize()) == row.body, "invalid_data");
+        ensure!(remaining == 0, "invalid_data");
+        out.write_all(&index)?;
+        out.write_all(&(index.len() as u64).to_le_bytes())?;
+        out.write_all(MAGIC)?;
         out.write_all(&footer)?;
         out.write_all(&(footer.len() as u64).to_le_bytes())?;
         out.write_all(PORTABLE)?;
@@ -177,7 +196,7 @@ impl Vault {
                 .catalog
                 .rows
                 .get(id)
-                .is_some_and(|r| r.body == row.body),
+                .is_some_and(|r| r.body == row.body && r.entry.tags == row.entry.tags),
             "conflict"
         );
         out.persist_noclobber(dest)?;

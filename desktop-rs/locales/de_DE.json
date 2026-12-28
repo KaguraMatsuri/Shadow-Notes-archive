@@ -1,5 +1,8 @@
 {
   "auto": "Automatisch",
+  "duplicate": "Duplizieren",
+  "subtag": "Subtag hinzufügen",
+  "confirm_tag_delete": "Möchtest du diesen Tag wirklich löschen? Wenn du einen Tag löschst, werden seine Subtags und Notizen nicht gelöscht.",
   "prevent_editing": "Bearbeiten verhindern",
   "sort_by": "Sortieren nach",
   "modified": "Änderungsdatum",

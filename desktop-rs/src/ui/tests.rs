@@ -278,3 +278,84 @@ fn switching_and_lock_discard_pending_reads_and_preserve_the_latest_draft(cx: &m
         [0x45]
     );
 }
+
+#[gpui_kit::test]
+fn duplicate_with_password_and_manage_tags(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let v = Arc::new(Vault::open(tmp.path()).unwrap());
+    v.create("session", Tier::Low).unwrap();
+    let n = v.save(&Default::default()).unwrap();
+    v.protect(&n.entry.id, None, None, Some("original"), Tier::Low)
+        .unwrap();
+    v.lock().unwrap();
+    cx.update(init_ui);
+    let mut desktop = None;
+    let handle = cx.open_window(size(px(1180.), px(780.)), |window, cx| {
+        let view = cx.new(|cx| Desktop::new(v.clone(), "en_US".into(), window, cx));
+        desktop = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let desktop = desktop.unwrap();
+    for (i, secret) in ["session", "original"].iter().enumerate() {
+        cx.update_window(handle.into(), |_, window, cx| {
+            if i == 1 {
+                desktop.update(cx, |view, cx| {
+                    view.go(Page::UnlockCopy(n.entry.id.clone()), window, cx)
+                });
+            }
+            window.render_frame(cx);
+            let field = desktop.read(cx).fields.password.entity_id();
+            window.click(("input", field), cx);
+            window.input(secret, cx);
+            window.click("unlock", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let d = desktop.read(cx);
+        assert!(matches!(d.page, Page::Duplicate(_)));
+        assert!(d.fields.password.read(cx).value().is_empty());
+        let pw = d.fields.password.entity_id();
+        let confirm = d.fields.confirm.entity_id();
+        window.click(("input", pw), cx);
+        window.input("copy", cx);
+        window.click("duplicate", cx);
+        assert!(desktop.read(cx).failure.is_some());
+        assert_eq!(v.list().unwrap().len(), 1);
+        window.click(("input", confirm), cx);
+        window.input("copy", cx);
+        window.click("duplicate", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let d = desktop.read(cx);
+        assert!(d.page == Page::Library);
+        assert_ne!(d.draft.as_ref().unwrap().note.entry.id, n.entry.id);
+        window.click("new_tag", cx);
+        window.render_frame(cx);
+        let name = desktop.read(cx).fields.name.entity_id();
+        window.click(("input", name), cx);
+        window.input("parent", cx);
+        window.click("save", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        let parent = desktop.read(cx).tree[0].id.clone();
+        desktop.update(cx, |view, cx| {
+            view.go(Page::CreateTag(Some(parent)), window, cx)
+        });
+        window.render_frame(cx);
+        let name = desktop.read(cx).fields.name.entity_id();
+        window.click(("input", name), cx);
+        window.input("child", cx);
+        window.click("save", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(v.tags().unwrap()[1].path, "parent/child");
+}

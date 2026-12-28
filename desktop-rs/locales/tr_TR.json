@@ -1,5 +1,8 @@
 {
   "auto": "Otomatik",
+  "duplicate": "Çoğalt",
+  "subtag": "Alt etiket ekle",
+  "confirm_tag_delete": "Bu etiketi silmek istediğinize emin misiniz? Bir etiketi silmek, alt etiketlerini veya notlarını silmez.",
   "prevent_editing": "Düzenlemeyi engelle",
   "sort_by": "Şuna göre sırala",
   "modified": "Değiştirilme tarihi",

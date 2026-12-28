@@ -4,13 +4,14 @@ use std::ops::Range;
 impl Reader {
     fn decode(
         &self,
-        resource: &str,
+        identity: (&str, &str),
         stream: &Stream,
         key: &Key,
         range: Range<u64>,
         output: &mut impl Write,
         cancelled: &impl Fn() -> bool,
     ) -> Result<()> {
+        let (owner, resource) = identity;
         ensure!(
             range.start <= range.end && range.end <= stream.size,
             "invalid_data"
@@ -23,7 +24,7 @@ impl Reader {
             ensure!(!cancelled(), "locked");
             let block = &stream.blocks[ordinal];
             let bytes = self.ciphertext(block)?;
-            let aad = context(&self.entry().id, resource, stream.size, ordinal, block.lz4);
+            let aad = context(owner, resource, stream.size, ordinal, block.lz4);
             let plain = compression::unpack(
                 crypto::open(key, &aad, &bytes)?,
                 block.lz4,
@@ -47,7 +48,7 @@ impl Reader {
         let mut bytes = Zeroizing::new(Vec::new());
         let size = self.main.note.size;
         self.decode(
-            "note",
+            (&self.entry().id, "note"),
             &self.main.note,
             &body_key,
             0..size,
@@ -80,11 +81,12 @@ impl Reader {
             .iter()
             .find(|p| p.info.id == id)
             .context("not_found")?;
+        let owner = part.owner(&self.entry().id);
         let key = part
             .key
-            .unlock(parent, &file_context(&self.entry().id, id), password)?;
+            .unlock(parent, &file_context(owner, id), password)?;
         self.decode(
-            id,
+            (owner, id),
             stream,
             &key,
             range.unwrap_or(0..stream.size),

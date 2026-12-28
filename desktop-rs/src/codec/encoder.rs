@@ -82,6 +82,15 @@ pub(in crate::vault) fn write(
     loaded: &Loaded,
     inputs: Vec<Input<'_>>,
 ) -> Result<()> {
+    write_from(dir, row, loaded, inputs, None)
+}
+pub(in crate::vault) fn write_from(
+    dir: &Path,
+    row: &mut Row,
+    loaded: &Loaded,
+    inputs: Vec<Input<'_>>,
+    source: Option<&Reader>,
+) -> Result<()> {
     let id = &row.entry.id;
     let key = &loaded.key;
     let prior = row
@@ -135,7 +144,7 @@ pub(in crate::vault) fn write(
             });
             encoder.stream(&info.id, mime, info.size, &source.key, &mut source.reader)?
         } else {
-            encoder.retain(prior.as_ref().context("invalid_data")?, &info.id)?
+            encoder.retain(source.or(prior.as_ref()).context("invalid_data")?, &info.id)?
         };
         main.insert(info.id.clone(), stream);
     }

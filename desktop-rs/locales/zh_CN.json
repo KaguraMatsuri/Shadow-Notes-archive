@@ -1,5 +1,8 @@
 {
   "auto": "自动",
+  "duplicate": "复制",
+  "subtag": "添加子标签",
+  "confirm_tag_delete": "您确定要删除此标签吗？删除标签不会删除其子标签或笔记。",
   "prevent_editing": "禁止编辑",
   "sort_by": "排序方式",
   "modified": "修改日期",

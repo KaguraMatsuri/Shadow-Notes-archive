@@ -1,5 +1,8 @@
 {
   "auto": "Automático",
+  "duplicate": "Duplicar",
+  "subtag": "Adicionar subtag",
+  "confirm_tag_delete": "Você tem certeza que deseja excluir esta tag? Excluir uma tag não excluirá as subtags nem as notas dela.",
   "prevent_editing": "Impedir a edição",
   "sort_by": "Ordenar por",
   "modified": "Data de modificação",

@@ -1,5 +1,8 @@
 {
   "auto": "Automatique",
+  "duplicate": "Dupliquer",
+  "subtag": "Ajouter un sous-tag",
+  "confirm_tag_delete": "Êtes-vous sûr de vouloir supprimer ce tag ? La suppression d’un tag ne supprimera ni ses sous-tags ni les notes qui lui sont associées.",
   "prevent_editing": "Empêcher la modification",
   "sort_by": "Trier par",
   "modified": "Date de modification",

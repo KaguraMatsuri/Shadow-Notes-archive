@@ -87,6 +87,7 @@ impl Desktop {
         match self.page {
             Page::Auth => !self.exists,
             Page::MasterPassword
+            | Page::Duplicate(_)
             | Page::NotePassword
             | Page::AttachmentPassword(_)
             | Page::AddAttachment(_) => true,
@@ -136,6 +137,8 @@ impl Desktop {
         self.loading = None;
         self.quick = self.vault.quick_available();
         self.entries.zeroize();
+        self.tree.zeroize();
+        self.collapsed.clear();
         self.visible.clear();
         self.draft = None;
         self.folder = Folder::All;
@@ -193,14 +196,20 @@ impl Desktop {
                     |this, _, window, cx| this.enter(window, cx),
                 );
             }
-            Page::UnlockNote(id) => {
+            Page::UnlockNote(id) | Page::UnlockCopy(id) => {
                 let password = self.fields.value(cx);
                 self.work(
                     window,
                     cx,
                     "unlock_failed",
                     move |v| v.read(&id, Some(&password)),
-                    |this, note, window, cx| {
+                    |this, mut note, window, cx| {
+                        if matches!(this.page, Page::UnlockCopy(_)) {
+                            let id = note.entry.id.clone();
+                            note.zeroize();
+                            this.go(Page::Duplicate(id), window, cx);
+                            return;
+                        }
                         this.go(Page::Library, window, cx);
                         this.focus_note(note, window, cx);
                         this.refresh(cx);
@@ -210,8 +219,48 @@ impl Desktop {
             Page::MasterPassword | Page::AttachmentPassword(_) | Page::NotePassword => {
                 self.protect(false, window, cx)
             }
+            Page::Duplicate(id) => {
+                let Some(password) = self.verified_password(false, cx) else {
+                    return;
+                };
+                self.work(
+                    window,
+                    cx,
+                    "save_failed",
+                    move |v| v.duplicate_note(&id, &password, tier),
+                    |this, note, window, cx| {
+                        this.go(Page::Library, window, cx);
+                        this.focus_note(note, window, cx);
+                        this.refresh(cx);
+                    },
+                );
+            }
+            Page::CreateTag(parent) => self.edit_tag(
+                shadow_notes::TagChange::Create {
+                    parent,
+                    name: self.fields.name.read(cx).value().to_string(),
+                },
+                window,
+                cx,
+            ),
+            Page::RenameTag(id) => self.edit_tag(
+                shadow_notes::TagChange::Rename {
+                    id,
+                    name: self.fields.name.read(cx).value().to_string(),
+                },
+                window,
+                cx,
+            ),
+            Page::DeleteTag(id) => self.edit_tag(shadow_notes::TagChange::Delete(id), window, cx),
             Page::Tags => {
-                let tag = self.fields.name.read(cx).value().trim().to_owned();
+                let mut tag = self.fields.name.read(cx).value().trim().to_owned();
+                if let Some(existing) = self
+                    .tree
+                    .iter()
+                    .find(|t| t.path.to_lowercase() == tag.to_lowercase())
+                {
+                    tag.clone_from(&existing.path);
+                }
                 if tag.is_empty() {
                     return;
                 }

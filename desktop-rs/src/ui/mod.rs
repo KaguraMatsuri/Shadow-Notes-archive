@@ -113,6 +113,11 @@ enum Page {
     Language,
     MasterPassword,
     NotePassword,
+    Duplicate(String),
+    UnlockCopy(String),
+    CreateTag(Option<String>),
+    RenameTag(String),
+    DeleteTag(String),
     UnlockNote(String),
     Tags,
     Attachments,
@@ -172,6 +177,8 @@ struct Desktop {
     visible: Vec<usize>,
     draft: Option<Draft>,
     preview: bool,
+    tree: Vec<shadow_notes::TagInfo>,
+    collapsed: std::collections::BTreeSet<String>,
     tag_query: Entity<InputState>,
     _tag_listener: Subscription,
     _search_listener: Subscription,
@@ -215,6 +222,8 @@ impl Desktop {
             visible: vec![],
             draft: None,
             preview: false,
+            tree: vec![],
+            collapsed: Default::default(),
             tag_query,
             _tag_listener: tag_listener,
             _search_listener: search_listener,
@@ -345,12 +354,28 @@ impl Desktop {
         self.page = page;
         self.focus.focus(window, cx);
         match &self.page {
-            Page::Auth | Page::UnlockNote(_) | Page::Export(_) => {
+            Page::Auth
+            | Page::Duplicate(_)
+            | Page::UnlockCopy(_)
+            | Page::UnlockNote(_)
+            | Page::Export(_) => {
                 self.fields
                     .password
                     .update(cx, |input, cx| input.focus(window, cx));
             }
-            Page::Tags => self
+            Page::RenameTag(id) => {
+                let name = self
+                    .tree
+                    .iter()
+                    .find(|t| &t.id == id)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+                self.fields.name.update(cx, |input, cx| {
+                    input.set_value(name, window, cx);
+                    input.focus(window, cx);
+                });
+            }
+            Page::CreateTag(_) | Page::Tags => self
                 .fields
                 .name
                 .update(cx, |input, cx| input.focus(window, cx)),

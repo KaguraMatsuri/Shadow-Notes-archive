@@ -1,5 +1,8 @@
 {
   "auto": "自動",
+  "duplicate": "複製",
+  "subtag": "サブタグを追加",
+  "confirm_tag_delete": "本当にこのタグを削除しますか？タグを削除しても、サブタグやそのメモは削除されません。",
   "prevent_editing": "編集を防止",
   "sort_by": "並べ替え",
   "modified": "更新日",

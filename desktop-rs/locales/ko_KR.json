@@ -1,5 +1,8 @@
 {
   "auto": "자동",
+  "duplicate": "Duplicate",
+  "subtag": "Add subtag",
+  "confirm_tag_delete": "Are you sure you want to delete this tag? Deleting a tag will not delete its subtags or its notes.",
   "prevent_editing": "Prevent editing",
   "sort_by": "Sort by",
   "modified": "Date modified",

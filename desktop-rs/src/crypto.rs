@@ -166,6 +166,15 @@ pub(crate) struct Envelope {
     wrapped: String,
 }
 impl Envelope {
+    // Preserve the optional inner password layer; replace only the note's outer wrap.
+    pub(crate) fn reparent(&self, old: &Key, new: &Key, context: &str) -> Result<Self> {
+        let inner = open(old, context, &STANDARD.decode(&self.wrapped)?)?;
+        Ok(Self {
+            stretch: self.stretch.clone(),
+            wrapped: STANDARD.encode(seal(new, context, &inner)?),
+        })
+    }
+
     pub fn protected(&self) -> bool {
         self.stretch.is_some()
     }

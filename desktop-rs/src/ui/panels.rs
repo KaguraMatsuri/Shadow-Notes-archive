@@ -112,8 +112,13 @@ impl Desktop {
             Page::Settings => "settings",
             Page::Language => "language",
             Page::MasterPassword => "app_password",
+            Page::Duplicate(_) => "duplicate",
+            Page::CreateTag(Some(_)) => "subtag",
+            Page::CreateTag(None) => "new_tag",
+            Page::RenameTag(_) => "rename_tag",
+            Page::DeleteTag(_) => "delete_tag",
             Page::NotePassword => "note_password",
-            Page::UnlockNote(_) => "unlock_note",
+            Page::UnlockCopy(_) | Page::UnlockNote(_) => "unlock_note",
             Page::Tags => "tags",
             Page::Attachments => "attachments",
             Page::AddAttachment(_) => "add_attachment",
@@ -142,7 +147,7 @@ impl Desktop {
             Page::MasterPassword | Page::NotePassword | Page::AttachmentPassword(_) => {
                 self.password_form(cx)
             }
-            Page::UnlockNote(id) => v_flex()
+            Page::UnlockCopy(id) | Page::UnlockNote(id) => v_flex()
                 .gap_4()
                 .when_some(self.entries.iter().find(|e| e.id == *id), |view, entry| {
                     view.child(
@@ -154,6 +159,25 @@ impl Desktop {
                 })
                 .child(self.field("note_password", &self.fields.password, true, cx))
                 .child(self.confirm("unlock", cx)),
+            Page::Duplicate(id) => v_flex()
+                .gap_3()
+                .when_some(self.entries.iter().find(|e| &e.id == id), |v, e| {
+                    v.child(div().truncate().child(e.title.clone()))
+                })
+                .child(self.new_password("new_password", cx))
+                .child(hint(tr("password_no_recovery"), cx))
+                .child(self.confirm("duplicate", cx)),
+            Page::CreateTag(_) | Page::RenameTag(_) => v_flex()
+                .gap_3()
+                .child(Input::new(&self.fields.name).aria_label(self.title()))
+                .child(self.confirm("save", cx)),
+            Page::DeleteTag(id) => v_flex()
+                .gap_3()
+                .when_some(self.tree.iter().find(|t| &t.id == id), |v, t| {
+                    v.child(div().truncate().child(t.path.clone()))
+                })
+                .child(tr("confirm_tag_delete"))
+                .child(self.confirm("delete_tag", cx).danger()),
             Page::Tags => self.tag_picker(cx),
             Page::Attachments => self.attachments(cx),
             Page::AddAttachment(path) => v_flex()
