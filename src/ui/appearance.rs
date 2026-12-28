@@ -9,12 +9,12 @@ use shadow_notes::Appearance;
 
 pub(super) fn function_color(icon: &Glyph, cx: &App) -> Option<Hsla> {
     let (light, dark) = match icon {
-        Glyph::Tag | Glyph::Hash => (0x8754D6, 0xB38AFF),
-        Glyph::Pin | Glyph::PinOff => (0xD98200, 0xFFB347),
-        Glyph::Paperclip | Glyph::FileCode | Glyph::Download => (0x086DD6, 0x4CA3FF),
-        Glyph::ListChecks => (0x15945C, 0x4BD69A),
-        Glyph::Archive | Glyph::ArchiveRestore => (0x008C95, 0x42D3DB),
-        Glyph::Trash => (0xD63C46, 0xFF737D),
+        Glyph::Tag | Glyph::Hash => (0x9254F5, 0xC49AFF),
+        Glyph::Pin | Glyph::PinOff => (0xEE8800, 0xFFC15C),
+        Glyph::Paperclip | Glyph::FileCode | Glyph::Download => (0x1680FF, 0x65B5FF),
+        Glyph::ListChecks => (0x0CA66B, 0x5DE6AD),
+        Glyph::Archive | Glyph::ArchiveRestore => (0x009DA6, 0x56E4EB),
+        Glyph::Trash => (0xF04455, 0xFF8993),
         _ => return None,
     };
     Some(rgb(if cx.theme().is_dark() { dark } else { light }).into())

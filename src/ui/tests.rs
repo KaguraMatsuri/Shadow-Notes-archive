@@ -420,7 +420,7 @@ fn appearance_and_palette(cx: &mut TestAppContext) {
         assert!(matches!(desktop.read(cx).page, Page::Settings));
         window.click("appearance", cx);
         window.render_frame(cx);
-        for (mode, blue) in [(1, 0x086DD6), (2, 0x4CA3FF)] {
+        for (mode, blue) in [(1, 0x1680FF), (2, 0x65B5FF)] {
             super::appearance::set_theme(mode, window, cx);
             window.render_frame(cx);
             use gpui_kit::component::ActiveTheme;
