@@ -130,6 +130,7 @@ impl Desktop {
             self.fail(error, "lock_failed", cx);
             return;
         }
+        self.palette = None;
         self.unlocked = false;
         self.filters = Default::default();
         self.selected.clear();

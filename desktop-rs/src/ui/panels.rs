@@ -110,6 +110,8 @@ impl Desktop {
         let key = match &self.page {
             Page::Auth => return NAME.to_string(),
             Page::Settings => "settings",
+            Page::Appearance => "appearance",
+            Page::Shortcuts => "shortcuts",
             Page::Language => "language",
             Page::MasterPassword => "app_password",
             Page::Duplicate(_) => "duplicate",
@@ -142,6 +144,8 @@ impl Desktop {
         let theme = cx.theme();
         let body = match &self.page {
             Page::Auth => self.login(cx),
+            Page::Appearance => self.appearance(cx),
+            Page::Shortcuts => self.shortcuts(),
             Page::Language => self.languages(cx),
             Page::Settings => self.settings(cx),
             Page::MasterPassword | Page::NotePassword | Page::AttachmentPassword(_) => {
@@ -342,6 +346,7 @@ impl Desktop {
     fn settings(&self, cx: &Context<Self>) -> Div {
         let mut list = v_flex().gap_2();
         for (key, icon, page) in [
+            ("appearance", Glyph::SlidersHorizontal, Page::Appearance),
             ("language", Glyph::Languages, Page::Language),
             ("app_password", Glyph::KeyRound, Page::MasterPassword),
             ("backup", Glyph::CloudUpload, Page::Backups),

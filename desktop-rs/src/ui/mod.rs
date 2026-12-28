@@ -1,4 +1,5 @@
 //! Native GPUI window. Sensitive input models live only for the active page.
+mod appearance;
 mod library;
 mod panels;
 #[cfg(all(test, feature = "desktop-tests"))]
@@ -37,7 +38,19 @@ use workflows::{Fields, Transfer};
 use zeroize::Zeroizing;
 
 const NAME: &str = "Shadow Notes";
-gpui_kit::actions!(shadow, [NewNote, Save, SearchNotes, Settings, Lock, Quit]);
+gpui_kit::actions!(
+    shadow,
+    [
+        NewNote,
+        Save,
+        SearchNotes,
+        Settings,
+        Lock,
+        Quit,
+        Palette,
+        Shortcuts
+    ]
+);
 
 fn init_ui(cx: &mut App) {
     // GPUI tests may start multiple applications in the same process.
@@ -46,6 +59,28 @@ fn init_ui(cx: &mut App) {
         rust_i18n::extend!(gpui_component);
     });
     gpui_kit::init(cx);
+    let [new, save, search, settings, lock, quit] = if cfg!(target_os = "macos") {
+        ["cmd-n", "cmd-s", "cmd-f", "cmd-,", "cmd-shift-l", "cmd-q"]
+    } else {
+        [
+            "ctrl-n",
+            "ctrl-s",
+            "ctrl-f",
+            "ctrl-,",
+            "ctrl-shift-l",
+            "ctrl-q",
+        ]
+    };
+    cx.bind_keys([
+        KeyBinding::new("cmd-/", Shortcuts, None),
+        KeyBinding::new("cmd-shift-;", Palette, None),
+        KeyBinding::new(new, NewNote, None),
+        KeyBinding::new(save, Save, None),
+        KeyBinding::new(search, SearchNotes, None),
+        KeyBinding::new(settings, Settings, None),
+        KeyBinding::new(lock, Lock, None),
+        KeyBinding::new(quit, Quit, None),
+    ]);
 }
 
 pub fn run() -> Result<()> {
@@ -56,26 +91,6 @@ pub fn run() -> Result<()> {
         .with_assets(assets::AllAssets)
         .run(move |cx| {
             init_ui(cx);
-            let [new, save, search, settings, lock, quit] = if cfg!(target_os = "macos") {
-                ["cmd-n", "cmd-s", "cmd-f", "cmd-,", "cmd-shift-l", "cmd-q"]
-            } else {
-                [
-                    "ctrl-n",
-                    "ctrl-s",
-                    "ctrl-f",
-                    "ctrl-,",
-                    "ctrl-shift-l",
-                    "ctrl-q",
-                ]
-            };
-            cx.bind_keys([
-                KeyBinding::new(new, NewNote, None),
-                KeyBinding::new(save, Save, None),
-                KeyBinding::new(search, SearchNotes, None),
-                KeyBinding::new(settings, Settings, None),
-                KeyBinding::new(lock, Lock, None),
-                KeyBinding::new(quit, Quit, None),
-            ]);
             let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -111,6 +126,8 @@ enum Page {
     Library,
     Settings,
     Language,
+    Appearance,
+    Shortcuts,
     MasterPassword,
     NotePassword,
     Duplicate(String),
@@ -160,6 +177,7 @@ struct Desktop {
     failure: Option<String>,
     notice: Option<String>,
     preference: String,
+    palette: Option<Entity<gpui_component::command::CommandState>>,
     menu: Entity<AppMenuBar>,
     focus: FocusHandle,
     fields: Fields,
@@ -195,8 +213,15 @@ impl Desktop {
         let (search, search_listener) = Self::make_search(window, cx);
         let fields = Fields::new(window, cx);
         let menu = AppMenuBar::new(cx);
+        let list_options = vault.list_preferences();
+        appearance::set_theme(list_options.appearance.theme, window, cx);
+        cx.observe_window_appearance(window, |this, window, cx| {
+            appearance::set_theme(this.list_options.appearance.theme, window, cx)
+        })
+        .detach();
         let this = Self {
-            list_options: vault.list_preferences(),
+            palette: None,
+            list_options,
             filters: Default::default(),
             selected: Default::default(),
             exists: vault.exists(),
@@ -283,6 +308,8 @@ impl Desktop {
                     name: NAME.into(),
                     disabled: false,
                     items: vec![
+                        MenuItem::action(tr("palette"), Palette).disabled(!enabled),
+                        MenuItem::action(tr("shortcuts"), Shortcuts).disabled(!enabled),
                         MenuItem::action(tr("settings"), Settings).disabled(!enabled),
                         MenuItem::action(tr("lock"), Lock).disabled(!self.unlocked),
                         MenuItem::separator(),
@@ -351,6 +378,7 @@ impl Desktop {
         } else {
             Tier::Medium
         };
+        self.palette = None;
         self.page = page;
         self.focus.focus(window, cx);
         match &self.page {
@@ -390,7 +418,11 @@ impl Desktop {
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let page = match self.page {
             Page::Language if !self.unlocked => Page::Auth,
-            Page::Language | Page::MasterPassword | Page::Backups | Page::Import => Page::Settings,
+            Page::Appearance
+            | Page::Language
+            | Page::MasterPassword
+            | Page::Backups
+            | Page::Import => Page::Settings,
             Page::Restore => Page::Auth,
             Page::RestoreWebDav => Page::Restore,
             Page::WebDav => Page::Backups,
@@ -480,6 +512,14 @@ impl Render for Desktop {
             .text_color(colors.foreground)
             .text_sm()
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &Palette, window, cx| this.toggle_palette(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &Shortcuts, window, cx| match this.page {
+                    Page::Library => this.go(Page::Shortcuts, window, cx),
+                    Page::Shortcuts => this.back(window, cx),
+                    _ => (),
+                }),
+            )
             .on_action(cx.listener(|this, _: &Quit, _, cx| {
                 if this.prepare_exit(cx) {
                     cx.quit();
@@ -514,7 +554,11 @@ impl Render for Desktop {
             );
         }
         if self.page == Page::Library {
-            frame.child(self.library(cx))
+            frame
+                .child(self.library(cx))
+                .when_some(self.palette.as_ref(), |frame, state| {
+                    frame.child(self.command_palette(state, cx))
+                })
         } else {
             frame.child(self.panel(cx))
         }

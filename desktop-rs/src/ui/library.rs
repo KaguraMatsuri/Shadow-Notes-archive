@@ -763,10 +763,10 @@ impl Desktop {
         self.tree.iter().map(|t| t.path.clone()).collect()
     }
 
-    fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme();
         let mut nav = v_flex()
-            .w(px(200.))
+            .w_full()
             .min_w(px(160.))
             .h_full()
             .flex_shrink_0()
@@ -930,11 +930,11 @@ impl Desktop {
             .into_any_element()
     }
 
-    fn note_list(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn note_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme();
         let mut pane =
             v_flex()
-                .w(px(288.))
+                .w_full()
                 .h_full()
                 .flex_shrink_0()
                 .border_r_1()
@@ -1184,13 +1184,11 @@ impl Desktop {
             .min_h_0()
             .w_full()
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(self.sidebar(cx))
-                    .child(self.note_list(cx))
-                    .child(editor),
+                self.panes(cx).child(
+                    gpui_component::resizable::resizable_panel()
+                        .size_range(px(300.)..px(f32::MAX))
+                        .child(h_flex().size_full().child(editor)),
+                ),
             )
             .when_some(self.failure.clone(), |view, message| {
                 view.child(
@@ -1315,8 +1313,15 @@ impl Desktop {
                 )));
         }
 
+        let a = self.list_options.appearance;
+        let column = || match a.width {
+            1 => div().w_full().max_w(px(512.)).mx_auto(),
+            2 => div().w_full().max_w(px(720.)).mx_auto(),
+            3 => div().w(relative(0.8)).mx_auto(),
+            _ => div().w_full(),
+        };
         let mut pane = v_flex().h_full().min_w_0().flex_1().child(toolbar).child(
-            div().px_6().pt_1().pb_2().child(
+            column().px_6().pt_1().pb_2().child(
                 Input::new(&draft.title)
                     .appearance(false)
                     .bordered(false)
@@ -1330,7 +1335,7 @@ impl Desktop {
         );
         if !entry.tags.is_empty() {
             pane = pane.child(
-                div()
+                column()
                     .px_7()
                     .pb_3()
                     .text_sm()
@@ -1364,10 +1369,27 @@ impl Desktop {
                 .appearance(false)
                 .bordered(false)
                 .readonly(entry.trashed || entry.read_only)
-                .text_base()
+                .when(a.mono, |body| {
+                    body.font_family(colors.mono_font_family.clone())
+                })
+                .text_size(rems(match a.font_size {
+                    1 => 0.75,
+                    2 => 0.875,
+                    3 => 1.125,
+                    4 => 1.25,
+                    _ => 1.,
+                }))
+                .line_height(relative(match a.line_height {
+                    1 => 1.,
+                    2 => 1.25,
+                    3 => 1.375,
+                    4 => 1.625,
+                    5 => 2.,
+                    _ => 1.5,
+                }))
                 .into_any_element(),
         };
-        pane.child(div().flex_1().min_h_0().px_6().pb_3().child(body))
+        pane.child(column().flex_1().min_h_0().px_6().pb_3().child(body))
             .child(
                 h_flex()
                     .border_t_1()

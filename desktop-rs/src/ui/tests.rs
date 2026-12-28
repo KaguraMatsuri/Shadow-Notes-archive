@@ -359,3 +359,80 @@ fn duplicate_with_password_and_manage_tags(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(v.tags().unwrap()[1].path, "parent/child");
 }
+
+#[gpui_kit::test]
+fn appearance_and_palette(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    Vault::open(&path)
+        .unwrap()
+        .create("fixture", Tier::Low)
+        .unwrap();
+    let vault = Arc::new(Vault::open(&path).unwrap());
+    std::fs::write(path.join("list-preferences"), br#"{"reverse":true}"#).unwrap();
+    i18n::set_language("en_US");
+    cx.update(init_ui);
+    let mut desktop = None;
+    let handle = cx.open_window(size(px(1180.), px(780.)), |window, cx| {
+        let view = cx.new(|cx| Desktop::new(vault.clone(), "en_US".into(), window, cx));
+        desktop = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let desktop = desktop.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(window.try_find("new_note").is_none());
+        let password = desktop.read(cx).fields.password.entity_id();
+        window.click(("input", password), cx);
+        window.input("fixture", cx);
+        window.click("unlock", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for (key, page) in [
+            ("cmd-/", Page::Shortcuts),
+            ("cmd-/", Page::Library),
+            ("cmd-shift-;", Page::Library),
+        ] {
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx);
+            window.render_frame(cx);
+            assert!(desktop.read(cx).page == page);
+        }
+        assert!(desktop.read(cx).palette.is_some());
+        window.render_frame(cx);
+        window.input(&i18n::tr("settings"), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let state = desktop.read(cx).palette.as_ref().unwrap().read(cx);
+        assert_eq!(state.query(cx).as_ref(), i18n::tr("settings"));
+        window.dispatch_keystroke(gpui_kit::Keystroke::parse("enter").unwrap(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(desktop.read(cx).palette.is_none());
+        assert!(matches!(desktop.read(cx).page, Page::Settings));
+        window.click("appearance", cx);
+        window.render_frame(cx);
+        window.click("mono", cx);
+        let prefs = vault.list_preferences();
+        assert!(prefs.reverse && prefs.appearance.mono);
+        desktop.update(cx, |v, cx| {
+            v.back(window, cx);
+            v.back(window, cx);
+            v.toggle_palette(window, cx);
+            assert!(v.palette.is_some());
+            v.lock(window, cx);
+            assert!(v.palette.is_none());
+            v.toggle_palette(window, cx);
+            assert!(v.palette.is_none());
+        });
+    })
+    .unwrap();
+}

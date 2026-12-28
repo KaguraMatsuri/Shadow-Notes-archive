@@ -36,7 +36,19 @@ pub enum NoteOrder {
 }
 #[derive(Default, Clone, Copy, Serialize, Deserialize)]
 #[serde(default)]
+pub struct Appearance {
+    pub theme: u8,
+    pub mono: bool,
+    pub font_size: u8,
+    pub line_height: u8,
+    pub width: u8,
+    pub sidebar: u16,
+    pub list: u16,
+}
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ListPreferences {
+    pub appearance: Appearance,
     pub order: NoteOrder,
     pub reverse: bool,
     pub hide_preview: bool,
