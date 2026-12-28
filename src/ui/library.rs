@@ -174,10 +174,11 @@ impl Desktop {
                 });
             }
         }
-        menu.item(action(
-            tr(if trash { "restore" } else { "move_to_trash" }),
-            NoteAction::Trash(!trash),
-        ))
+        if trash {
+            menu.item(action(tr("restore"), NoteAction::Trash(false)))
+        } else {
+            menu.item(action(tr("move_to_trash"), NoteAction::Trash(true)).danger())
+        }
     }
 }
 
@@ -906,22 +907,17 @@ impl Desktop {
                             .child(NAME),
                     ),
             );
-        for (index, (folder, icon)) in [
-            (Folder::All, Glyph::Notebook),
-            (Folder::Pinned, Glyph::Pin),
-            (Folder::Archive, Glyph::Archive),
-            (Folder::Trash, Glyph::Trash),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let shortcut = |index, folder: Folder, icon| {
             let count = self
                 .entries
                 .iter()
                 .filter(|entry| folder.accepts(entry))
                 .count();
-            nav = nav.child(self.nav_link(index, folder, icon, Some(count), cx));
-        }
+            self.nav_link(index, folder, icon, Some(count), cx)
+        };
+        nav = nav
+            .child(shortcut(0, Folder::All, Glyph::Notebook))
+            .child(shortcut(1, Folder::Pinned, Glyph::Pin));
         nav = nav.child(
             h_flex()
                 .px_3()
@@ -1063,6 +1059,8 @@ impl Desktop {
             ),
         )
         .child(tags)
+        .child(shortcut(2, Folder::Archive, Glyph::Archive))
+        .child(shortcut(3, Folder::Trash, Glyph::Trash))
         .child(
             h_flex()
                 .border_t_1()

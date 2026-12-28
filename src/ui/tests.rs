@@ -232,6 +232,15 @@ fn empty_trash_includes_filtered_notes_and_can_be_cancelled(cx: &mut TestAppCont
         });
         window.render_frame(cx);
         assert!(window.try_find("empty_trash").is_none());
+        let untagged = window.find(("folder", 4usize)).bounds();
+        let archive = window.find(("folder", 2usize)).bounds();
+        let trash = window.find(("folder", 3usize)).bounds();
+        let settings = window.find("settings").bounds();
+        assert!(untagged.bottom() <= archive.top());
+        assert!(archive.bottom() <= trash.top());
+        assert!(trash.bottom() <= settings.top());
+        window.click(("folder", 2usize), cx);
+        assert!(desktop.read(cx).folder == super::Folder::Archive);
         window.click(("folder", 3usize), cx);
         window.render_frame(cx);
         let field = desktop.read(cx).search.entity_id();
