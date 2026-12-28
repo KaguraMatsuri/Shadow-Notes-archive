@@ -1,10 +1,345 @@
 use super::*;
+use gpui_component::menu::{ContextMenuExt, PopupMenu};
+use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+use shadow_notes::NoteAction;
+use shadow_notes::{ListPreferences, NoteOrder};
 use std::{
     collections::{BTreeSet, HashSet},
     ops::Range,
     sync::atomic::{AtomicBool, Ordering},
 };
 use zeroize::Zeroize;
+impl Desktop {
+    fn batch(
+        &mut self,
+        ids: BTreeSet<String>,
+        op: NoteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || !self.flush(cx) {
+            return;
+        }
+        self.loading = None;
+        let active = self.active_id().filter(|id| ids.contains(id));
+        self.work(
+            window,
+            cx,
+            "save_failed",
+            move |vault| vault.change_notes(&ids, &op),
+            move |this, _, _, cx| {
+                this.selected.clear();
+                this.refresh(cx);
+                if let Some(id) = active
+                    && let Some(draft) = this.draft.as_mut()
+                    && let Some(entry) = this.entries.iter().find(|e| e.id == id)
+                {
+                    if draft.note.entry.trashed != entry.trashed
+                        || draft.note.entry.archived != entry.archived
+                    {
+                        this.draft = None;
+                    } else {
+                        draft.note.entry = entry.clone();
+                    }
+                }
+            },
+        );
+    }
+    fn selection_menu(
+        ids: BTreeSet<String>,
+        entries: Vec<Entry>,
+        available: BTreeSet<String>,
+        mut menu: PopupMenu,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+        weak: WeakEntity<Self>,
+    ) -> PopupMenu {
+        if entries.is_empty() {
+            return menu;
+        }
+        let action = |label: String, op: NoteAction| {
+            let w = weak.clone();
+            let targets = ids.clone();
+            PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                let _ = w.update(cx, |v, cx| v.batch(targets.clone(), op.clone(), window, cx));
+            })
+        };
+        let pinned = entries.iter().all(|e| e.pinned);
+        let archived = entries.iter().all(|e| e.archived);
+        let locked = entries.iter().all(|e| e.read_only);
+        let trash = entries.iter().all(|e| e.trashed);
+        let w = weak.clone();
+        menu = menu
+            .item(
+                PopupMenuItem::new(tr("select_all")).on_click(move |_, _, cx| {
+                    let _ = w.update(cx, |v, cx| {
+                        v.selected = v.visible.iter().map(|i| v.entries[*i].id.clone()).collect();
+                        cx.notify();
+                    });
+                }),
+            )
+            .separator();
+        if !trash {
+            menu = menu
+                .item(action(
+                    tr(if pinned { "unpin" } else { "pin" }),
+                    NoteAction::Pin(!pinned),
+                ))
+                .item(action(
+                    tr(if archived { "unarchive" } else { "archive" }),
+                    NoteAction::Archive(!archived),
+                ))
+                .item(action(tr("prevent_editing"), NoteAction::ReadOnly(!locked)).checked(locked));
+            let tags: Vec<_> = available
+                .into_iter()
+                .map(|tag| {
+                    let checked = entries.iter().all(|e| e.tags.contains(&tag));
+                    (tag, checked)
+                })
+                .collect();
+            if !tags.is_empty() {
+                let w = weak.clone();
+                let targets = ids.clone();
+                menu = menu.submenu(tr("tags"), window, cx, move |mut sub, _, _| {
+                    sub = sub.scrollable(true);
+                    for (tag, checked) in &tags {
+                        let op = NoteAction::Tag(tag.clone(), !*checked);
+                        let w = w.clone();
+                        let ids = targets.clone();
+                        sub = sub.item(PopupMenuItem::new(tag.clone()).checked(*checked).on_click(
+                            move |_, window, cx| {
+                                let _ = w.update(cx, |v, cx| {
+                                    v.batch(ids.clone(), op.clone(), window, cx)
+                                });
+                            },
+                        ));
+                    }
+                    sub
+                });
+            }
+        }
+        menu.item(action(
+            tr(if trash { "restore" } else { "move_to_trash" }),
+            NoteAction::Trash(!trash),
+        ))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Filters {
+    titles: bool,
+    archived: bool,
+    trashed: bool,
+    tags: BTreeSet<String>,
+}
+impl Filters {
+    fn accepts(&self, e: &Entry, folder: &Folder, options: ListPreferences, query: bool) -> bool {
+        if !self.tags.is_empty() && !e.tags.iter().any(|t| self.tags.contains(t)) {
+            return false;
+        }
+        let searching = query || !self.tags.is_empty();
+        let archived = if searching {
+            self.archived
+        } else {
+            options.archived
+        };
+        let trashed = if searching {
+            self.trashed
+        } else {
+            options.trashed
+        };
+        if matches!(folder, Folder::Archive | Folder::Trash) {
+            return folder.accepts(e);
+        }
+        if e.trashed && !trashed
+            || !e.trashed && e.archived && !archived
+            || options.hide_pinned && e.pinned && *folder != Folder::Pinned
+        {
+            return false;
+        }
+        match folder {
+            Folder::Untagged => e.tags.is_empty(),
+            Folder::Tag(t) => e.tags.contains(t),
+            Folder::Pinned => e.pinned,
+            _ => true,
+        }
+    }
+}
+fn sort_entries(entries: &mut [Entry], o: ListPreferences) {
+    let mut titles = std::collections::HashMap::new();
+    if o.order == NoteOrder::Title {
+        for e in entries.iter() {
+            titles.insert(e.id.clone(), e.title.to_lowercase());
+        }
+    }
+    entries.sort_by(|a, b| {
+        let cmp = match o.order {
+            NoteOrder::Modified => b.updated.cmp(&a.updated),
+            NoteOrder::Created => b.created.cmp(&a.created),
+            NoteOrder::Title => titles[&a.id].cmp(&titles[&b.id]),
+        };
+        b.pinned
+            .cmp(&a.pinned)
+            .then(if o.reverse { cmp.reverse() } else { cmp })
+            .then(a.id.cmp(&b.id))
+    });
+}
+impl Desktop {
+    fn display_button(&self, cx: &Context<Self>) -> AnyElement {
+        let weak = cx.weak_entity();
+        tool("display", Glyph::SlidersHorizontal)
+            .dropdown_menu(move |mut menu, _, cx| {
+                let Ok(o) = weak.read_with(cx, |v, _| v.list_options) else {
+                    return menu;
+                };
+                menu = menu.label(tr("sort_by"));
+                for (key, order) in [
+                    ("modified", NoteOrder::Modified),
+                    ("created", NoteOrder::Created),
+                    ("title", NoteOrder::Title),
+                ] {
+                    let w = weak.clone();
+                    let mut label = tr(key);
+                    if order == o.order {
+                        label.push_str(if (order == NoteOrder::Title) ^ o.reverse {
+                            " ↑"
+                        } else {
+                            " ↓"
+                        });
+                    }
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(order == o.order)
+                            .on_click(move |_, _, cx| {
+                                let _ = w.update(cx, |v, cx| {
+                                    let mut next = v.list_options;
+                                    if next.order == order {
+                                        next.reverse = !next.reverse;
+                                    }
+                                    next.order = order;
+                                    v.apply_list(next, cx);
+                                });
+                            }),
+                    );
+                }
+                menu = menu.separator().label(tr("view"));
+                for (key, checked) in [
+                    ("show_preview", !o.hide_preview),
+                    ("show_date", !o.hide_date),
+                    ("show_tags", !o.hide_tags),
+                    ("show_pinned", !o.hide_pinned),
+                    ("show_archived", o.archived),
+                    ("show_trashed", o.trashed),
+                ] {
+                    let w = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(tr(key)).checked(checked).on_click(
+                        move |_, _, cx| {
+                            let _ = w.update(cx, |v, cx| {
+                                let mut next = v.list_options;
+                                match key {
+                                    "show_preview" => next.hide_preview = checked,
+                                    "show_date" => next.hide_date = checked,
+                                    "show_tags" => next.hide_tags = checked,
+                                    "show_pinned" => next.hide_pinned = checked,
+                                    "show_archived" => next.archived = !checked,
+                                    "show_trashed" => next.trashed = !checked,
+                                    _ => return,
+                                }
+                                v.apply_list(next, cx);
+                            });
+                        },
+                    ));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+    fn apply_list(&mut self, next: ListPreferences, cx: &mut Context<Self>) {
+        if let Err(err) = self.vault.save_list_preferences(&next) {
+            self.fail(err, "save_failed", cx);
+            return;
+        }
+        self.list_options = next;
+        sort_entries(&mut self.entries, next);
+        self.refresh_filter(cx);
+        cx.notify();
+    }
+    fn filter_button(&self, cx: &Context<Self>) -> AnyElement {
+        let weak = cx.weak_entity();
+        tool("filters", Glyph::ListFilter)
+            .dropdown_menu(move |mut menu, _, cx| {
+                let Ok((titles, archived, trashed, tags)) = weak.read_with(cx, |v, _| {
+                    let f = &v.filters;
+                    (
+                        f.titles,
+                        f.archived,
+                        f.trashed,
+                        v.tags()
+                            .union(&f.tags)
+                            .map(|t| (t.clone(), f.tags.contains(t)))
+                            .collect::<Vec<_>>(),
+                    )
+                }) else {
+                    return menu;
+                };
+                menu = menu.scrollable(true);
+                for (key, checked) in [
+                    ("titles_only", titles),
+                    ("archived", archived),
+                    ("trashed", trashed),
+                ] {
+                    if key == "archived" {
+                        menu = menu.label(tr("include"));
+                    }
+                    let w = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(tr(key)).checked(checked).on_click(
+                        move |_, _, cx| {
+                            let _ = w.update(cx, |v, cx| {
+                                match key {
+                                    "titles_only" => v.filters.titles = !checked,
+                                    "archived" => v.filters.archived = !checked,
+                                    _ => v.filters.trashed = !checked,
+                                }
+                                v.refresh_filter(cx);
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+                let w = weak.clone();
+                menu = menu.item(PopupMenuItem::new(tr("clear_filters")).on_click(
+                    move |_, _, cx| {
+                        let _ = w.update(cx, |v, cx| {
+                            v.filters = Default::default();
+                            v.refresh_filter(cx);
+                            cx.notify();
+                        });
+                    },
+                ));
+                if !tags.is_empty() {
+                    menu = menu.separator().label(tr("filter_tags"));
+                }
+                for (tag, checked) in tags {
+                    let w = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(tag.clone()).checked(checked).on_click(
+                        move |_, _, cx| {
+                            let _ = w.update(cx, |v, cx| {
+                                if checked {
+                                    v.filters.tags.remove(&tag);
+                                } else {
+                                    v.filters.tags.insert(tag.clone());
+                                }
+                                v.refresh_filter(cx);
+                                cx.notify();
+                            });
+                        },
+                    ));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Default)]
 pub(super) enum Folder {
@@ -81,6 +416,7 @@ impl Desktop {
             Ok(entries) => {
                 self.entries.zeroize();
                 self.entries = entries;
+                sort_entries(&mut self.entries, self.list_options);
                 self.refresh_filter(cx);
             }
             Err(error) => self.fail(error, "error_open", cx),
@@ -89,10 +425,22 @@ impl Desktop {
     }
 
     pub(super) fn refresh_filter(&mut self, cx: &mut Context<Self>) {
+        self.selected.clear();
         self.filtering = None;
         let query = Zeroizing::new(self.search.read(cx).value().trim().to_string());
         if query.is_empty() {
             self.filter_ids(None);
+            return;
+        }
+        if self.filters.titles {
+            let q = query.to_lowercase();
+            let ids = self
+                .entries
+                .iter()
+                .filter(|e| e.title.to_lowercase().contains(&q))
+                .map(|e| e.id.clone())
+                .collect();
+            self.filter_ids(Some(&ids));
             return;
         }
         self.visible.clear();
@@ -134,7 +482,9 @@ impl Desktop {
             .iter()
             .enumerate()
             .filter(|(_, e)| {
-                self.folder.accepts(e) && ids.as_ref().is_none_or(|ids| ids.contains(&e.id))
+                self.filters
+                    .accepts(e, &self.folder, self.list_options, ids.is_some())
+                    && ids.as_ref().is_none_or(|ids| ids.contains(&e.id))
             })
             .map(|(index, _)| index)
             .collect();
@@ -445,7 +795,11 @@ impl Desktop {
             .min_h_0()
             .overflow_y_scroll()
             .child(self.nav_link(4, Folder::Untagged, Glyph::Tag, None, cx));
+        let query = self.tag_query.read(cx).value().trim().to_lowercase();
         for (index, tag) in self.tags().into_iter().enumerate() {
+            if !query.is_empty() && !tag.to_lowercase().contains(&query) {
+                continue;
+            }
             tags = tags.child(self.nav_link(index + 5, Folder::Tag(tag), Glyph::Hash, None, cx));
         }
         nav.child(
@@ -457,6 +811,14 @@ impl Desktop {
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(colors.muted_foreground)
                 .child(tr("tags")),
+        )
+        .child(
+            div().px_2().pb_2().child(
+                Input::new(&self.tag_query)
+                    .small()
+                    .cleanable(true)
+                    .aria_label(tr("search_tags")),
+            ),
         )
         .child(tags)
         .child(
@@ -546,17 +908,25 @@ impl Desktop {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(self.folder.title()),
                         )
+                        .child(self.display_button(cx))
                         .child(tool("new_note", Glyph::SquarePen).primary().on_click(
                             cx.listener(|this, _, window, cx| this.new_note(window, cx)),
                         )),
                 )
                 .child(
-                    div().px_3().pb_3().child(
-                        Input::new(&self.search)
-                            .aria_label(tr("search"))
-                            .cleanable(true)
-                            .prefix(Icon::new(Glyph::Search).small()),
-                    ),
+                    h_flex()
+                        .px_3()
+                        .pb_3()
+                        .gap_1()
+                        .child(
+                            div().min_w_0().flex_1().child(
+                                Input::new(&self.search)
+                                    .aria_label(tr("search"))
+                                    .cleanable(true)
+                                    .prefix(Icon::new(Glyph::Search).small()),
+                            ),
+                        )
+                        .child(self.filter_button(cx)),
                 );
         if self.visible.is_empty() {
             let empty = self.search.read(cx).value().is_empty();
@@ -600,10 +970,14 @@ impl Desktop {
     }
 
     fn note_row(&self, note: &Entry, cx: &Context<Self>) -> AnyElement {
-        let selected = self
-            .draft
-            .as_ref()
-            .is_some_and(|d| d.note.entry.id == note.id);
+        let weak = cx.weak_entity();
+        let target = note.id.clone();
+        let selected = self.selected.contains(&note.id)
+            || self.selected.is_empty()
+                && self
+                    .draft
+                    .as_ref()
+                    .is_some_and(|d| d.note.entry.id == note.id);
         let id = note.id.clone();
         let colors = cx.theme();
         let hover = colors.list_hover;
@@ -620,7 +994,17 @@ impl Desktop {
         v_flex()
             .id(SharedString::from(id.clone()))
             .w_full()
-            .h(px(93.))
+            .h(px(93.
+                - if self.list_options.hide_preview {
+                    22.
+                } else {
+                    0.
+                }
+                - if self.list_options.hide_date && self.list_options.hide_tags {
+                    20.
+                } else {
+                    0.
+                }))
             .px_4()
             .py_3()
             .gap_1()
@@ -650,22 +1034,75 @@ impl Desktop {
                         row.child(Icon::new(Glyph::Lock).xsmall())
                     }),
             )
-            .child(
-                div()
-                    .h(px(18.))
-                    .truncate()
-                    .text_color(colors.muted_foreground)
-                    .child(preview),
+            .when(!self.list_options.hide_preview, |row| {
+                row.child(
+                    div()
+                        .h(px(18.))
+                        .truncate()
+                        .text_color(colors.muted_foreground)
+                        .child(preview),
+                )
+            })
+            .when(
+                !self.list_options.hide_date || !self.list_options.hide_tags,
+                |row| {
+                    row.child(
+                        h_flex()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .when(!self.list_options.hide_date, |r| {
+                                r.child(format_date(
+                                    if self.list_options.order == NoteOrder::Created {
+                                        note.created
+                                    } else {
+                                        note.updated
+                                    },
+                                ))
+                            })
+                            .when(!self.list_options.hide_tags, |r| {
+                                r.child(div().flex_1().truncate().child(note.tags.join("  ")))
+                            }),
+                    )
+                },
             )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(colors.muted_foreground)
-                    .child(format_date(note.updated))
-                    .child(div().flex_1().truncate().child(note.tags.join("  "))),
-            )
-            .on_click(cx.listener(move |this, _, window, cx| this.select_note(&id, window, cx)))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if event.modifiers().platform || event.modifiers().control {
+                    if this.selected.is_empty()
+                        && let Some(active) = this.active_id()
+                        && this.visible.iter().any(|i| this.entries[*i].id == active)
+                    {
+                        this.selected.insert(active);
+                    }
+                    if !this.selected.remove(&id) {
+                        this.selected.insert(id.clone());
+                    }
+                    cx.notify();
+                } else {
+                    this.selected.clear();
+                    this.select_note(&id, window, cx);
+                    cx.notify();
+                }
+            }))
+            .context_menu(move |menu, window, cx| {
+                let Some(entity) = weak.upgrade() else {
+                    return menu;
+                };
+                let view = entity.read(cx);
+                let ids = if view.selected.contains(&target) {
+                    view.selected.clone()
+                } else {
+                    BTreeSet::from([target.clone()])
+                };
+                let entries = view
+                    .entries
+                    .iter()
+                    .filter(|e| ids.contains(&e.id))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let tags = view.tags();
+                Desktop::selection_menu(ids, entries, tags, menu, window, cx, weak.clone())
+            })
             .into_any_element()
     }
 
@@ -760,6 +1197,7 @@ impl Desktop {
             ] {
                 toolbar = toolbar.child(
                     tool(label, icon)
+                        .disabled(entry.read_only)
                         .when(entry.format == value, |b| b.secondary())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if this.update_entry(|e| e.format = value.to_owned(), cx) {
@@ -838,7 +1276,7 @@ impl Desktop {
                     .appearance(false)
                     .bordered(false)
                     .focus_bordered(false)
-                    .readonly(entry.trashed)
+                    .readonly(entry.trashed || entry.read_only)
                     .text_2xl()
                     .line_height(relative(1.25))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -880,7 +1318,7 @@ impl Desktop {
                 .h(relative(1.))
                 .appearance(false)
                 .bordered(false)
-                .readonly(entry.trashed)
+                .readonly(entry.trashed || entry.read_only)
                 .text_base()
                 .into_any_element(),
         };
@@ -925,7 +1363,7 @@ impl Desktop {
                 Checkbox::new(("task", index))
                     .checked(checked)
                     .label(text.to_owned())
-                    .disabled(draft.note.entry.trashed)
+                    .disabled(draft.note.entry.trashed || draft.note.entry.read_only)
                     .on_change(cx.listener(move |this, checked, window, cx| {
                         let Some(draft) = &this.draft else {
                             return;
@@ -935,7 +1373,7 @@ impl Desktop {
                     })),
             );
         }
-        if !draft.note.entry.trashed {
+        if !draft.note.entry.trashed && !draft.note.entry.read_only {
             list = list.child(
                 h_flex()
                     .gap_2()
@@ -963,6 +1401,7 @@ impl Desktop {
             || draft.note.entry.format != "checklist"
             || text.trim().is_empty()
             || draft.note.entry.trashed
+            || draft.note.entry.read_only
         {
             return;
         }
@@ -1051,5 +1490,55 @@ mod tests {
         assert!(Folder::Trash.accepts(&e));
         assert!(!Folder::Archive.accepts(&e));
         assert!(!Folder::Pinned.accepts(&e));
+    }
+}
+#[cfg(test)]
+mod option_tests {
+    use super::{BTreeSet, Entry, Filters, Folder, ListPreferences, NoteOrder, sort_entries};
+    #[test]
+    fn order_and_filters_preserve_scopes() {
+        let mut entries = [
+            Entry {
+                id: "1".into(),
+                title: "B".into(),
+                created: 3,
+                updated: 1,
+                tags: vec!["one".into()],
+                ..Default::default()
+            },
+            Entry {
+                id: "2".into(),
+                title: "a".into(),
+                created: 2,
+                updated: 4,
+                ..Default::default()
+            },
+        ];
+        let mut o = ListPreferences::default();
+        for (order, first) in [
+            (NoteOrder::Title, "2"),
+            (NoteOrder::Created, "1"),
+            (NoteOrder::Modified, "2"),
+        ] {
+            o.order = order;
+            o.reverse = false;
+            sort_entries(&mut entries, o);
+            assert_eq!(entries[0].id, first);
+            o.reverse = true;
+            sort_entries(&mut entries, o);
+            assert_ne!(entries[0].id, first);
+        }
+        let mut f = Filters {
+            tags: BTreeSet::from(["one".into(), "two".into()]),
+            ..Default::default()
+        };
+        assert!(f.accepts(&entries[0], &Folder::All, o, false));
+        assert!(!f.accepts(&entries[1], &Folder::All, o, false));
+        entries[0].archived = true;
+        assert!(!f.accepts(&entries[0], &Folder::All, o, false));
+        f.archived = true;
+        assert!(f.accepts(&entries[0], &Folder::All, o, false));
+        entries[0].trashed = true;
+        assert!(!f.accepts(&entries[0], &Folder::All, o, true));
     }
 }

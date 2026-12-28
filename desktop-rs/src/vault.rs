@@ -25,16 +25,40 @@ mod codec;
 use crate::store::HEAD;
 pub use codec::ExportedNote;
 
+#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoteOrder {
+    #[default]
+    Modified,
+    Created,
+    Title,
+}
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListPreferences {
+    pub order: NoteOrder,
+    pub reverse: bool,
+    pub hide_preview: bool,
+    pub hide_date: bool,
+    pub hide_tags: bool,
+    pub hide_pinned: bool,
+    pub archived: bool,
+    pub trashed: bool,
+}
+
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq, Zeroize)]
 pub struct Entry {
     pub id: String,
     pub title: String,
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub read_only: bool,
     pub pinned: bool,
     pub archived: bool,
     pub trashed: bool,
     pub protected: bool,
     pub updated: i64,
+    #[serde(skip)]
+    pub created: i64,
     pub format: String,
     #[serde(skip)]
     pub preview: String,
@@ -362,6 +386,78 @@ impl Room {
         Ok(note)
     }
 }
+#[derive(Clone)]
+pub enum NoteAction {
+    Pin(bool),
+    Archive(bool),
+    Trash(bool),
+    ReadOnly(bool),
+    Tag(String, bool),
+}
+impl Vault {
+    pub fn change_notes(&self, ids: &BTreeSet<String>, action: &NoteAction) -> Result<()> {
+        ensure!(!ids.is_empty(), "not_found");
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        for id in ids {
+            let row = room.catalog.rows.get(id).context("not_found")?;
+            ensure!(
+                !row.entry.protected || room.cache.contains_key(id),
+                "locked"
+            );
+        }
+        let mut next = room.catalog.clone();
+        let mut staged = Vec::new();
+        let result = (|| -> Result<()> {
+            for id in ids {
+                let row = next.rows.get_mut(id).context("not_found")?;
+                let e = &mut row.entry;
+                match action {
+                    NoteAction::Pin(value) => e.pinned = *value,
+                    NoteAction::Archive(value) => e.archived = *value,
+                    NoteAction::Trash(value) => e.trashed = *value,
+                    NoteAction::ReadOnly(value) => e.read_only = *value,
+                    NoteAction::Tag(tag, add) => {
+                        ensure!(!tag.trim().is_empty(), "invalid_data");
+                        if *add {
+                            if !e.tags.contains(tag) {
+                                e.tags.push(tag.clone());
+                            }
+                        } else {
+                            e.tags.retain(|t| t != tag);
+                        }
+                    }
+                }
+                if *e == room.catalog.rows[id].entry {
+                    continue;
+                }
+                e.updated = chrono::Utc::now().timestamp();
+                if room.v2() {
+                    let loaded;
+                    let current = if let Some(v) = room.cache.get(id) {
+                        v
+                    } else {
+                        let key = row.key.unlock(&room.root, &note_context(id), None)?;
+                        let text =
+                            codec::Reader::open(&self.dir, row, &key)?.text(&key, &|| false)?;
+                        loaded = Loaded { key, text };
+                        &loaded
+                    };
+                    room.store_note(self, row, current, vec![])?;
+                    staged.push(row.body.clone());
+                }
+            }
+            room.commit(self, next, None)
+        })();
+        if result.is_err() {
+            for name in staged {
+                let _ = fs::remove_file(self.dir.join(name));
+            }
+        }
+        result
+    }
+}
+
 enum Unlock<'a> {
     Password(&'a str),
     Session(Key),
@@ -579,6 +675,18 @@ impl Vault {
         let master = Master::new(&id, new, tier, &root)?;
         room.commit(self, room.catalog.clone(), Some(master))
     }
+    pub fn list_preferences(&self) -> ListPreferences {
+        fs::read(self.dir.join("list-preferences"))
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default()
+    }
+    pub fn save_list_preferences(&self, preferences: &ListPreferences) -> Result<()> {
+        store::atomic(
+            &self.dir.join("list-preferences"),
+            &serde_json::to_vec(preferences)?,
+        )
+    }
     pub fn list(&self) -> Result<Vec<Entry>> {
         self.search("")
     }
@@ -595,6 +703,7 @@ impl Vault {
             for (id, row) in &room.catalog.rows {
                 let cached = room.cache.get(id);
                 let mut entry = row.entry.clone();
+                entry.created = row.created;
                 entry.preview =
                     cached.map_or_else(|| row.snippet.clone(), |loaded| snippet(&loaded.text.body));
                 if query.is_empty()
@@ -635,6 +744,7 @@ impl Vault {
             let body = codec::Reader::open(&self.dir, &row, &key)?.text(&key, &stopped)?;
             if Zeroizing::new(body.body.to_lowercase()).contains(query.as_str()) {
                 let mut entry = row.entry.clone();
+                entry.created = row.created;
                 entry.preview = row.snippet.clone();
                 results.push(entry);
             }
@@ -840,6 +950,15 @@ impl Vault {
                 .context("not_found")?
                 .clone();
             let current = room.cache.get(&entry.id).context("locked")?;
+            ensure!(
+                entry.read_only == row.entry.read_only
+                    && (!row.entry.read_only
+                        || (note.body == current.text.body
+                            && note.remarks == current.text.remarks
+                            && entry.title == row.entry.title
+                            && entry.format == row.entry.format)),
+                "locked"
+            );
             let mut text = current.text.clone();
             text.body.clone_from(&note.body);
             text.remarks.clone_from(&note.remarks);
@@ -1078,10 +1197,12 @@ impl Vault {
                 id: id.clone(),
                 title: note.title.clone(),
                 tags: note.tags.clone(),
+                read_only: false,
                 pinned: note.pinned,
                 archived: note.archived,
                 trashed: note.trashed,
                 protected: note.protected,
+                created: date(note.created_at.as_deref()),
                 updated: date(note.updated_at.as_deref()),
                 format: note.format.clone(),
                 preview: String::new(),
@@ -1524,5 +1645,61 @@ mod tests {
         assert!(broken.unlock("temporary test passphrase").is_err());
         assert!(broken.list().is_err());
         assert!(broken.create("new", Tier::Low).is_err());
+    }
+}
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+    #[test]
+    fn actions_preflight_protection_and_survive_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let v = Vault::open(dir.path())?;
+        v.create("fixture", Tier::Low)?;
+        let a = v.save(&Note::default())?.entry.id;
+        let b = v.save(&Note::default())?.entry.id;
+        v.protect(&b, None, None, Some("secret"), Tier::Low)?;
+        let ids = BTreeSet::from([a.clone(), b.clone()]);
+        v.lock()?;
+        v.unlock("fixture")?;
+        assert!(v.change_notes(&ids, &NoteAction::Archive(true)).is_err());
+        assert!(v.list()?.iter().all(|e| !e.archived));
+        v.read(&b, Some("secret"))?;
+        for action in [
+            NoteAction::Pin(true),
+            NoteAction::Tag("test".into(), true),
+            NoteAction::Archive(true),
+            NoteAction::Trash(true),
+            NoteAction::Trash(false),
+            NoteAction::ReadOnly(true),
+        ] {
+            v.change_notes(&ids, &action)?;
+        }
+        v.save_list_preferences(&ListPreferences {
+            order: NoteOrder::Created,
+            hide_preview: true,
+            ..Default::default()
+        })?;
+        drop(v);
+        let v = Vault::open(dir.path())?;
+        assert!(
+            v.list_preferences().hide_preview && v.list_preferences().order == NoteOrder::Created
+        );
+        v.unlock("fixture")?;
+        assert!(v.list()?.iter().all(|e| e.pinned
+            && e.read_only
+            && e.archived
+            && !e.trashed
+            && e.tags == ["test"]
+            && e.created > 0));
+        assert!(v.read(&b, None).is_err());
+        let mut note = v.read(&a, None)?;
+        note.body = "forbidden".into();
+        assert!(v.save(&note).is_err());
+        v.change_notes(&BTreeSet::from([a.clone()]), &NoteAction::ReadOnly(false))?;
+        let mut note = v.read(&a, None)?;
+        assert!(note.body.is_empty());
+        note.body = "allowed".into();
+        v.save(&note)?;
+        v.verify()
     }
 }

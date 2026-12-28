@@ -165,10 +165,15 @@ struct Desktop {
     filtering: Option<library::Pending>,
     search: Entity<InputState>,
     folder: Folder,
+    list_options: shadow_notes::ListPreferences,
+    filters: library::Filters,
+    selected: std::collections::BTreeSet<String>,
     entries: Vec<Entry>,
     visible: Vec<usize>,
     draft: Option<Draft>,
     preview: bool,
+    tag_query: Entity<InputState>,
+    _tag_listener: Subscription,
     _search_listener: Subscription,
 }
 
@@ -179,10 +184,14 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (tag_query, tag_listener) = Self::make_tag_query(window, cx);
         let (search, search_listener) = Self::make_search(window, cx);
         let fields = Fields::new(window, cx);
         let menu = AppMenuBar::new(cx);
         let this = Self {
+            list_options: vault.list_preferences(),
+            filters: Default::default(),
+            selected: Default::default(),
             exists: vault.exists(),
             quick: false,
             vault,
@@ -206,6 +215,8 @@ impl Desktop {
             visible: vec![],
             draft: None,
             preview: false,
+            tag_query,
+            _tag_listener: tag_listener,
             _search_listener: search_listener,
         };
         this.refresh_menu(cx);
@@ -229,6 +240,18 @@ impl Desktop {
         this
     }
 
+    fn make_tag_query(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<InputState>, Subscription) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("search_tags")));
+        let listener = cx.subscribe_in(&input, window, |_, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
+        (input, listener)
+    }
     fn make_search(
         window: &mut Window,
         cx: &mut Context<Self>,

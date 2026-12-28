@@ -130,6 +130,8 @@ impl Desktop {
             return;
         }
         self.unlocked = false;
+        self.filters = Default::default();
+        self.selected.clear();
         self.filtering = None;
         self.loading = None;
         self.quick = self.vault.quick_available();
@@ -139,6 +141,7 @@ impl Desktop {
         self.folder = Folder::All;
         self.preview = false;
         // Replace the search editor too: merely setting an empty value can leave undo history.
+        (self.tag_query, self._tag_listener) = Self::make_tag_query(window, cx);
         (self.search, self._search_listener) = Self::make_search(window, cx);
         self.go(Page::Auth, window, cx);
     }

@@ -342,6 +342,8 @@ impl Desktop {
     ) {
         self.preference = code.to_owned();
         i18n::set_language(code);
+        self.tag_query
+            .update(cx, |s, cx| s.set_placeholder(tr("search_tags"), window, cx));
         self.search
             .update(cx, |s, cx| s.set_placeholder(tr("search"), window, cx));
         if let Some(draft) = &self.draft {
