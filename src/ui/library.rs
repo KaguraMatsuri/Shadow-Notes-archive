@@ -34,7 +34,8 @@ impl Desktop {
                     && let Some(draft) = this.draft.as_mut()
                     && let Some(entry) = this.entries.iter().find(|e| e.id == id)
                 {
-                    if draft.note.entry.trashed != entry.trashed
+                    if draft.note.entry.folder_id != entry.folder_id
+                        || draft.note.entry.trashed != entry.trashed
                         || draft.note.entry.archived != entry.archived
                     {
                         this.draft = None;
@@ -107,6 +108,39 @@ impl Desktop {
                     NoteAction::Archive(!archived),
                 ))
                 .item(action(tr("prevent_editing"), NoteAction::ReadOnly(!locked)).checked(locked));
+            if entries.len() == 1
+                && let Some(v) = weak.upgrade()
+            {
+                let choices = std::iter::once((None, tr("general")))
+                    .chain(
+                        v.read(cx)
+                            .folders
+                            .iter()
+                            .map(|f| (Some(f.id.clone()), f.path.clone())),
+                    )
+                    .collect::<Vec<_>>();
+                let current = entries[0].folder_id.clone();
+                let w = weak.clone();
+                let targets = ids.clone();
+                menu = menu.submenu(tr("choose_folder"), window, cx, move |mut sub, _, _| {
+                    sub = sub.scrollable(true);
+                    for (dest, label) in &choices {
+                        let w = w.clone();
+                        let ids = targets.clone();
+                        let op = NoteAction::Folder(dest.clone());
+                        sub = sub.item(
+                            PopupMenuItem::new(label.clone())
+                                .checked(dest == &current)
+                                .on_click(move |_, window, cx| {
+                                    let _ = w.update(cx, |v, cx| {
+                                        v.batch(ids.clone(), op.clone(), window, cx)
+                                    });
+                                }),
+                        );
+                    }
+                    sub
+                });
+            }
             let tags: Vec<_> = available
                 .into_iter()
                 .map(|tag| {
@@ -175,6 +209,8 @@ impl Filters {
             return false;
         }
         match folder {
+            Folder::All => e.folder_id.is_none(),
+            Folder::Directory(id) => e.folder_id.as_ref() == Some(id),
             Folder::Untagged => e.tags.is_empty(),
             Folder::Tag(t) => e.tags.contains(t),
             Folder::Pinned => e.pinned,
@@ -366,13 +402,21 @@ pub(super) enum Folder {
     Archive,
     Trash,
     Untagged,
+    Directory(String),
     Tag(String),
 }
 
 impl Folder {
-    fn title(&self) -> String {
+    fn title(&self, folders: &[shadow_notes::TagInfo]) -> String {
         tr(match self {
-            Self::All => "all_notes",
+            Self::All => "general",
+            Self::Directory(id) => {
+                return folders
+                    .iter()
+                    .find(|f| &f.id == id)
+                    .map(|f| f.name.clone())
+                    .unwrap_or_default();
+            }
             Self::Pinned => "pinned",
             Self::Archive => "archived",
             Self::Trash => "trash",
@@ -389,7 +433,8 @@ impl Folder {
             return self == &Self::Archive;
         }
         match self {
-            Self::All => true,
+            Self::All => e.folder_id.is_none(),
+            Self::Directory(id) => e.folder_id.as_ref() == Some(id),
             Self::Pinned => e.pinned,
             Self::Untagged => e.tags.is_empty(),
             Self::Tag(tag) => e.tags.contains(tag),
@@ -413,7 +458,6 @@ pub(super) struct Draft {
     pub(super) title: Entity<InputState>,
     pub(super) body: Entity<TextareaState>,
     pub(super) remarks: Entity<TextareaState>,
-    remarks_open: bool,
     dirty_since: Option<Instant>,
     pending: Option<Pending>,
     _events: [Subscription; 3],
@@ -434,9 +478,16 @@ impl Desktop {
         match self
             .vault
             .list()
-            .and_then(|entries| Ok((entries, self.vault.tags()?)))
+            .and_then(|entries| Ok((entries, self.vault.tags()?, self.vault.folders()?)))
         {
-            Ok((entries, tree)) => {
+            Ok((entries, tree, folders)) => {
+                self.folders.zeroize();
+                self.folders = folders;
+                if let Folder::Directory(id) = &self.folder
+                    && !self.folders.iter().any(|f| &f.id == id)
+                {
+                    self.folder = Folder::All;
+                }
                 self.entries.zeroize();
                 self.entries = entries;
                 self.tree.zeroize();
@@ -552,6 +603,8 @@ impl Desktop {
         let remarks = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .soft_wrap(true)
+                .auto_grow(1, 6)
+                .placeholder(tr("remarks"))
                 .default_value(note.remarks.clone())
         });
         let _events = [
@@ -573,7 +626,6 @@ impl Desktop {
         ];
         self.preview = note.entry.format == "checklist";
         self.draft = Some(Draft {
-            remarks_open: !note.remarks.is_empty(),
             remarks,
             note,
             title,
@@ -674,6 +726,9 @@ impl Desktop {
             return;
         }
         let mut note = Note::default();
+        if let Folder::Directory(id) = &self.folder {
+            note.entry.folder_id = Some(id.clone());
+        }
         if let Folder::Tag(tag) = &self.folder {
             note.entry.tags.push(tag.clone());
         }
@@ -823,6 +878,76 @@ impl Desktop {
                 .count();
             nav = nav.child(self.nav_link(index, folder, icon, Some(count), cx));
         }
+        nav = nav.child(
+            h_flex()
+                .px_3()
+                .pt_4()
+                .pb_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.muted_foreground)
+                        .child(tr("folders")),
+                )
+                .child(self.goto("add_folder", Glyph::Plus, Page::CreateFolder(None), cx)),
+        );
+        if !self.folders.is_empty() {
+            let mut list = v_flex()
+                .id("folders")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll();
+            let mut counts = std::collections::HashMap::new();
+            for entry in &self.entries {
+                if !entry.trashed
+                    && !entry.archived
+                    && let Some(id) = &entry.folder_id
+                {
+                    *counts.entry(id).or_insert(0usize) += 1;
+                }
+            }
+            let parents: HashSet<_> = self
+                .folders
+                .iter()
+                .filter_map(|f| f.parent.as_ref())
+                .collect();
+            for (index, node) in self.folders.iter().enumerate() {
+                let folder = Folder::Directory(node.id.clone());
+                let count = counts.get(&node.id).copied().unwrap_or_default();
+                let weak = cx.weak_entity();
+                let id = node.id.clone();
+                let leaf = !parents.contains(&id);
+                list = list.child(
+                    div()
+                        .id(("folder-node", index))
+                        .flex_shrink_0()
+                        .pl(px(14. * node.path.matches('/').count().min(6) as f32))
+                        .child(self.nav_link(index + 5, folder, Glyph::Folder, Some(count), cx))
+                        .context_menu(move |mut menu, _, _| {
+                            for (key, page) in [
+                                ("add_folder", Page::CreateFolder(Some(id.clone()))),
+                                ("rename", Page::RenameFolder(id.clone())),
+                                ("delete", Page::DeleteFolder(id.clone())),
+                            ] {
+                                if !leaf && key == "delete" {
+                                    continue;
+                                }
+                                let w = weak.clone();
+                                menu = menu.item(PopupMenuItem::new(tr(key)).on_click(
+                                    move |_, window, cx| {
+                                        let _ =
+                                            w.update(cx, |v, cx| v.go(page.clone(), window, cx));
+                                    },
+                                ));
+                            }
+                            menu
+                        }),
+                );
+            }
+            nav = nav.child(list);
+        }
         let mut tags = v_flex()
             .id("tags")
             .gap_1()
@@ -913,6 +1038,24 @@ impl Desktop {
         let hover = colors.sidebar_accent;
         h_flex()
             .id(("folder", index))
+            .test_support()
+            .when(
+                matches!(folder, Folder::All | Folder::Directory(_)),
+                |row| {
+                    let dest = match &folder {
+                        Folder::Directory(id) => Some(id.clone()),
+                        _ => None,
+                    };
+                    row.on_drop(cx.listener(move |this, drag: &NoteDrag, window, cx| {
+                        this.batch(
+                            BTreeSet::from([drag.0.clone()]),
+                            NoteAction::Folder(dest.clone()),
+                            window,
+                            cx,
+                        );
+                    }))
+                },
+            )
             .mx_2()
             .h(px(34.))
             .px_3()
@@ -931,7 +1074,7 @@ impl Desktop {
             } else {
                 colors.muted_foreground
             }))
-            .child(div().flex_1().truncate().child(folder.title()))
+            .child(div().flex_1().truncate().child(folder.title(&self.folders)))
             .when_some(count, |row, count| {
                 row.child(
                     div()
@@ -967,7 +1110,7 @@ impl Desktop {
                                 .truncate()
                                 .text_lg()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.folder.title()),
+                                .child(self.folder.title(&self.folders)),
                         )
                         .child(self.display_button(cx))
                         .child(tool("new_note", Glyph::SquarePen).primary().on_click(
@@ -1054,6 +1197,12 @@ impl Desktop {
         };
         v_flex()
             .id(SharedString::from(id.clone()))
+            .test_support()
+            .when(!note.trashed, |row| {
+                row.on_drag(NoteDrag(id.clone(), title.clone()), |drag, _, _, cx| {
+                    cx.new(|_| drag.clone())
+                })
+            })
             .w_full()
             .h(px(93.
                 - if self.list_options.hide_preview {
@@ -1280,6 +1429,10 @@ impl Desktop {
             }
             toolbar = toolbar
                 .child(div().flex_1())
+                .child(
+                    self.goto("created", Glyph::Calendar, Page::Created, cx)
+                        .disabled(self.busy || entry.read_only),
+                )
                 .child(self.goto("attachments", Glyph::Paperclip, Page::Attachments, cx))
                 .child(self.goto("tags", Glyph::Tag, Page::Tags, cx))
                 .child(self.goto(
@@ -1337,7 +1490,7 @@ impl Desktop {
             _ => div().w_full(),
         };
         let mut pane = v_flex().h_full().min_w_0().flex_1().child(toolbar).child(
-            column().px_6().pt_1().pb_2().child(
+            column().px_6().pt_1().child(
                 Input::new(&draft.title)
                     .appearance(false)
                     .bordered(false)
@@ -1347,6 +1500,17 @@ impl Desktop {
                     .line_height(relative(1.25))
                     .font_weight(FontWeight::SEMIBOLD)
                     .aria_label(tr("title")),
+            ),
+        );
+        pane = pane.child(
+            column().px_6().pb_2().flex_shrink_0().child(
+                Textarea::new(&draft.remarks)
+                    .aria_label(tr("remarks"))
+                    .appearance(false)
+                    .bordered(false)
+                    .text_size(px(14.))
+                    .text_color(colors.muted_foreground)
+                    .readonly(entry.trashed || entry.read_only),
             ),
         );
         if !entry.tags.is_empty() {
@@ -1367,34 +1531,6 @@ impl Desktop {
                     ),
             );
         }
-        pane = pane.child(
-            column().px_6().flex_shrink_0().child(
-                gpui_component::collapsible::Collapsible::new()
-                    .open(draft.remarks_open)
-                    .child(
-                        Button::new("remarks")
-                            .small()
-                            .ghost()
-                            .icon(if draft.remarks_open {
-                                Glyph::ChevronDown
-                            } else {
-                                Glyph::ChevronRight
-                            })
-                            .label(tr("remarks"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(draft) = this.draft.as_mut() {
-                                    draft.remarks_open = !draft.remarks_open;
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .content(
-                        Textarea::new(&draft.remarks)
-                            .aria_label(tr("remarks"))
-                            .readonly(entry.trashed || entry.read_only),
-                    ),
-            ),
-        );
         let body = match (self.preview, entry.format.as_str()) {
             (true, "markdown") => {
                 // Treat imported documents as untrusted. Embedded images must not
@@ -1443,7 +1579,16 @@ impl Desktop {
                     .gap_3()
                     .text_xs()
                     .text_color(colors.muted_foreground)
-                    .child(format_date(entry.updated))
+                    .child(
+                        Button::new("created-footer")
+                            .ghost()
+                            .small()
+                            .label(crate::ui::created_label(entry.created))
+                            .disabled(self.busy || entry.trashed || entry.read_only)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.go(Page::Created, window, cx)
+                            })),
+                    )
                     .when(!draft.note.attachments.is_empty(), |row| {
                         row.child(tr_count("attachments_count", draft.note.attachments.len()))
                     })
@@ -1655,6 +1800,13 @@ mod option_tests {
 }
 
 #[derive(Clone)]
+struct NoteDrag(String, String);
+impl Render for NoteDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().bg(cx.theme().background).px_2().child(self.1.clone())
+    }
+}
+#[derive(Clone)]
 struct TagDrag {
     id: String,
     name: String,
@@ -1668,6 +1820,31 @@ impl Render for TagDrag {
     }
 }
 impl Desktop {
+    pub(super) fn edit_folder(
+        &mut self,
+        change: shadow_notes::TagChange,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || !self.flush(cx) {
+            return;
+        }
+        self.work(
+            window,
+            cx,
+            "save_failed",
+            move |vault| vault.change_folder(change),
+            |this, _, window, cx| {
+                this.go(Page::Library, window, cx);
+                this.refresh(cx);
+                if let Some(draft) = this.draft.as_mut()
+                    && let Some(entry) = this.entries.iter().find(|e| e.id == draft.note.entry.id)
+                {
+                    draft.note.entry.folder_id.clone_from(&entry.folder_id);
+                }
+            },
+        );
+    }
     pub(super) fn edit_tag(
         &mut self,
         change: shadow_notes::TagChange,

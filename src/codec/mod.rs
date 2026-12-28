@@ -81,7 +81,10 @@ impl ExportedNote {
     pub fn note(&self) -> Result<Note> {
         let text = self.reader.text(&self.key, &|| false)?;
         Ok(Note {
-            entry: self.reader.entry().clone(),
+            entry: Entry {
+                created: self.reader.main.data.created,
+                ..self.reader.entry().clone()
+            },
             body: text.body.clone(),
             remarks: text.remarks.clone(),
             attachments: text.files.iter().map(|p| p.info.clone()).collect(),

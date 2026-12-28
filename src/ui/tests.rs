@@ -466,14 +466,11 @@ fn remarks_follow_the_note_and_save_independently(cx: &mut TestAppContext) {
         });
         window.render_frame(cx);
         let field = desktop.read(cx).draft.as_ref().unwrap().remarks.entity_id();
-        assert!(window.try_find(("input", field)).is_none());
-        window.click("remarks", cx);
-        window.render_frame(cx);
+        assert!(window.try_find(("input", field)).is_some());
         window.click(("input", field), cx);
         window.input("first\nsecond", cx);
-        window.click("remarks", cx);
         window.render_frame(cx);
-        assert!(window.try_find(("input", field)).is_none());
+        assert!(window.try_find(("input", field)).is_some());
     })
     .unwrap();
     cx.run_until_parked();
@@ -482,6 +479,7 @@ fn remarks_follow_the_note_and_save_independently(cx: &mut TestAppContext) {
     let saved = vault.read(&id, None).unwrap();
     assert_eq!(saved.remarks, "first\nsecond");
     assert_eq!(saved.body, "body");
+    assert_eq!(vault.list().unwrap()[0].preview, "first second");
     cx.update_window(handle.into(), |_, window, cx| {
         desktop.update(cx, |v, cx| v.focus_note(saved.clone(), window, cx));
         window.render_frame(cx);
@@ -521,4 +519,125 @@ fn remarks_follow_the_note_and_save_independently(cx: &mut TestAppContext) {
         }
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn diary_dates_and_folder_navigation(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::open(tmp.path()).unwrap());
+    vault.create("session", Tier::Low).unwrap();
+    let note = vault
+        .save(&shadow_notes::Note {
+            body: "body".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let id = note.entry.id.clone();
+
+    cx.update(init_ui);
+    let mut desktop = None;
+    let handle = cx.open_window(size(px(1180.), px(780.)), |window, cx| {
+        let view = cx.new(|cx| Desktop::new(vault.clone(), "zh_CN".into(), window, cx));
+        desktop = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let desktop = desktop.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        desktop.update(cx, |v, cx| {
+            v.unlocked = true;
+            v.go(Page::Library, window, cx);
+            v.focus_note(note, window, cx);
+        });
+        window.render_frame(cx);
+        window.click("created", cx);
+        window.render_frame(cx);
+        assert!(desktop.read(cx).page == Page::Created);
+        let picker = desktop.read(cx).fields.created.clone().unwrap();
+        assert!(picker.read(cx).date_time().start().is_some());
+        window.click("cancel", cx);
+        window.render_frame(cx);
+        window.click("created-footer", cx);
+        window.render_frame(cx);
+        let picker = desktop.read(cx).fields.created.clone().unwrap();
+        picker.update(cx, |state, cx| {
+            state.set_date_time(
+                gpui_kit::component::date_picker::DateTime::Single(Some(
+                    "2024-02-29T13:42:00".parse().unwrap(),
+                )),
+                window,
+                cx,
+            )
+        });
+        window.click("save", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    use chrono::TimeZone;
+    assert_eq!(
+        vault.read(&id, None).unwrap().entry.created,
+        chrono::Local
+            .with_ymd_and_hms(2024, 2, 29, 13, 42, 0)
+            .unwrap()
+            .timestamp()
+    );
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("add_folder", cx);
+        window.render_frame(cx);
+        let name = desktop.read(cx).fields.name.entity_id();
+        window.click(("input", name), cx);
+        window.input("diary", cx);
+        window.click("save", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("folder", 5usize), cx);
+        window.render_frame(cx);
+        assert!(desktop.read(cx).visible.is_empty());
+        window.click("new_note", cx);
+        window.render_frame(cx);
+        let view = desktop.read(cx);
+        assert_eq!(view.visible.len(), 1);
+        assert_eq!(
+            view.draft.as_ref().unwrap().note.entry.folder_id.as_ref(),
+            Some(&view.folders[0].id)
+        );
+        window.click(("folder", 0usize), cx);
+        let view = desktop.read(cx);
+        assert_eq!(view.visible.len(), 1);
+        assert_eq!(view.entries[view.visible[0]].id, id);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.drag_to(
+            gpui_kit::SharedString::from(id.clone()),
+            ("folder", 5usize),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let v = desktop.read(cx);
+        assert!(v.visible.is_empty());
+        assert_eq!(
+            vault.read(&id, None).unwrap().entry.folder_id.as_ref(),
+            Some(&v.folders[0].id)
+        );
+        window.click(("folder", 5usize), cx);
+        window.render_frame(cx);
+        assert_eq!(desktop.read(cx).visible.len(), 2);
+        window.drag_to(
+            gpui_kit::SharedString::from(id.clone()),
+            ("folder", 0usize),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(vault.read(&id, None).unwrap().entry.folder_id.is_none());
 }

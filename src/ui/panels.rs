@@ -119,6 +119,7 @@ impl Desktop {
             Page::CreateTag(None) => "new_tag",
             Page::RenameTag(_) => "rename_tag",
             Page::DeleteTag(_) => "delete_tag",
+            Page::Created => "created",
             Page::NotePassword => "note_password",
             Page::UnlockCopy(_) | Page::UnlockNote(_) => "unlock_note",
             Page::Tags => "tags",
@@ -134,7 +135,10 @@ impl Desktop {
             Page::Import => "import",
             Page::Restore => "restore_backup",
             Page::RestoreWebDav => "webdav",
-            Page::Library => "all_notes",
+            Page::Library => "general",
+            Page::CreateFolder(_) => "add_folder",
+            Page::RenameFolder(_) => "rename",
+            Page::DeleteFolder(_) => "delete",
         };
         tr(key)
     }
@@ -143,6 +147,25 @@ impl Desktop {
         let auth = self.page == Page::Auth;
         let theme = cx.theme();
         let body = match &self.page {
+            Page::Created => v_flex()
+                .gap_3()
+                .when_some(self.fields.created.as_ref(), |v, p| {
+                    v.child(
+                        gpui_component::date_picker::DatePicker::new(p)
+                            .cleanable(false)
+                            .accessibility_label(tr("created")),
+                    )
+                })
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel")
+                                .label(tr("cancel"))
+                                .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
+                        )
+                        .child(self.confirm("save", cx)),
+                ),
             Page::Auth => self.login(cx),
             Page::Appearance => self.appearance(cx),
             Page::Shortcuts => self.shortcuts(),
@@ -171,7 +194,16 @@ impl Desktop {
                 .child(self.new_password("new_password", cx))
                 .child(hint(tr("password_no_recovery"), cx))
                 .child(self.confirm("duplicate", cx)),
-            Page::CreateTag(_) | Page::RenameTag(_) => v_flex()
+            Page::DeleteFolder(id) => v_flex()
+                .gap_3()
+                .when_some(self.folders.iter().find(|f| &f.id == id), |v, f| {
+                    v.child(div().truncate().child(f.path.clone()))
+                })
+                .child(self.confirm("delete", cx).danger()),
+            Page::CreateFolder(_)
+            | Page::RenameFolder(_)
+            | Page::CreateTag(_)
+            | Page::RenameTag(_) => v_flex()
                 .gap_3()
                 .child(Input::new(&self.fields.name).aria_label(self.title()))
                 .child(self.confirm("save", cx)),

@@ -52,6 +52,18 @@ gpui_kit::actions!(
     ]
 );
 
+fn created_label(timestamp: i64) -> String {
+    chrono::DateTime::from_timestamp(timestamp, 0)
+        .map(|t| {
+            format!(
+                "{} {}",
+                format_date(timestamp),
+                t.with_timezone(&chrono::Local).format("%H:%M")
+            )
+        })
+        .unwrap_or_default()
+}
+
 fn init_ui(cx: &mut App) {
     // GPUI tests may start multiple applications in the same process.
     static I18N: std::sync::Once = std::sync::Once::new();
@@ -129,9 +141,13 @@ enum Page {
     Appearance,
     Shortcuts,
     MasterPassword,
+    Created,
     NotePassword,
     Duplicate(String),
     UnlockCopy(String),
+    CreateFolder(Option<String>),
+    RenameFolder(String),
+    DeleteFolder(String),
     CreateTag(Option<String>),
     RenameTag(String),
     DeleteTag(String),
@@ -195,6 +211,7 @@ struct Desktop {
     visible: Vec<usize>,
     draft: Option<Draft>,
     preview: bool,
+    folders: Vec<shadow_notes::TagInfo>,
     tree: Vec<shadow_notes::TagInfo>,
     collapsed: std::collections::BTreeSet<String>,
     tag_query: Entity<InputState>,
@@ -247,6 +264,7 @@ impl Desktop {
             visible: vec![],
             draft: None,
             preview: false,
+            folders: vec![],
             tree: vec![],
             collapsed: Default::default(),
             tag_query,
@@ -391,9 +409,37 @@ impl Desktop {
                     .password
                     .update(cx, |input, cx| input.focus(window, cx));
             }
-            Page::RenameTag(id) => {
-                let name = self
-                    .tree
+            Page::Created => {
+                if let Some(draft) = self.draft.as_ref() {
+                    let picker = cx.new(|cx| {
+                        gpui_component::date_picker::DatePickerState::new(window, cx)
+                            .time_precision(gpui_component::time_field::TimePrecision::Minute)
+                    });
+                    let value = chrono::DateTime::from_timestamp(draft.note.entry.created, 0)
+                        .and_then(|t| {
+                            t.with_timezone(&chrono::Local)
+                                .format("%Y-%m-%dT%H:%M:00")
+                                .to_string()
+                                .parse()
+                                .ok()
+                        });
+                    picker.update(cx, |p, cx| {
+                        p.set_date_time(
+                            gpui_component::date_picker::DateTime::Single(value),
+                            window,
+                            cx,
+                        )
+                    });
+                    self.fields.created = Some(picker);
+                }
+            }
+            Page::RenameTag(id) | Page::RenameFolder(id) => {
+                let nodes = if matches!(self.page, Page::RenameFolder(_)) {
+                    &self.folders
+                } else {
+                    &self.tree
+                };
+                let name = nodes
                     .iter()
                     .find(|t| &t.id == id)
                     .map(|t| t.name.clone())
@@ -403,7 +449,7 @@ impl Desktop {
                     input.focus(window, cx);
                 });
             }
-            Page::CreateTag(_) | Page::Tags => self
+            Page::CreateFolder(_) | Page::CreateTag(_) | Page::Tags => self
                 .fields
                 .name
                 .update(cx, |input, cx| input.focus(window, cx)),

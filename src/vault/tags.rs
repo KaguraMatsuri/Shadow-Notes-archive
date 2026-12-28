@@ -37,18 +37,18 @@ pub enum TagChange {
 
 impl Catalog {
     // Follow parent IDs iteratively so even corrupt cycles never recurse.
-    fn paths(&self) -> Result<BTreeMap<String, String>> {
+    fn paths(nodes: &BTreeMap<String, Tag>) -> Result<BTreeMap<String, String>> {
         let mut paths = BTreeMap::<String, String>::new();
         let mut unique = BTreeSet::new();
-        for id in self.tags.keys() {
+        for id in nodes.keys() {
             let mut chain = Vec::new();
             let mut cursor = Some(id);
             while let Some(at) = cursor {
                 if paths.contains_key(at) {
                     break;
                 }
-                ensure!(chain.len() < self.tags.len(), "invalid_data");
-                let tag = self.tags.get(at).context("not_found")?;
+                ensure!(chain.len() < nodes.len(), "invalid_data");
+                let tag = nodes.get(at).context("not_found")?;
                 chain.push((at, tag));
                 cursor = tag.parent.as_ref();
             }
@@ -64,10 +64,22 @@ impl Catalog {
         }
         Ok(paths)
     }
+    pub(super) fn validate_folders(&self) -> Result<()> {
+        Self::paths(&self.folders)?;
+        ensure!(
+            self.rows.values().all(|row| row
+                .entry
+                .folder_id
+                .as_ref()
+                .is_none_or(|id| self.folders.contains_key(id))),
+            "invalid_data"
+        );
+        Ok(())
+    }
     // Legacy imports use slash-separated long titles. Preserve ambiguous old
     // strings verbatim instead of silently coalescing unrelated tags.
     pub(super) fn index_tags(&mut self) -> Result<()> {
-        let paths = self.paths()?;
+        let paths = Self::paths(&self.tags)?;
         let mut reverse: BTreeMap<_, _> = paths.into_iter().map(|(id, path)| (path, id)).collect();
         for row in self.rows.values_mut() {
             row.tag_ids.clear();
@@ -110,9 +122,15 @@ impl Vault {
     pub fn tags(&self) -> Result<Vec<TagInfo>> {
         let mut guard = self.state()?;
         let catalog = &guard.room()?.catalog;
+        Self::list_nodes(&catalog.tags)
+    }
+    pub fn folders(&self) -> Result<Vec<TagInfo>> {
+        Self::list_nodes(&self.state()?.room()?.catalog.folders)
+    }
+    fn list_nodes(nodes: &BTreeMap<String, Tag>) -> Result<Vec<TagInfo>> {
         let mut list = Vec::new();
-        for (id, path) in catalog.paths()? {
-            let t = &catalog.tags[&id];
+        for (id, path) in Catalog::paths(nodes)? {
+            let t = &nodes[&id];
             list.push(TagInfo {
                 id,
                 name: t.name.clone(),
@@ -123,10 +141,26 @@ impl Vault {
         list.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
         Ok(list)
     }
-    pub fn change_tag(&self, change: TagChange) -> Result<()> {
+    pub fn change_folder(&self, change: TagChange) -> Result<()> {
         let mut guard = self.state()?;
         let room = guard.room()?;
         let mut next = room.catalog.clone();
+        if let TagChange::Delete(id) = &change {
+            ensure!(
+                !next.folders.values().any(|f| f.parent.as_ref() == Some(id)),
+                "invalid_data"
+            );
+            for row in next.rows.values_mut() {
+                if row.entry.folder_id.as_ref() == Some(id) {
+                    row.entry.folder_id = None;
+                }
+            }
+        }
+        Self::edit_nodes(&mut next.folders, change)?;
+        next.validate_folders()?;
+        room.commit(self, next, None)
+    }
+    fn edit_nodes(nodes: &mut BTreeMap<String, Tag>, change: TagChange) -> Result<()> {
         let clean = |name: String| -> Result<String> {
             let name = name.trim();
             ensure!(!name.is_empty() && !name.contains('/'), "invalid_data");
@@ -136,7 +170,7 @@ impl Vault {
         match change {
             TagChange::Create { parent, name } => {
                 let id = fresh_id();
-                next.tags.insert(
+                nodes.insert(
                     id.clone(),
                     Tag {
                         parent,
@@ -146,37 +180,46 @@ impl Vault {
                 touched.push(id);
             }
             TagChange::Rename { id, name } => {
-                next.tags.get_mut(&id).context("not_found")?.name = clean(name)?;
+                nodes.get_mut(&id).context("not_found")?.name = clean(name)?;
                 touched.push(id);
             }
             TagChange::Move { id, parent } => {
-                next.tags.get_mut(&id).context("not_found")?.parent = parent;
+                nodes.get_mut(&id).context("not_found")?.parent = parent;
                 touched.push(id);
             }
             TagChange::Delete(id) => {
-                next.tags.remove(&id).context("not_found")?;
-                for (child, t) in &mut next.tags {
+                nodes.remove(&id).context("not_found")?;
+                for (child, t) in nodes.iter_mut() {
                     if t.parent.as_ref() == Some(&id) {
                         t.parent = None;
                         touched.push(child.clone());
                     }
                 }
-                for row in next.rows.values_mut() {
-                    row.tag_ids.retain(|v| v != &id);
-                }
             }
         }
         for id in touched {
-            let tag = &next.tags[&id];
+            let tag = &nodes[&id];
             let name = tag.name.to_lowercase();
             ensure!(
-                !next.tags.iter().any(|(other, t)| other != &id
+                !nodes.iter().any(|(other, t)| other != &id
                     && tag.parent == t.parent
                     && t.name.to_lowercase() == name),
                 "already_exists"
             );
         }
-        let paths = next.paths()?;
+        Ok(())
+    }
+    pub fn change_tag(&self, change: TagChange) -> Result<()> {
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        let mut next = room.catalog.clone();
+        if let TagChange::Delete(id) = &change {
+            for row in next.rows.values_mut() {
+                row.tag_ids.retain(|v| v != id);
+            }
+        }
+        Self::edit_nodes(&mut next.tags, change)?;
+        let paths = Catalog::paths(&next.tags)?;
         for row in next.rows.values_mut() {
             row.entry.tags = row
                 .tag_ids

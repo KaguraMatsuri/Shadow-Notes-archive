@@ -115,7 +115,10 @@ pub(in crate::vault) fn write_from(
         data: Data {
             version: 2,
             revision,
-            entry: row.entry.clone(),
+            entry: Entry {
+                folder_id: None,
+                ..row.entry.clone()
+            },
             created: row.created,
             remarks: loaded.text.remarks.clone(),
             original: loaded.text.original.clone(),

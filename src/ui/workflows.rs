@@ -9,6 +9,7 @@ pub(super) struct Transfer {
 }
 
 pub(super) struct Fields {
+    pub created: Option<Entity<gpui_component::date_picker::DatePickerState>>,
     pub name: Entity<InputState>,
     pub old: Entity<InputState>,
     pub password: Entity<InputState>,
@@ -49,6 +50,7 @@ impl Fields {
             })
             .collect();
         Self {
+            created: None,
             name,
             old,
             password,
@@ -138,6 +140,7 @@ impl Desktop {
         self.loading = None;
         self.quick = self.vault.quick_available();
         self.entries.zeroize();
+        self.folders.zeroize();
         self.tree.zeroize();
         self.collapsed.clear();
         self.visible.clear();
@@ -169,6 +172,51 @@ impl Desktop {
         }
         let tier = self.tier;
         match self.page.clone() {
+            Page::Created => {
+                use chrono::TimeZone;
+                let Some(draft) = self.draft.as_ref() else {
+                    return;
+                };
+                let date = self
+                    .fields
+                    .created
+                    .as_ref()
+                    .and_then(|p| p.read(cx).date_time().start())
+                    .and_then(|v| {
+                        chrono::Local
+                            .with_ymd_and_hms(
+                                v.year() as i32,
+                                v.month() as u32,
+                                v.day() as u32,
+                                v.hour() as u32,
+                                v.minute() as u32,
+                                0,
+                            )
+                            .single()
+                    });
+                let Some(date) = date else {
+                    self.problem("invalid_data", cx);
+                    return;
+                };
+                if draft.note.entry.created.div_euclid(60) == date.timestamp().div_euclid(60) {
+                    self.back(window, cx);
+                    return;
+                }
+                let id = draft.note.entry.id.clone();
+                self.work(
+                    window,
+                    cx,
+                    "save_failed",
+                    move |vault| vault.set_created(&id, date.timestamp()),
+                    |this, note, window, cx| {
+                        if let Some(draft) = this.draft.as_mut() {
+                            draft.note = note;
+                        }
+                        this.refresh(cx);
+                        this.back(window, cx);
+                    },
+                );
+            }
             Page::Auth => {
                 let create = !self.exists;
                 let password = if create {
@@ -235,6 +283,25 @@ impl Desktop {
                         this.refresh(cx);
                     },
                 );
+            }
+            Page::CreateFolder(parent) => self.edit_folder(
+                shadow_notes::TagChange::Create {
+                    parent,
+                    name: self.fields.name.read(cx).value().to_string(),
+                },
+                window,
+                cx,
+            ),
+            Page::RenameFolder(id) => self.edit_folder(
+                shadow_notes::TagChange::Rename {
+                    id,
+                    name: self.fields.name.read(cx).value().to_string(),
+                },
+                window,
+                cx,
+            ),
+            Page::DeleteFolder(id) => {
+                self.edit_folder(shadow_notes::TagChange::Delete(id), window, cx)
             }
             Page::CreateTag(parent) => self.edit_tag(
                 shadow_notes::TagChange::Create {

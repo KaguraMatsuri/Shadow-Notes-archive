@@ -61,6 +61,8 @@ pub struct ListPreferences {
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq, Zeroize)]
 pub struct Entry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
     pub id: String,
     pub title: String,
     pub tags: Vec<String>,
@@ -128,6 +130,7 @@ impl Drop for Text {
         self.original.zeroize();
     }
 }
+#[derive(Clone)]
 struct Loaded {
     key: Key,
     text: Text,
@@ -135,7 +138,10 @@ struct Loaded {
 impl Loaded {
     fn note(&self, row: &Row) -> Note {
         Note {
-            entry: row.entry.clone(),
+            entry: Entry {
+                created: row.created,
+                ..row.entry.clone()
+            },
             body: self.text.body.clone(),
             remarks: self.text.remarks.clone(),
             attachments: self.text.files.iter().map(|f| f.info.clone()).collect(),
@@ -164,6 +170,8 @@ impl Drop for Row {
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Catalog {
+    #[serde(default)]
+    folders: BTreeMap<String, tags::Tag>,
     #[serde(default)]
     tags: BTreeMap<String, tags::Tag>,
     rows: BTreeMap<String, Row>,
@@ -218,7 +226,12 @@ impl Drop for Room {
         self.cancelled.store(true, Ordering::Release);
     }
 }
-fn snippet(body: &str) -> String {
+fn snippet(text: &Text) -> String {
+    let body = if text.remarks.trim().is_empty() {
+        &text.body
+    } else {
+        &text.remarks
+    };
     body.chars()
         .take(120)
         .collect::<String>()
@@ -294,6 +307,7 @@ impl Room {
             &STANDARD.decode(head.index)?,
         )?;
         catalog.index_tags()?;
+        catalog.validate_folders()?;
         for (id, row) in &catalog.rows {
             ensure!(
                 (head.header.version == 2) == row.index.is_some()
@@ -387,7 +401,7 @@ impl Room {
     ) -> Result<()> {
         if self.v2() {
             if !row.entry.protected {
-                row.snippet = snippet(&loaded.text.body);
+                row.snippet = snippet(&loaded.text);
             } else {
                 row.snippet.zeroize();
             }
@@ -421,6 +435,7 @@ impl Room {
 }
 #[derive(Clone)]
 pub enum NoteAction {
+    Folder(Option<String>),
     Pin(bool),
     Archive(bool),
     Trash(bool),
@@ -515,6 +530,14 @@ impl Vault {
                 let row = next.rows.get_mut(id).context("not_found")?;
                 let e = &mut row.entry;
                 match action {
+                    NoteAction::Folder(folder) => {
+                        ensure!(
+                            folder.as_ref().is_none_or(|f| next.folders.contains_key(f)),
+                            "not_found"
+                        );
+                        e.folder_id.clone_from(folder);
+                        continue;
+                    }
                     NoteAction::Pin(value) => e.pinned = *value,
                     NoteAction::Archive(value) => e.archived = *value,
                     NoteAction::Trash(value) => e.trashed = *value,
@@ -807,7 +830,7 @@ impl Vault {
                 let mut entry = row.entry.clone();
                 entry.created = row.created;
                 entry.preview =
-                    cached.map_or_else(|| row.snippet.clone(), |loaded| snippet(&loaded.text.body));
+                    cached.map_or_else(|| row.snippet.clone(), |loaded| snippet(&loaded.text));
                 if query.is_empty()
                     || entry.title.to_lowercase().contains(query.as_str())
                     || entry
@@ -997,6 +1020,22 @@ impl Vault {
         Ok(out)
     }
 
+    pub fn set_created(&self, id: &str, created: i64) -> Result<Note> {
+        ensure!(
+            chrono::DateTime::from_timestamp(created, 0).is_some(),
+            "invalid_data"
+        );
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        let mut row = room.catalog.rows.get(id).context("not_found")?.clone();
+        ensure!(!row.entry.trashed && !row.entry.read_only, "locked");
+        let loaded = room.cache.get(id).context("locked")?.clone();
+        if row.created == created {
+            return Ok(loaded.note(&row));
+        }
+        row.created = created;
+        room.save_loaded(self, row, loaded)
+    }
     pub fn save(&self, note: &Note) -> Result<Note> {
         self.save_while(note, &|| false)
     }
@@ -1006,6 +1045,15 @@ impl Vault {
         ensure!(!cancelled(), "conflict");
         let room = guard.room()?;
         let mut entry = note.entry.clone();
+        if entry.id.is_empty() {
+            ensure!(
+                entry
+                    .folder_id
+                    .as_ref()
+                    .is_none_or(|id| room.catalog.folders.contains_key(id)),
+                "not_found"
+            );
+        }
         if entry.format.is_empty() {
             entry.format = "plain".into();
         }
@@ -1065,6 +1113,7 @@ impl Vault {
             let mut text = current.text.clone();
             text.body.clone_from(&note.body);
             text.remarks.clone_from(&note.remarks);
+            entry.folder_id.clone_from(&row.entry.folder_id);
             row.entry = entry;
             (
                 row,
@@ -1297,6 +1346,7 @@ impl Vault {
             }
 
             let entry = Entry {
+                folder_id: None,
                 id: id.clone(),
                 title: note.title.clone(),
                 tags: note.tags.clone(),
@@ -1529,6 +1579,72 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10), "{status:?}");
             std::thread::sleep(Duration::from_millis(12));
         }
+    }
+    #[test]
+    fn diary_survives_folder_changes_and_restore() -> Result<()> {
+        let dir = tempdir()?;
+        let backup = tempdir()?;
+        let v = Vault::open(dir.path().join("notes"))?;
+        v.create("fixture", Tier::Low)?;
+        let mut n = sample();
+        n.remarks = "coffee".into();
+        let saved = v.save(&n)?;
+        let id = saved.entry.id.clone();
+        let ids = BTreeSet::from([id.clone()]);
+        v.change_folder(TagChange::Create {
+            parent: None,
+            name: "year".into(),
+        })?;
+        let root = v.folders()?[0].id.clone();
+        v.change_folder(TagChange::Create {
+            parent: Some(root.clone()),
+            name: "month".into(),
+        })?;
+        let child = v.folders()?[1].id.clone();
+        assert!(
+            v.change_folder(TagChange::Move {
+                id: root.clone(),
+                parent: Some(child.clone())
+            })
+            .is_err()
+        );
+        v.change_notes(&ids, &NoteAction::Folder(Some(child.clone())))?;
+        v.change_folder(TagChange::Rename {
+            id: root,
+            name: "2024".into(),
+        })?;
+        assert_eq!(v.folders()?[1].path, "2024/month");
+        let date = 1709208000;
+        v.set_created(&id, date)?;
+        v.save(&saved)?;
+        v.lock()?;
+        v.unlock("fixture")?;
+        let cold = v.list()?;
+        assert!(!v.cached(&id));
+        assert_eq!(cold[0].preview, "coffee");
+        assert_eq!(cold[0].folder_id.as_ref(), Some(&child));
+        assert_eq!(cold[0].created, date);
+        v.read(&id, None)?;
+        v.protect(&id, None, None, Some("password"), Tier::Low)?;
+        v.set_targets(Targets {
+            folders: vec![backup.path().into()],
+            webdav: None,
+        })?;
+        await_backups(&v, &[BackupState::Saved]);
+        let restored = Vault::open(dir.path().join("restored"))?;
+        restored.restore(backup.path(), "fixture")?;
+        assert_eq!(restored.folders()?[1].path, "2024/month");
+        assert_eq!(restored.list()?[0].folder_id.as_ref(), Some(&child));
+        assert!(restored.list()?[0].preview.is_empty());
+        assert!(restored.set_created(&id, date + 60).is_err());
+        let opened = restored.read(&id, Some("password"))?;
+        assert_eq!(opened.entry.created, date);
+        assert_eq!(opened.remarks, n.remarks);
+        assert_eq!(opened.body, n.body);
+        restored.change_folder(TagChange::Delete(child))?;
+        assert!(restored.list()?[0].folder_id.is_none());
+        assert_eq!(restored.read(&id, None)?.entry.tags, n.entry.tags);
+        Ok(())
     }
     fn simulated_system_success(v: &Vault) -> Result<()> {
         // Exercise the exact AFU transition without presenting a biometric prompt.
