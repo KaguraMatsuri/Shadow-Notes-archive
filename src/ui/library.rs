@@ -412,9 +412,11 @@ pub(super) struct Draft {
     pub(super) note: Note,
     pub(super) title: Entity<InputState>,
     pub(super) body: Entity<TextareaState>,
+    pub(super) remarks: Entity<TextareaState>,
+    remarks_open: bool,
     dirty_since: Option<Instant>,
     pending: Option<Pending>,
-    _events: [Subscription; 2],
+    _events: [Subscription; 3],
 }
 
 impl Drop for Draft {
@@ -547,7 +549,17 @@ impl Desktop {
                 .soft_wrap(true)
                 .default_value(note.body.clone())
         });
+        let remarks = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .soft_wrap(true)
+                .default_value(note.remarks.clone())
+        });
         let _events = [
+            cx.subscribe_in(&remarks, window, |this, _, event, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.edited(cx);
+                }
+            }),
             cx.subscribe_in(&title, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.edited(cx);
@@ -561,6 +573,8 @@ impl Desktop {
         ];
         self.preview = note.entry.format == "checklist";
         self.draft = Some(Draft {
+            remarks_open: !note.remarks.is_empty(),
+            remarks,
             note,
             title,
             body,
@@ -591,6 +605,7 @@ impl Desktop {
                 let mut note = Zeroizing::new(draft.note.clone());
                 note.entry.title = draft.title.read(cx).value().to_string();
                 note.body = draft.body.read(cx).value().to_string();
+                note.remarks = draft.remarks.read(cx).value().to_string();
                 Some(note)
             }) else {
                 return;
@@ -638,6 +653,7 @@ impl Desktop {
         draft.pending = None;
         draft.note.entry.title = draft.title.read(cx).value().to_string();
         draft.note.body = draft.body.read(cx).value().to_string();
+        draft.note.remarks = draft.remarks.read(cx).value().to_string();
         match self.vault.save(&draft.note) {
             Ok(note) => {
                 draft.note = note;
@@ -1351,6 +1367,34 @@ impl Desktop {
                     ),
             );
         }
+        pane = pane.child(
+            column().px_6().flex_shrink_0().child(
+                gpui_component::collapsible::Collapsible::new()
+                    .open(draft.remarks_open)
+                    .child(
+                        Button::new("remarks")
+                            .small()
+                            .ghost()
+                            .icon(if draft.remarks_open {
+                                Glyph::ChevronDown
+                            } else {
+                                Glyph::ChevronRight
+                            })
+                            .label(tr("remarks"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(draft) = this.draft.as_mut() {
+                                    draft.remarks_open = !draft.remarks_open;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .content(
+                        Textarea::new(&draft.remarks)
+                            .aria_label(tr("remarks"))
+                            .readonly(entry.trashed || entry.read_only),
+                    ),
+            ),
+        );
         let body = match (self.preview, entry.format.as_str()) {
             (true, "markdown") => {
                 // Treat imported documents as untrusted. Embedded images must not

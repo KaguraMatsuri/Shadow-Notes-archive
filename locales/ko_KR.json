@@ -50,6 +50,7 @@
   "untagged": "태그 없음",
   "new_note": "새 노트 만들기",
   "title": "제목",
+  "remarks": "备注",
   "body": "노트 내용",
   "search": "검색",
   "search_tags": "태그 검색…",

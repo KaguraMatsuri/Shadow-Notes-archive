@@ -50,6 +50,7 @@
   "untagged": "Sin etiqueta",
   "new_note": "Crear una nota",
   "title": "Título",
+  "remarks": "备注",
   "body": "Texto de la nota",
   "search": "Buscar",
   "search_tags": "Buscar etiquetas...",

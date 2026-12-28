@@ -436,3 +436,89 @@ fn appearance_and_palette(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn remarks_follow_the_note_and_save_independently(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::open(tmp.path()).unwrap());
+    vault.create("session", Tier::Low).unwrap();
+    let note = vault
+        .save(&shadow_notes::Note {
+            body: "body".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let id = note.entry.id.clone();
+    let other = vault.save(&Default::default()).unwrap();
+    cx.update(init_ui);
+    let mut desktop = None;
+    let handle = cx.open_window(size(px(1180.), px(780.)), |window, cx| {
+        let view = cx.new(|cx| Desktop::new(vault.clone(), "zh_CN".into(), window, cx));
+        desktop = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let desktop = desktop.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        desktop.update(cx, |v, cx| {
+            v.unlocked = true;
+            v.go(Page::Library, window, cx);
+            v.focus_note(note, window, cx);
+        });
+        window.render_frame(cx);
+        let field = desktop.read(cx).draft.as_ref().unwrap().remarks.entity_id();
+        assert!(window.try_find(("input", field)).is_none());
+        window.click("remarks", cx);
+        window.render_frame(cx);
+        window.click(("input", field), cx);
+        window.input("first\nsecond", cx);
+        window.click("remarks", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("input", field)).is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(710));
+    cx.run_until_parked();
+    let saved = vault.read(&id, None).unwrap();
+    assert_eq!(saved.remarks, "first\nsecond");
+    assert_eq!(saved.body, "body");
+    cx.update_window(handle.into(), |_, window, cx| {
+        desktop.update(cx, |v, cx| v.focus_note(saved.clone(), window, cx));
+        window.render_frame(cx);
+        let field = desktop.read(cx).draft.as_ref().unwrap().remarks.clone();
+        window.click(("input", field.entity_id()), cx);
+        for key in ["cmd-a", "backspace"] {
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx);
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let field = desktop.read(cx).draft.as_ref().unwrap().remarks.clone();
+        assert!(field.read(cx).value().is_empty());
+        assert!(window.try_find(("input", field.entity_id())).is_some());
+        desktop.update(cx, |v, cx| v.select_note(&other.entry.id, window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(vault.read(&id, None).unwrap().remarks.is_empty());
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert_eq!(
+            desktop.read(cx).draft.as_ref().unwrap().note.entry.id,
+            other.entry.id
+        );
+        for trashed in [false, true] {
+            let mut locked = saved.clone();
+            locked.entry.trashed = trashed;
+            locked.entry.read_only = !trashed;
+            desktop.update(cx, |v, cx| v.focus_note(locked, window, cx));
+            window.render_frame(cx);
+            let field = desktop.read(cx).draft.as_ref().unwrap().remarks.clone();
+            window.click(("input", field.entity_id()), cx);
+            window.input("ignored", cx);
+            assert_eq!(field.read(cx).value(), "first\nsecond");
+        }
+    })
+    .unwrap();
+}

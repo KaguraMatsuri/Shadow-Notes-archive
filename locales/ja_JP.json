@@ -50,6 +50,7 @@
   "untagged": "タグなし",
   "new_note": "新しいノートを作成",
   "title": "タイトル",
+  "remarks": "备注",
   "body": "ノート本文",
   "search": "検索",
   "search_tags": "タグを検索...",
