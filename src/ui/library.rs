@@ -1990,11 +1990,19 @@ impl Desktop {
             list = list.child(row);
         }
         if !draft.note.entry.trashed && !draft.note.entry.read_only {
+            // Let the input keep focus instead of bubbling the click to the preview.
+            let composer = div().flex_1().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.task_target = None;
+                    cx.stop_propagation();
+                }),
+            );
             list = list.child(
                 h_flex()
                     .gap_2()
                     .child(
-                        div().flex_1().child(
+                        composer.child(
                             Input::new(&self.fields.name)
                                 .aria_label(tr("add_task"))
                                 .on_paste({

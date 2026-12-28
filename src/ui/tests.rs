@@ -1306,6 +1306,56 @@ fn inline_paste_keeps_selection_history_and_files(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn checklist_input_adds_tasks_by_click_and_enter(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("checklist", cx);
+        window.render_frame(cx);
+        let field = view.read(cx).fields.name.entity_id();
+        window.click(("input", field), cx);
+        window.input("第一项", cx);
+        assert_eq!(
+            view.read(cx).fields.name.read(cx).value().as_str(),
+            "第一项"
+        );
+        window.click("add_task", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("task", 0usize)).is_some());
+        assert!(view.read(cx).fields.name.read(cx).value().is_empty());
+
+        window.click(("input", field), cx);
+        window.input("第二项", cx);
+        assert_eq!(
+            view.read(cx).fields.name.read(cx).value().as_str(),
+            "第二项"
+        );
+        window.press("enter", cx);
+    })
+    .unwrap();
+    // PressEnter is delivered through the field subscription after dispatch.
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("task", 1usize)).is_some());
+        assert!(view.read(cx).fields.name.read(cx).value().is_empty());
+        window.click("add_task", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("task", 2usize)).is_none());
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(710));
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, _, cx| {
+        let desktop = view.read(cx);
+        let id = &desktop.draft.as_ref().unwrap().note.entry.id;
+        let saved = desktop.vault.read(id, None).unwrap();
+        assert_eq!(saved.body, "- [ ] 第一项\n- [ ] 第二项");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn inline_checklist_paste_and_drag(cx: &mut TestAppContext) {
     let (dir, handle, view) = motion_window(cx);
     let path = dir.path().join("doc.txt");
