@@ -1,0 +1,27 @@
+on:
+  schedule:
+    - cron: '17 20 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    if: github.repository == 'KaguraMatsuri/Shadow-Notes' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source_sha=$(gh api repos/standardnotes/app/git/ref/heads/main --jq .object.sha)
+          mirror=repos/KaguraMatsuri/Shadow-Notes/git
+          current_sha=$(gh api "$mirror/ref/heads/upstream-main" --jq .object.sha)
+          [[ $source_sha =~ ^[0-9a-f]{40}$ && $current_sha =~ ^[0-9a-f]{40}$ ]] || exit 1
+          if [[ $source_sha != "$current_sha" ]]; then
+            gh api --method PATCH "$mirror/refs/heads/upstream-main" \
+              -f sha="$source_sha" -F force=false --silent
+            [[ $(gh api "$mirror/ref/heads/upstream-main" --jq .object.sha) == "$source_sha" ]] || exit 1
+          fi
