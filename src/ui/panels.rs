@@ -340,7 +340,10 @@ impl Desktop {
                     )
                 })
         };
+        let progress = Self::progress(self.panel_motion, theme.motion.duration_normal, cx);
         let card = v_flex()
+            .opacity(progress)
+            .mt(px(8. * (1. - progress)))
             .w(px(width))
             .gap_4()
             .p_6()

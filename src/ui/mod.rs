@@ -214,6 +214,10 @@ struct Desktop {
     preview: bool,
     folders: Vec<shadow_notes::TagInfo>,
     tree: Vec<shadow_notes::TagInfo>,
+    panel_motion: Option<Instant>,
+    tag_motion: Option<(String, Instant)>,
+    palette_motion: Option<Instant>,
+    palette_closing: bool,
     collapsed: std::collections::BTreeSet<String>,
     tag_query: Entity<InputState>,
     _tag_listener: Subscription,
@@ -267,6 +271,10 @@ impl Desktop {
             preview: false,
             folders: vec![],
             tree: vec![],
+            panel_motion: None,
+            tag_motion: None,
+            palette_motion: None,
+            palette_closing: false,
             collapsed: Default::default(),
             tag_query,
             _tag_listener: tag_listener,
@@ -382,6 +390,19 @@ impl Desktop {
         true
     }
 
+    fn progress(start: Option<Instant>, duration: Duration, cx: &Context<Self>) -> f32 {
+        let Some(start) = start.filter(|_| !cx.reduce_motion() && !duration.is_zero()) else {
+            return 1.;
+        };
+        let elapsed = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(start);
+        let t = (elapsed.as_secs_f32() / duration.as_secs_f32()).min(1.);
+
+        1. - (1. - t).powi(3)
+    }
+
     fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || !self.flush(cx) {
             return;
@@ -398,6 +419,15 @@ impl Desktop {
             Tier::Medium
         };
         self.palette = None;
+        self.panel_motion = (self.unlocked
+            && self.page != page
+            && !cx.reduce_motion()
+            && (matches!(page, Page::Settings | Page::Attachments | Page::Tags)
+                || matches!(self.page, Page::Settings | Page::Attachments | Page::Tags)))
+        .then(|| cx.background_executor().now());
+        self.palette_motion = None;
+        self.palette_closing = false;
+        self.tag_motion = None;
         self.page = page;
         self.focus.focus(window, cx);
         match &self.page {
@@ -569,8 +599,25 @@ impl Desktop {
 }
 
 impl Render for Desktop {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme();
+        let normal = colors.motion.duration_normal;
+        let fast = colors.motion.duration_fast;
+        let palette = Self::progress(self.palette_motion, fast, cx);
+        if self.palette_closing && palette == 1. {
+            self.palette = None;
+            self.palette_closing = false;
+        }
+        if palette < 1.
+            || Self::progress(self.panel_motion, normal, cx) < 1.
+            || Self::progress(
+                self.tag_motion.as_ref().map(|(_, start)| *start),
+                normal,
+                cx,
+            ) < 1.
+        {
+            window.request_animation_frame();
+        }
         let mut frame = v_flex()
             .size_full()
             .bg(colors.background)
@@ -619,8 +666,21 @@ impl Render for Desktop {
             );
         }
         if self.page == Page::Library {
+            let progress = Self::progress(self.panel_motion, colors.motion.duration_normal, cx);
+            let library = self.library(cx);
+            let library = if progress < 1. {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .opacity(progress)
+                    .pt(px(4. * (1. - progress)))
+                    .child(library)
+                    .into_any_element()
+            } else {
+                library
+            };
             frame
-                .child(self.library(cx))
+                .child(library)
                 .when_some(self.palette.as_ref(), |frame, state| {
                     frame.child(self.command_palette(state, cx))
                 })

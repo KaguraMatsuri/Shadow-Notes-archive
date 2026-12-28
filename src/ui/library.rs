@@ -949,12 +949,28 @@ impl Desktop {
         let query = self.tag_query.read(cx).value().trim().to_lowercase();
         let parents: HashSet<_> = self.tree.iter().filter_map(|t| t.parent.as_ref()).collect();
         let mut hidden = HashSet::new();
+        let mut moving = HashSet::new();
+        let motion = self.tag_motion.as_ref().map(|(id, start)| {
+            let progress = Self::progress(Some(*start), cx.theme().motion.duration_normal, cx);
+            (
+                id,
+                if self.collapsed.contains(id) {
+                    1. - progress
+                } else {
+                    progress
+                },
+            )
+        });
         for (index, tag) in self.tree.iter().enumerate() {
+            let animated = query.is_empty()
+                && tag.parent.as_ref().is_some_and(|parent| {
+                    moving.contains(parent) || motion.is_some_and(|(id, _)| id == parent)
+                });
             if query.is_empty()
-                && tag
-                    .parent
-                    .as_ref()
-                    .is_some_and(|p| hidden.contains(p) || self.collapsed.contains(p))
+                && tag.parent.as_ref().is_some_and(|p| {
+                    hidden.contains(p)
+                        || (self.collapsed.contains(p) && !motion.is_some_and(|(id, _)| id == p))
+                })
             {
                 hidden.insert(tag.id.clone());
                 continue;
@@ -962,7 +978,22 @@ impl Desktop {
             if !query.is_empty() && !tag.path.to_lowercase().contains(&query) {
                 continue;
             }
-            tags = tags.child(self.tag_row(index, tag, parents.contains(&tag.id), cx));
+            let row = self.tag_row(index, tag, parents.contains(&tag.id), cx);
+            if let Some((_, fraction)) = motion.filter(|_| animated) {
+                moving.insert(tag.id.clone());
+                if fraction > 0. {
+                    tags = tags.child(
+                        div()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .h(px(34. * fraction))
+                            .opacity(fraction)
+                            .child(row),
+                    );
+                }
+            } else {
+                tags = tags.child(row);
+            }
         }
         nav.child(
             h_flex()
@@ -1938,6 +1969,15 @@ impl Desktop {
         let toggle = id.clone();
         let folder = Folder::Tag(tag.path.clone());
         let folded = self.collapsed.contains(&id);
+        let progress = Self::progress(
+            self.tag_motion
+                .as_ref()
+                .filter(|(key, _)| key == &id)
+                .map(|(_, start)| *start),
+            cx.theme().motion.duration_normal,
+            cx,
+        );
+        let angle = if folded { 1. - progress } else { progress };
         let purple = appearance::function_color(&Glyph::Hash, cx).unwrap_or(cx.theme().foreground);
         let depth = tag.path.matches('/').count().min(6);
         h_flex()
@@ -1956,14 +1996,15 @@ impl Desktop {
                     Button::new(("fold", index))
                         .ghost()
                         .xsmall()
-                        .icon(if folded {
-                            Glyph::ChevronRight
-                        } else {
-                            Glyph::ChevronDown
-                        })
+                        .icon(
+                            Icon::new(Glyph::ChevronRight)
+                                .rotate(radians(angle * std::f32::consts::FRAC_PI_2)),
+                        )
                         .accessibility_label(tag.name.clone())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
+                            this.tag_motion =
+                                Some((toggle.clone(), cx.background_executor().now()));
                             if !this.collapsed.remove(&toggle) {
                                 this.collapsed.insert(toggle.clone());
                             }

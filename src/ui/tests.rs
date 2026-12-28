@@ -418,6 +418,18 @@ fn appearance_and_palette(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(desktop.read(cx).palette.is_none());
         assert!(matches!(desktop.read(cx).page, Page::Settings));
+        desktop.update(cx, |_, cx| {
+            let start = cx.background_executor().now();
+            let duration = Duration::from_millis(200);
+            cx.set_reduce_motion(false);
+            assert_eq!(Desktop::progress(Some(start), duration, cx), 0.);
+            let middle = Desktop::progress(Some(start - duration / 2), duration, cx);
+            assert!(middle > 0. && middle < 1.);
+            assert_eq!(Desktop::progress(Some(start - duration), duration, cx), 1.);
+            cx.set_reduce_motion(true);
+            assert_eq!(Desktop::progress(Some(start), duration, cx), 1.);
+            cx.set_reduce_motion(false);
+        });
         window.click("appearance", cx);
         window.render_frame(cx);
         for (mode, blue) in [(1, 0x1680FF), (2, 0x65B5FF)] {
