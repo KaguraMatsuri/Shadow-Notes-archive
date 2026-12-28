@@ -161,6 +161,8 @@ struct Desktop {
     tier: Tier,
     transfer: Transfer,
     timer: Option<Task<()>>,
+    loading: Option<library::Pending>,
+    filtering: Option<library::Pending>,
     search: Entity<InputState>,
     folder: Folder,
     entries: Vec<Entry>,
@@ -196,6 +198,8 @@ impl Desktop {
             tier: Tier::Medium,
             transfer: Transfer::default(),
             timer: None,
+            loading: None,
+            filtering: None,
             search,
             folder: Folder::All,
             entries: vec![],
@@ -305,6 +309,7 @@ impl Desktop {
             return;
         }
         self.timer = None;
+        self.loading = None;
         self.failure = None;
         self.notice = None;
         self.fields = Fields::new(window, cx);

@@ -3,7 +3,7 @@ use crate::{
     backup::{self, BackupStatus, Replicas, Targets, WebDav},
     crypto::{self, Envelope, Key, Master, Tier},
     import::Preview,
-    store::{self, HEAD},
+    store,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -12,10 +12,18 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
+#[path = "codec/mod.rs"]
+mod codec;
+#[cfg(test)]
+use crate::store::HEAD;
+pub use codec::ExportedNote;
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq, Zeroize)]
 pub struct Entry {
@@ -42,6 +50,7 @@ pub struct Attachment {
 pub struct Note {
     pub entry: Entry,
     pub body: String,
+    pub remarks: String,
     pub attachments: Vec<Attachment>,
 }
 
@@ -49,6 +58,7 @@ pub struct Note {
 struct Part {
     info: Attachment,
     key: Envelope,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     object: String,
 }
 impl Drop for Part {
@@ -60,12 +70,15 @@ impl Drop for Part {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Text {
     body: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    remarks: String,
     original: Option<String>,
     files: Vec<Part>,
 }
 impl Drop for Text {
     fn drop(&mut self) {
         self.body.zeroize();
+        self.remarks.zeroize();
         self.original.zeroize();
     }
 }
@@ -78,6 +91,7 @@ impl Loaded {
         Note {
             entry: row.entry.clone(),
             body: self.text.body.clone(),
+            remarks: self.text.remarks.clone(),
             attachments: self.text.files.iter().map(|f| f.info.clone()).collect(),
         }
     }
@@ -89,10 +103,15 @@ struct Row {
     key: Envelope,
     body: String,
     files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    index: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    snippet: String,
 }
 impl Drop for Row {
     fn drop(&mut self) {
         self.entry.zeroize();
+        self.snippet.zeroize();
     }
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -114,6 +133,19 @@ struct Header {
     id: Uuid,
     revision: u64,
     master: Master,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<Vec<u8>>,
+}
+#[cfg(target_os = "macos")]
+impl Header {
+    fn pin_account(&self) -> Result<String> {
+        ensure!(self.version == 2, "unsupported");
+        Ok(format!(
+            "shadow/2/pin/{}/{}",
+            self.id,
+            store::digest(&serde_json::to_vec(&self.master)?)
+        ))
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct Head {
@@ -126,10 +158,63 @@ struct Room {
     root: Key,
     catalog: Catalog,
     cache: HashMap<String, Loaded>,
+    recent: std::collections::VecDeque<String>,
+    cancelled: Arc<AtomicBool>,
     // A damaged device-only setting must not prevent unlocking readable notes.
     targets: Option<Targets>,
 }
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+fn snippet(body: &str) -> String {
+    body.chars()
+        .take(120)
+        .collect::<String>()
+        .replace(['\r', '\n'], " ")
+}
 impl Room {
+    fn v2(&self) -> bool {
+        self.header.version == 2
+    }
+    fn touch(&mut self, id: &str) {
+        if self.v2() {
+            self.recent.retain(|i| i != id);
+            self.recent.push_back(id.to_owned());
+        }
+    }
+    fn remember(&mut self, id: String, item: Loaded) {
+        self.touch(&id);
+        self.cache.insert(id, item);
+        if !self.v2() {
+            return;
+        }
+        // The open editor stays usable even for one oversize document.
+        while self.recent.len() > 1
+            && (self.recent.len() > 8
+                || self
+                    .cache
+                    .values()
+                    .map(|v| {
+                        v.text.body.len()
+                            + v.text.remarks.len()
+                            + v.text.original.as_ref().map_or(0, String::len)
+                            + v.text
+                                .files
+                                .iter()
+                                .map(|f| f.info.name.len())
+                                .sum::<usize>()
+                    })
+                    .sum::<usize>()
+                    > 8 * store::CHUNK)
+        {
+            if let Some(old) = self.recent.pop_front() {
+                self.cache.remove(&old);
+            }
+        }
+    }
+
     fn bytes(&self, catalog: &Catalog, header: &Header) -> Result<Vec<u8>> {
         let context = serde_json::to_string(header)?;
         let index = STANDARD.encode(store::encode(&self.root, &context, catalog)?);
@@ -140,10 +225,18 @@ impl Room {
     }
     fn decrypt(bytes: &[u8], secret: Unlock<'_>) -> Result<Self> {
         let head: Head = serde_json::from_slice(bytes).context("invalid_data")?;
-        ensure!(head.header.version == 1, "unsupported");
+        ensure!(matches!(head.header.version, 1 | 2), "unsupported");
         let root = match secret {
             Unlock::Password(p) => head.header.master.unlock(&head.header.id.to_string(), p)?,
             Unlock::Session(k) => k,
+            Unlock::Recovery(key) => {
+                let wrapped = head.header.recovery.as_ref().context("invalid_password")?;
+                crypto::unkeyed_bytes(&crypto::open(
+                    key,
+                    &format!("shadow/2/recovery/{}", head.header.id),
+                    wrapped,
+                )?)?
+            }
         };
         let catalog: Catalog = store::decode(
             &root,
@@ -151,6 +244,12 @@ impl Room {
             &STANDARD.decode(head.index)?,
         )?;
         for (id, row) in &catalog.rows {
+            ensure!(
+                (head.header.version == 2) == row.index.is_some()
+                    && (row.index.is_none() || row.files.is_empty())
+                    && (!row.entry.protected || row.snippet.is_empty()),
+                "invalid_data"
+            );
             ensure!(
                 *id == row.entry.id && row.entry.protected == row.key.protected(),
                 "invalid_data"
@@ -164,6 +263,8 @@ impl Room {
             root,
             catalog,
             cache: HashMap::new(),
+            recent: Default::default(),
+            cancelled: Default::default(),
             targets: Some(Targets::default()),
         })
     }
@@ -182,6 +283,9 @@ impl Room {
         Ok(())
     }
     fn preload(&mut self, dir: &Path) -> Result<()> {
+        if self.v2() {
+            return Ok(());
+        }
         let ids: Vec<_> = self
             .catalog
             .rows
@@ -201,38 +305,67 @@ impl Room {
             next.master = m;
         }
         let bytes = self.bytes(&catalog, &next)?;
-        store::atomic(&vault.dir.join(HEAD), &bytes).context("save_failed")?;
+        store::atomic(&vault.dir.join(store::head(self.v2())), &bytes).context("save_failed")?;
         let old = std::mem::replace(&mut self.catalog, catalog);
         self.header = next;
         vault.schedule(self, bytes);
         let retained = self.catalog.objects();
         // Old immutable objects are garbage only after the new head is durable.
         for hash in old.objects().difference(&retained) {
-            if let Ok(file) = store::path(&vault.dir, hash) {
+            if let Ok(file) = store::object_path(&vault.dir, hash, self.v2()) {
                 let _ = fs::remove_file(file);
             }
         }
         Ok(())
     }
-    fn save_loaded(&mut self, vault: &Vault, mut row: Row, loaded: Loaded) -> Result<Note> {
+    fn save_loaded(&mut self, vault: &Vault, row: Row, loaded: Loaded) -> Result<Note> {
+        self.save_with(vault, row, loaded, vec![])
+    }
+    fn store_note(
+        &self,
+        vault: &Vault,
+        row: &mut Row,
+        loaded: &Loaded,
+        inputs: Vec<codec::Input<'_>>,
+    ) -> Result<()> {
+        if self.v2() {
+            if !row.entry.protected {
+                row.snippet = snippet(&loaded.text.body);
+            } else {
+                row.snippet.zeroize();
+            }
+            codec::write(&vault.dir, row, loaded, inputs)
+        } else {
+            row.files = loaded.text.files.iter().map(|p| p.object.clone()).collect();
+            let data = store::encode(&loaded.key, &body_context(&row.entry.id), &loaded.text)?;
+            row.body = store::put(&vault.dir, &data)?;
+            Ok(())
+        }
+    }
+    fn save_with(
+        &mut self,
+        vault: &Vault,
+        mut row: Row,
+        loaded: Loaded,
+        inputs: Vec<codec::Input<'_>>,
+    ) -> Result<Note> {
         let id = row.entry.id.clone();
         row.entry.updated = chrono::Utc::now().timestamp();
         row.entry.protected = row.key.protected();
         row.entry.preview.clear();
-        row.files = loaded.text.files.iter().map(|p| p.object.clone()).collect();
-        let data = store::encode(&loaded.key, &body_context(&id), &loaded.text)?;
-        row.body = store::put(&vault.dir, &data)?;
+        self.store_note(vault, &mut row, &loaded, inputs)?;
         let note = loaded.note(&row);
         let mut catalog = self.catalog.clone();
         catalog.rows.insert(id.clone(), row);
         self.commit(vault, catalog, None)?;
-        self.cache.insert(id, loaded);
+        self.remember(id, loaded);
         Ok(note)
     }
 }
 enum Unlock<'a> {
     Password(&'a str),
     Session(Key),
+    Recovery(&'a Key),
 }
 #[derive(Default)]
 enum State {
@@ -255,6 +388,7 @@ pub struct Vault {
     _lease: File,
     state: Mutex<State>,
     replicas: Replicas,
+    reads: [Mutex<()>; 16],
 }
 fn note_context(id: &str) -> String {
     format!("shadow/1/note/{id}")
@@ -285,15 +419,43 @@ impl Vault {
             _lease: lease,
             state: Mutex::default(),
             replicas: Replicas::default(),
+            reads: Default::default(),
         })
     }
     fn state(&self) -> Result<MutexGuard<'_, State>> {
         self.state.lock().map_err(|_| anyhow!("storage_error"))
     }
     pub fn exists(&self) -> bool {
-        self.dir.join(HEAD).try_exists().unwrap_or(true)
+        [true, false]
+            .iter()
+            .any(|v2| self.dir.join(store::head(*v2)).try_exists().unwrap_or(true))
+    }
+    fn head_path(&self) -> Result<PathBuf> {
+        let modern = self.dir.join(store::head(true));
+        if modern.try_exists()? {
+            Ok(modern)
+        } else {
+            Ok(self.dir.join(store::head(false)))
+        }
     }
     pub fn create(&self, password: &str, tier: Tier) -> Result<()> {
+        self.create_version(password, tier, 2)
+    }
+    fn create_version(&self, password: &str, tier: Tier, version: u8) -> Result<()> {
+        self.initialize(password, tier, version, None)
+    }
+    pub fn create_with_recovery(&self, password: &str, tier: Tier) -> Result<Zeroizing<[u8; 32]>> {
+        let recovery = crypto::new_key();
+        self.initialize(password, tier, 2, Some(&recovery))?;
+        Ok(recovery)
+    }
+    fn initialize(
+        &self,
+        password: &str,
+        tier: Tier,
+        version: u8,
+        recovery: Option<&Key>,
+    ) -> Result<()> {
         let mut guard = self.state()?;
         ensure!(!self.exists(), "already_exists");
         let id = Uuid::new_v4();
@@ -301,7 +463,12 @@ impl Vault {
         let master = Master::new(&id.to_string(), password, tier, &root)?;
         let mut room = Room {
             header: Header {
-                version: 1,
+                version,
+                recovery: recovery
+                    .map(|key| {
+                        crypto::seal(key, &format!("shadow/2/recovery/{id}"), root.as_slice())
+                    })
+                    .transpose()?,
                 id,
                 revision: 0,
                 master,
@@ -309,6 +476,8 @@ impl Vault {
             root,
             catalog: Catalog::default(),
             cache: HashMap::new(),
+            recent: Default::default(),
+            cancelled: Default::default(),
             targets: Some(Targets::default()),
         };
         room.commit(self, Catalog::default(), None)?;
@@ -316,7 +485,7 @@ impl Vault {
         Ok(())
     }
     fn activate(&self, guard: &mut State, secret: Unlock<'_>, full: bool) -> Result<()> {
-        let bytes = fs::read(self.dir.join(HEAD))?;
+        let bytes = fs::read(self.head_path()?)?;
         let mut room = Room::decrypt(&bytes, secret)?;
         // Device configuration never accompanies a vault into a backup.
         let config = self.dir.join("destinations.snc");
@@ -336,10 +505,55 @@ impl Vault {
         let mut guard = self.state()?;
         self.activate(&mut guard, Unlock::Password(password), true)
     }
+    pub fn unlock_with_recovery(&self, key: &[u8; 32]) -> Result<()> {
+        let mut guard = self.state()?;
+        self.activate(&mut guard, Unlock::Recovery(&Zeroizing::new(*key)), true)
+    }
+    pub fn issue_recovery_key(&self, password: &str) -> Result<Zeroizing<[u8; 32]>> {
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        ensure!(room.v2(), "unsupported");
+        ensure!(room.header.recovery.is_none(), "already_exists");
+        let id = room.header.id;
+        let root = room.header.master.unlock(&id.to_string(), password)?;
+        let key = crypto::new_key();
+        room.header.recovery = Some(crypto::seal(
+            &key,
+            &format!("shadow/2/recovery/{id}"),
+            root.as_slice(),
+        )?);
+        if let Err(error) = room.commit(self, room.catalog.clone(), None) {
+            room.header.recovery = None;
+            return Err(error);
+        }
+        Ok(key)
+    }
+    #[cfg(target_os = "macos")]
+    pub fn set_pin(&self, password: &str, pin: &str) -> Result<()> {
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        let account = room.header.pin_account()?;
+        let root = room
+            .header
+            .master
+            .unlock(&room.header.id.to_string(), password)?;
+        auth::pin::enroll(&account, pin, room.header.master.stretch.tier, &root)
+    }
+    #[cfg(target_os = "macos")]
+    pub fn unlock_pin(&self, pin: &str) -> Result<()> {
+        let mut guard = self.state()?;
+        ensure!(matches!(*guard, State::Cold), "conflict");
+        let head: Head = serde_json::from_slice(&fs::read(self.head_path()?)?)?;
+        let key = auth::pin::release(&head.header.pin_account()?, pin)?;
+        self.activate(&mut guard, Unlock::Session(key), true)
+    }
     pub fn lock(&self) -> Result<()> {
         let mut guard = self.state()?;
-        let ticket = auth::Ticket::new(&guard.room()?.root)?;
-        *guard = State::Locked(ticket);
+        *guard = if guard.room()?.v2() {
+            State::Cold
+        } else {
+            State::Locked(auth::Ticket::new(&guard.room()?.root)?)
+        };
         self.replicas.disconnect();
         Ok(())
     }
@@ -369,31 +583,63 @@ impl Vault {
         self.search("")
     }
     pub fn search(&self, query: &str) -> Result<Vec<Entry>> {
-        let mut guard = self.state()?;
-        let room = guard.room()?;
-        let query = query.to_lowercase();
+        self.search_while(query, &|| false)
+    }
+    pub fn search_while(&self, query: &str, cancelled: &impl Fn() -> bool) -> Result<Vec<Entry>> {
+        let query = Zeroizing::new(query.to_lowercase());
         let mut results = Vec::new();
-        for (id, row) in &room.catalog.rows {
-            let body = room
-                .cache
-                .get(id)
-                .map(|item| item.text.body.as_str())
-                .unwrap_or("");
-            let mut entry = row.entry.clone();
-            if !query.is_empty()
-                && !entry.title.to_lowercase().contains(&query)
-                && !entry.tags.iter().any(|t| t.to_lowercase().contains(&query))
-                && !body.to_lowercase().contains(&query)
-            {
-                continue;
+        let mut scan = Vec::new();
+        let session = {
+            let mut guard = self.state()?;
+            let room = guard.room()?;
+            for (id, row) in &room.catalog.rows {
+                let cached = room.cache.get(id);
+                let mut entry = row.entry.clone();
+                entry.preview =
+                    cached.map_or_else(|| row.snippet.clone(), |loaded| snippet(&loaded.text.body));
+                if query.is_empty()
+                    || entry.title.to_lowercase().contains(query.as_str())
+                    || entry
+                        .tags
+                        .iter()
+                        .any(|t| t.to_lowercase().contains(query.as_str()))
+                    || cached.is_some_and(|v| {
+                        Zeroizing::new(v.text.body.to_lowercase()).contains(query.as_str())
+                    })
+                {
+                    results.push(entry);
+                } else if cached.is_none() && room.v2() && !entry.protected {
+                    scan.push(id.clone());
+                }
             }
-            entry.preview = body
-                .chars()
-                .take(120)
-                .collect::<String>()
-                .replace(['\r', '\n'], " ");
-            results.push(entry);
+            room.cancelled.clone()
+        };
+        let stopped = || cancelled() || session.load(Ordering::Acquire);
+        for id in scan {
+            ensure!(!stopped(), "locked");
+            let (row, key) = {
+                let mut guard = self.state()?;
+                let room = guard.room()?;
+                let Some(row) = room.catalog.rows.get(&id) else {
+                    continue;
+                };
+                if row.entry.protected || stopped() {
+                    continue;
+                }
+                (
+                    row.clone(),
+                    row.key.unlock(&room.root, &note_context(&id), None)?,
+                )
+            };
+            // Search one body at a time without opening attachments or filling the editor cache.
+            let body = codec::Reader::open(&self.dir, &row, &key)?.text(&key, &stopped)?;
+            if Zeroizing::new(body.body.to_lowercase()).contains(query.as_str()) {
+                let mut entry = row.entry.clone();
+                entry.preview = row.snippet.clone();
+                results.push(entry);
+            }
         }
+        ensure!(!stopped(), "locked");
         results.sort_by(|a, b| {
             b.pinned
                 .cmp(&a.pinned)
@@ -403,11 +649,90 @@ impl Vault {
         Ok(results)
     }
     pub fn read(&self, id: &str, password: Option<&str>) -> Result<Note> {
+        self.read_while(id, password, &|| false)
+    }
+    pub fn read_while(
+        &self,
+        id: &str,
+        password: Option<&str>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Note> {
+        // Readers of the same note share a single cache fill. Do not block other
+        // notes or the lock transition on the disk read or password derivation.
+        let slot = id.as_bytes().first().copied().unwrap_or(0) as usize % self.reads.len();
+        let _gate = self.reads[slot]
+            .lock()
+            .map_err(|_| anyhow!("storage_error"))?;
+        let (row, root, session) = {
+            let mut guard = self.state()?;
+            let room = guard.room()?;
+            ensure!(!cancelled(), "locked");
+            if !room.v2() {
+                room.load(&self.dir, id, password)?;
+                return Ok(room.cache[id].note(&room.catalog.rows[id]));
+            }
+            if password.is_none() && room.cache.contains_key(id) {
+                room.touch(id);
+                return Ok(room.cache[id].note(&room.catalog.rows[id]));
+            }
+            (
+                room.catalog.rows.get(id).context("not_found")?.clone(),
+                room.root.clone(),
+                room.cancelled.clone(),
+            )
+        };
+        let stopped = || cancelled() || session.load(Ordering::Acquire);
+        let key = row.key.unlock(&root, &note_context(id), password)?;
+        drop(root);
+        ensure!(!stopped(), "locked");
+        let text = codec::Reader::open(&self.dir, &row, &key)?.text(&key, &stopped)?;
         let mut guard = self.state()?;
         let room = guard.room()?;
-        room.load(&self.dir, id, password)?;
-        Ok(room.cache[id].note(&room.catalog.rows[id]))
+        ensure!(!stopped(), "locked");
+        ensure!(
+            room.catalog
+                .rows
+                .get(id)
+                .is_some_and(|r| r.body == row.body),
+            "conflict"
+        );
+        let loaded = Loaded { key, text };
+        let note = loaded.note(&row);
+        room.remember(id.to_owned(), loaded);
+        Ok(note)
     }
+    pub fn cached(&self, id: &str) -> bool {
+        self.state()
+            .is_ok_and(|mut s| s.room().is_ok_and(|room| room.cache.contains_key(id)))
+    }
+    /// Read exactly the requested byte range of a resource. Protected notes
+    /// require an existing unlock, protected resources require their own factor.
+    pub fn attachment_range(
+        &self,
+        id: &str,
+        attachment: &str,
+        password: Option<&str>,
+        range: std::ops::Range<u64>,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let (row, key, session) = {
+            let mut guard = self.state()?;
+            let room = guard.room()?;
+            ensure!(room.v2(), "unsupported");
+            let row = room.catalog.rows.get(id).context("not_found")?;
+            let key = match room.cache.get(id) {
+                Some(v) => v.key.clone(),
+                None => row.key.unlock(&room.root, &note_context(id), None)?,
+            };
+            (row.clone(), key, room.cancelled.clone())
+        };
+        let stopped = || session.load(Ordering::Acquire);
+        let mut out = Zeroizing::new(Vec::new());
+        let reader = codec::Reader::open(&self.dir, &row, &key)?;
+        reader.attachment(&key, attachment, password, Some(range), &mut *out, &stopped)?;
+        ensure!(!stopped(), "locked");
+        Ok(out)
+    }
+
     pub fn save(&self, note: &Note) -> Result<Note> {
         let mut guard = self.state()?;
         let room = guard.room()?;
@@ -435,6 +760,8 @@ impl Vault {
                 key: envelope,
                 body: String::new(),
                 files: vec![],
+                snippet: String::new(),
+                index: None,
             };
             (
                 row,
@@ -442,6 +769,7 @@ impl Vault {
                     key,
                     text: Text {
                         body: note.body.clone(),
+                        remarks: note.remarks.clone(),
                         original: None,
                         files: vec![],
                     },
@@ -457,6 +785,7 @@ impl Vault {
             let current = room.cache.get(&entry.id).context("locked")?;
             let mut text = current.text.clone();
             text.body.clone_from(&note.body);
+            text.remarks.clone_from(&note.remarks);
             row.entry = entry;
             (
                 row,
@@ -476,6 +805,7 @@ impl Vault {
         ensure!(old.entry.trashed && room.cache.contains_key(id), "locked");
         room.commit(self, catalog, None)?;
         room.cache.remove(id);
+        room.recent.retain(|i| i != id);
         Ok(())
     }
 
@@ -508,6 +838,19 @@ impl Vault {
             let key = row.key.unlock(&room.root, &note_context(id), old)?;
             row.key = Envelope::new(&room.root, &note_context(id), new, tier, &key)?;
             row.entry.protected = new.is_some();
+            if room.v2() {
+                let loaded = if let Some(current) = room.cache.get(id) {
+                    Loaded {
+                        key,
+                        text: current.text.clone(),
+                    }
+                } else {
+                    let text = codec::Reader::open(&self.dir, &row, &key)?.text(&key, &|| false)?;
+                    Loaded { key, text }
+                };
+                room.save_loaded(self, row, loaded)?;
+                return Ok(());
+            }
             let mut catalog = room.catalog.clone();
             catalog.rows.insert(id.into(), row);
             room.commit(self, catalog, None)?;
@@ -524,20 +867,22 @@ impl Vault {
         let mut guard = self.state()?;
         let room = guard.room()?;
         let mut loaded = copy_loaded(room, id)?;
-        let mut file = File::open(path)?;
+        let file = File::open(path)?;
         let meta = file.metadata()?;
         ensure!(meta.is_file(), "invalid_data");
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .context("invalid_data")?;
+        let mut inputs = Vec::new();
         let part = make_part(
+            room.v2().then_some(&mut inputs),
             &self.dir,
             id,
             &loaded.key,
             NewFile {
                 name,
-                input: &mut file,
+                input: file,
                 size: meta.len(),
                 password,
                 tier,
@@ -545,7 +890,7 @@ impl Vault {
         )?;
         let info = part.info.clone();
         loaded.text.files.push(part);
-        room.save_loaded(self, room.catalog.rows[id].clone(), loaded)?;
+        room.save_with(self, room.catalog.rows[id].clone(), loaded, inputs)?;
         Ok(info)
     }
     pub fn export_attachment(
@@ -558,6 +903,31 @@ impl Vault {
         let mut guard = self.state()?;
         let room = guard.room()?;
         let loaded = room.cache.get(id).context("locked")?;
+        ensure!(
+            !dest
+                .parent()
+                .context("invalid_target")?
+                .canonicalize()?
+                .starts_with(&self.dir),
+            "invalid_target"
+        );
+        if room.v2() {
+            let row = room.catalog.rows.get(id).context("not_found")?.clone();
+            let key = loaded.key.clone();
+            let session = room.cancelled.clone();
+            drop(guard);
+            ensure!(!dest.try_exists()?, "already_exists");
+            let mut out =
+                tempfile::NamedTempFile::new_in(dest.parent().context("invalid_target")?)?;
+            let stopped = || session.load(Ordering::Acquire);
+            codec::Reader::open(&self.dir, &row, &key)?
+                .attachment(&key, attachment, password, None, &mut out, &stopped)?;
+            out.as_file().sync_all()?;
+            let _guard = self.state()?;
+            ensure!(!stopped(), "locked");
+            out.persist_noclobber(dest)?;
+            return Ok(());
+        }
         let part = loaded
             .text
             .files
@@ -568,14 +938,6 @@ impl Vault {
         let key = part.key.unlock(&loaded.key, &context, password)?;
         let source = store::path(&self.dir, &part.object)?;
         ensure!(source.symlink_metadata()?.is_file(), "invalid_data");
-        ensure!(
-            !dest
-                .parent()
-                .context("invalid_target")?
-                .canonicalize()?
-                .starts_with(&self.dir),
-            "invalid_target"
-        );
         store::export_attachment(&source, dest, part.info.size, &key, &context)
     }
     pub fn remove_attachment(&self, id: &str, attachment: &str) -> Result<()> {
@@ -627,17 +989,20 @@ impl Vault {
             )?;
             let mut text = Text {
                 body: note.body.clone(),
+                remarks: String::new(),
                 original: note.original.clone(),
                 files: Vec::new(),
             };
+            let mut inputs = Vec::new();
             for file in &note.attachments {
                 let part = make_part(
+                    room.v2().then_some(&mut inputs),
                     &self.dir,
                     &id,
                     &key,
                     NewFile {
                         name: &file.name,
-                        input: &mut file.bytes.as_slice(),
+                        input: file.bytes.as_slice(),
                         size: file.bytes.len() as u64,
                         password: None,
                         tier,
@@ -649,7 +1014,7 @@ impl Vault {
                 );
                 text.files.push(part);
             }
-            let body = store::put(&self.dir, &store::encode(&key, &body_context(&id), &text)?)?;
+
             let entry = Entry {
                 id: id.clone(),
                 title: note.title.clone(),
@@ -662,19 +1027,20 @@ impl Vault {
                 format: note.format.clone(),
                 preview: String::new(),
             };
-            let files = text.files.iter().map(|p| p.object.clone()).collect();
-            catalog.rows.insert(
-                id.clone(),
-                Row {
-                    entry,
-                    created: date(note.created_at.as_deref()),
-                    key: envelope,
-                    body,
-                    files,
-                },
-            );
-            if !note.protected {
-                cache.insert(id, Loaded { key, text });
+            let mut row = Row {
+                entry,
+                created: date(note.created_at.as_deref()),
+                key: envelope,
+                body: String::new(),
+                files: vec![],
+                snippet: String::new(),
+                index: None,
+            };
+            let loaded = Loaded { key, text };
+            room.store_note(self, &mut row, &loaded, inputs)?;
+            catalog.rows.insert(id.clone(), row);
+            if !room.v2() && !note.protected {
+                cache.insert(id, loaded);
             }
         }
         // No imported item becomes visible until the entire batch can be published.
@@ -696,6 +1062,7 @@ impl Vault {
             &self.dir,
             targets,
             backup::Snapshot {
+                v2: room.v2(),
                 head,
                 objects: room.catalog.objects(),
                 id: room.header.id,
@@ -717,7 +1084,7 @@ impl Vault {
         let bytes = store::encode(&room.root, "shadow/1/destinations", &targets)?;
         store::atomic(&self.dir.join("destinations.snc"), &bytes)?;
         room.targets = Some(targets);
-        self.schedule(room, fs::read(self.dir.join(HEAD))?);
+        self.schedule(room, fs::read(self.head_path()?)?);
         Ok(())
     }
     pub fn backup_status(&self) -> Vec<BackupStatus> {
@@ -726,21 +1093,34 @@ impl Vault {
     pub fn retry_backup(&self) -> Result<()> {
         let mut guard = self.state()?;
         ensure!(guard.room()?.targets.is_some(), "backup_failed");
-        self.schedule(guard.room()?, fs::read(self.dir.join(HEAD))?);
+        self.schedule(guard.room()?, fs::read(self.head_path()?)?);
         Ok(())
     }
     /// Restore into a fresh vault and report unavailable attachment objects.
     pub fn restore(&self, folder: &Path, password: &str) -> Result<usize> {
-        self.restore_source(backup::Source::local(folder)?, password)
+        self.restore_source(backup::Source::local(folder)?, Unlock::Password(password))
     }
     pub fn restore_webdav(&self, webdav: &WebDav, password: &str) -> Result<usize> {
-        self.restore_source(backup::Source::remote(webdav)?, password)
+        self.restore_source(backup::Source::remote(webdav)?, Unlock::Password(password))
     }
-    fn restore_source(&self, source: backup::Source, password: &str) -> Result<usize> {
+    pub fn restore_with_recovery(&self, folder: &Path, key: &[u8; 32]) -> Result<usize> {
+        self.restore_source(
+            backup::Source::local(folder)?,
+            Unlock::Recovery(&Zeroizing::new(*key)),
+        )
+    }
+    pub fn restore_webdav_with_recovery(&self, webdav: &WebDav, key: &[u8; 32]) -> Result<usize> {
+        self.restore_source(
+            backup::Source::remote(webdav)?,
+            Unlock::Recovery(&Zeroizing::new(*key)),
+        )
+    }
+    fn restore_source(&self, source: backup::Source, secret: Unlock<'_>) -> Result<usize> {
         let mut guard = self.state()?;
         ensure!(!self.exists(), "already_exists");
         let head = source.head()?;
-        let mut room = Room::decrypt(&head, Unlock::Password(password))?;
+        let mut room = Room::decrypt(&head, secret)?;
+        ensure!(room.v2() == source.v2(), "invalid_data");
         let staging = tempfile::tempdir_in(&self.dir)?;
         let mut missing = 0;
         for row in room.catalog.rows.values() {
@@ -759,7 +1139,7 @@ impl Vault {
             let entry = entry?;
             fs::rename(entry.path(), self.dir.join(entry.file_name()))?;
         }
-        store::atomic(&self.dir.join(HEAD), &head)?;
+        store::atomic(&self.dir.join(store::head(room.v2())), &head)?;
         *guard = State::Active(Box::new(room));
         Ok(missing)
     }
@@ -774,22 +1154,32 @@ fn copy_loaded(room: &Room, id: &str) -> Result<Loaded> {
 }
 struct NewFile<'a, R: std::io::Read> {
     name: &'a str,
-    input: &'a mut R,
+    input: R,
     size: u64,
     password: Option<&'a str>,
     tier: Tier,
 }
-fn make_part<R: std::io::Read>(
+fn make_part<'a, R: std::io::Read + 'a>(
+    inputs: Option<&mut Vec<codec::Input<'a>>>,
     dir: &Path,
     id: &str,
     parent: &Key,
-    file: NewFile<'_, R>,
+    mut file: NewFile<'_, R>,
 ) -> Result<Part> {
     let aid = fresh_id();
     let context = file_context(id, &aid);
     let key = crypto::new_key();
     let envelope = Envelope::new(parent, &context, file.password, file.tier, &key)?;
-    let object = store::write_attachment(dir, file.input, file.size, &key, &context)?;
+    let object = if let Some(inputs) = inputs {
+        inputs.push(codec::Input {
+            id: aid.clone(),
+            key,
+            reader: Box::new(file.input),
+        });
+        String::new()
+    } else {
+        store::write_attachment(dir, &mut file.input, file.size, &key, &context)?
+    };
     Ok(Part {
         info: Attachment {
             id: aid,
@@ -809,7 +1199,7 @@ impl Vault {
         let room = guard.room()?;
         for hash in room.catalog.objects() {
             ensure!(
-                store::file_digest(&store::path(&self.dir, &hash)?)? == hash,
+                store::file_digest(&store::object_path(&self.dir, &hash, room.v2())?)? == hash,
                 "invalid_data"
             );
         }
@@ -827,7 +1217,7 @@ mod tests {
     fn init(path: &Path) -> Vault {
         let vault = Vault::open(path).unwrap();
         vault
-            .create("temporary test passphrase", Tier::Low)
+            .create_version("temporary test passphrase", Tier::Low, 1)
             .unwrap();
         vault
     }

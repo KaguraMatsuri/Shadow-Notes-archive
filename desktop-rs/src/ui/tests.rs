@@ -137,6 +137,10 @@ fn app_password_does_not_open_a_protected_note(cx: &mut TestAppContext) {
         let view = desktop.read(cx);
         assert_eq!(view.entries[view.visible[0]].id, id);
         desktop.update(cx, |view, cx| view.select_note(&id, window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("note_password", cx);
         assert!(matches!(desktop.read(cx).page, Page::NotePassword));

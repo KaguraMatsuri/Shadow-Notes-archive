@@ -14,6 +14,9 @@ use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 pub(crate) const HEAD: &str = "current.snh";
+pub(crate) fn head(v2: bool) -> &'static str {
+    if v2 { "current" } else { HEAD }
+}
 pub(crate) const CHUNK: usize = 1024 * 1024;
 
 pub(crate) fn private_directory(path: &Path) -> Result<()> {
@@ -48,6 +51,9 @@ pub(crate) fn file_digest(path: &Path) -> Result<String> {
     Ok(hex::encode(hash.finalize()))
 }
 pub(crate) fn package_name(hash: &str) -> Result<String> {
+    name(hash, false)
+}
+pub(crate) fn name(hash: &str, v2: bool) -> Result<String> {
     ensure!(
         hash.len() == 64
             && hash
@@ -55,7 +61,14 @@ pub(crate) fn package_name(hash: &str) -> Result<String> {
                 .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f')),
         "invalid_data"
     );
-    Ok(format!("{hash}.snp"))
+    Ok(if v2 {
+        hash.to_owned()
+    } else {
+        format!("{hash}.snp")
+    })
+}
+pub(crate) fn object_path(root: &Path, hash: &str, v2: bool) -> Result<PathBuf> {
+    Ok(root.join(name(hash, v2)?))
 }
 pub(crate) fn path(root: &Path, hash: &str) -> Result<PathBuf> {
     Ok(root.join(package_name(hash)?))

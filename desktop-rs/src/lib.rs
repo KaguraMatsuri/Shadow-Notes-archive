@@ -9,7 +9,7 @@ mod store;
 mod vault;
 pub use backup::{BackupState, BackupStatus, Targets, WebDav};
 pub use crypto::Tier;
-pub use vault::{Attachment, Entry, Note, Vault};
+pub use vault::{Attachment, Entry, ExportedNote, Note, Vault};
 
 pub fn data_dir() -> anyhow::Result<std::path::PathBuf> {
     let dirs = directories::ProjectDirs::from("io.github", "kaguramatsuri", "shadownotes")

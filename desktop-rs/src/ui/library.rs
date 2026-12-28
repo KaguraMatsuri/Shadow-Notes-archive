@@ -2,6 +2,7 @@ use super::*;
 use std::{
     collections::{BTreeSet, HashSet},
     ops::Range,
+    sync::atomic::{AtomicBool, Ordering},
 };
 use zeroize::Zeroize;
 
@@ -45,6 +46,16 @@ impl Folder {
     }
 }
 
+pub(super) struct Pending {
+    cancel: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
 pub(super) struct Draft {
     pub(super) note: Note,
     pub(super) title: Entity<InputState>,
@@ -78,19 +89,46 @@ impl Desktop {
     }
 
     pub(super) fn refresh_filter(&mut self, cx: &mut Context<Self>) {
-        let query = self.search.read(cx).value();
-        let ids: Option<HashSet<String>> = if query.trim().is_empty() {
-            None
-        } else {
-            match self.vault.search(query.trim()) {
-                Ok(found) => Some(found.into_iter().map(|entry| entry.id.clone()).collect()),
-                Err(error) => {
-                    self.visible.clear();
-                    self.fail(error, "error_open", cx);
+        self.filtering = None;
+        let query = Zeroizing::new(self.search.read(cx).value().trim().to_string());
+        if query.is_empty() {
+            self.filter_ids(None);
+            return;
+        }
+        self.visible.clear();
+        let vault = self.vault.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let worker = cx.background_executor().spawn(async move {
+            vault
+                .search_while(&query, &|| stop.load(Ordering::Acquire))
+                .map(|items| {
+                    let mut items = Zeroizing::new(items);
+                    items
+                        .iter_mut()
+                        .map(|item| std::mem::take(&mut item.id))
+                        .collect::<HashSet<_>>()
+                })
+        });
+        let task = cx.spawn(async move |weak, cx| {
+            let result = worker.await;
+            let _ = weak.update(cx, |this, cx| {
+                if !this.unlocked {
                     return;
                 }
-            }
-        };
+                match result {
+                    Ok(ids) => this.filter_ids(Some(&ids)),
+                    Err(error) => this.fail(error, "error_open", cx),
+                }
+                cx.notify();
+            });
+        });
+        self.filtering = Some(Pending {
+            cancel,
+            _task: task,
+        });
+    }
+    fn filter_ids(&mut self, ids: Option<&HashSet<String>>) {
         self.visible = self
             .entries
             .iter()
@@ -106,6 +144,7 @@ impl Desktop {
         if self.busy || !self.flush(cx) {
             return;
         }
+        self.loading = None;
         self.folder = folder;
         self.preview = false;
         self.search
@@ -118,6 +157,7 @@ impl Desktop {
     }
 
     pub(super) fn focus_note(&mut self, note: Note, window: &mut Window, cx: &mut Context<Self>) {
+        self.loading = None;
         // The checklist composer must not carry a pending task to another note.
         if !self.fields.name.read(cx).value().is_empty() {
             self.fields = Fields::new(window, cx);
@@ -161,6 +201,7 @@ impl Desktop {
     }
 
     fn edited(&mut self, cx: &mut Context<Self>) {
+        self.loading = None;
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
@@ -235,24 +276,42 @@ impl Desktop {
         if self.busy || !self.flush(cx) {
             return;
         }
+        self.loading = None;
         if self.draft.as_ref().is_some_and(|d| d.note.entry.id == id) {
             return;
         }
-        match self.vault.read(id, None) {
-            Ok(note) => {
-                self.focus_note(note, window, cx);
-                self.refresh(cx);
-            }
-            Err(_)
-                if self
-                    .entries
-                    .iter()
-                    .any(|entry| entry.id == id && entry.protected) =>
-            {
-                self.go(Page::UnlockNote(id.to_owned()), window, cx);
-            }
-            Err(err) => self.fail(err, "error_open", cx),
+        if !self.vault.cached(id) && self.entries.iter().any(|e| e.id == id && e.protected) {
+            self.go(Page::UnlockNote(id.to_owned()), window, cx);
+            return;
         }
+        let vault = self.vault.clone();
+        let id = id.to_owned();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let worker = cx.background_executor().spawn(async move {
+            vault
+                .read_while(&id, None, &|| stop.load(Ordering::Acquire))
+                .map(Zeroizing::new)
+        });
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            let result = worker.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if !this.unlocked || this.page != Page::Library || this.busy {
+                    return;
+                }
+                match result {
+                    Ok(mut note) => {
+                        this.focus_note(std::mem::take(&mut *note), window, cx);
+                        this.refresh(cx);
+                    }
+                    Err(err) => this.fail(err, "error_open", cx),
+                }
+            });
+        });
+        self.loading = Some(Pending {
+            cancel,
+            _task: task,
+        });
     }
 
     pub(super) fn update_entry(

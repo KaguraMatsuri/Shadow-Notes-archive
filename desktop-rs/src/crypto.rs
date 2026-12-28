@@ -9,7 +9,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) type Key = Zeroizing<[u8; 32]>;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +119,24 @@ pub(crate) fn unkeyed_bytes(bytes: &[u8]) -> Result<Key> {
 pub(crate) struct Master {
     pub stretch: Stretch,
     wrapped: String,
+}
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn normalize_pin(input: &str) -> Result<Zeroizing<String>> {
+    let normalized = Zeroizing::new(
+        icu_normalizer::ComposingNormalizer::new_nfc()
+            .normalize(input)
+            .into_owned(),
+    );
+    ensure!(
+        (6..=256).contains(&normalized.chars().count()),
+        "invalid_password"
+    );
+    Ok(normalized)
+}
+impl Drop for Master {
+    fn drop(&mut self) {
+        self.wrapped.zeroize();
+    }
 }
 impl Master {
     pub fn new(id: &str, password: &str, tier: Tier, key: &Key) -> Result<Self> {

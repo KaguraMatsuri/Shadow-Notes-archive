@@ -130,6 +130,8 @@ impl Desktop {
             return;
         }
         self.unlocked = false;
+        self.filtering = None;
+        self.loading = None;
         self.quick = self.vault.quick_available();
         self.entries.zeroize();
         self.visible.clear();

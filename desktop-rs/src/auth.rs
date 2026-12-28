@@ -119,3 +119,51 @@ mod platform {
         false
     }
 }
+
+// Only the device-protected Keychain holds a PIN envelope. No copy of this
+// record (including its salt) belongs in a vault, snapshot or portable note.
+#[cfg(target_os = "macos")]
+pub(crate) mod pin {
+    use super::*;
+    use crate::crypto::{Master, Tier};
+    use security_framework::{
+        access_control::{ProtectionMode, SecAccessControl},
+        passwords::{self, AccessControlOptions, PasswordOptions},
+    };
+    use zeroize::Zeroizing;
+
+    fn options(account: &str) -> PasswordOptions {
+        let mut opts = PasswordOptions::new_generic_password(
+            "io.github.kaguramatsuri.shadownotes.pin",
+            account,
+        );
+        opts.use_protected_keychain();
+        opts.set_access_synchronized(Some(false));
+        opts
+    }
+    fn denied<T>(_: T) -> anyhow::Error {
+        anyhow::anyhow!("authentication_failed")
+    }
+
+    pub fn enroll(account: &str, pin: &str, tier: Tier, root: &Key) -> Result<()> {
+        let pin = crypto::normalize_pin(pin)?;
+        let wrapped = Master::new(account, &pin, tier, root)?;
+        let bytes = Zeroizing::new(serde_json::to_vec(&wrapped)?);
+        let mut opts = options(account);
+        opts.set_access_control(
+            SecAccessControl::create_with_protection(
+                Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
+                AccessControlOptions::USER_PRESENCE.bits(),
+            )
+            .map_err(denied)?,
+        );
+        passwords::set_generic_password_options(&bytes, opts).map_err(denied)
+    }
+
+    pub fn release(account: &str, pin: &str) -> Result<Key> {
+        let pin = crypto::normalize_pin(pin)?;
+        let raw = Zeroizing::new(passwords::generic_password(options(account)).map_err(denied)?);
+        let wrapped: Master = serde_json::from_slice(&raw).map_err(denied)?;
+        wrapped.unlock(account, &pin)
+    }
+}

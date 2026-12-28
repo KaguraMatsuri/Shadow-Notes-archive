@@ -1,6 +1,6 @@
 //! Single-writer, one-way encrypted replicas. Each destination advances only
 //! after its blobs are present. A receipt records ownership before publication.
-use crate::store::{self, HEAD};
+use crate::store;
 use anyhow::{Context, Result, ensure};
 use reqwest::{
     Method, StatusCode, Url,
@@ -25,6 +25,10 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 const FOLDER: &str = "shadow-notes-v1";
+const FOLDER_V2: &str = "shadow-notes-v2";
+fn folder_name(v2: bool) -> &'static str {
+    if v2 { FOLDER_V2 } else { FOLDER }
+}
 const MAX_HEAD: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,7 +43,7 @@ impl Drop for WebDav {
     }
 }
 impl WebDav {
-    fn base(&self) -> Result<Url> {
+    fn base(&self, v2: bool) -> Result<Url> {
         let mut url = Url::parse(&self.url).context("invalid_target")?;
         ensure!(
             url.scheme() == "https"
@@ -57,7 +61,7 @@ impl WebDav {
             .ok()
             .context("invalid_target")?
             .pop_if_empty()
-            .push(FOLDER)
+            .push(folder_name(v2))
             .push("");
         Ok(url)
     }
@@ -76,13 +80,14 @@ impl Targets {
                 f.is_dir()
                     && !f.starts_with(dir)
                     && !dir.starts_with(f.join(FOLDER))
+                    && !dir.starts_with(f.join(FOLDER_V2))
                     && seen.insert(f.clone()),
                 "invalid_target"
             );
             *folder = f;
         }
         if let Some(w) = &self.webdav {
-            w.base()?;
+            w.base(false)?;
         }
         Ok(())
     }
@@ -101,6 +106,7 @@ pub struct BackupStatus {
     pub state: BackupState,
 }
 pub(crate) struct Snapshot {
+    pub v2: bool,
     pub head: Vec<u8>,
     pub objects: BTreeSet<String>,
     pub id: Uuid,
@@ -118,19 +124,19 @@ impl Destination {
             Self::Remote(d) => d.url.clone(),
         }
     }
-    fn connect(&self) -> Result<Source> {
+    fn connect(&self, v2: bool) -> Result<Source> {
         match self {
             Self::Folder(path) => {
                 ensure!(
                     path.is_dir() && path.canonicalize()? == *path,
                     "invalid_target"
                 );
-                let dir = path.join(FOLDER);
+                let dir = path.join(folder_name(v2));
                 store::private_directory(&dir)?;
-                Ok(Source::Local(dir))
+                Ok(Source::Local(dir, v2))
             }
             Self::Remote(d) => {
-                let source = Source::remote(d)?;
+                let source = Source::webdav(d, v2)?;
                 if let Source::Remote(dav) = &source {
                     let res = dav.request(Method::from_bytes(b"MKCOL")?, "")?.send()?;
                     ensure!(
@@ -261,6 +267,7 @@ impl Replicas {
 }
 
 pub(crate) struct Dav {
+    v2: bool,
     client: Client,
     base: Url,
     login: WebDav,
@@ -316,7 +323,7 @@ impl Dav {
     }
 }
 pub(crate) enum Source {
-    Local(PathBuf),
+    Local(PathBuf, bool),
     Remote(Box<Dav>),
 }
 struct Current {
@@ -325,16 +332,36 @@ struct Current {
 }
 impl Source {
     pub fn local(folder: &Path) -> Result<Self> {
-        let dir = if folder.join(FOLDER).is_dir() {
+        let dir = if folder
+            .join(FOLDER_V2)
+            .join(store::head(true))
+            .try_exists()?
+        {
+            folder.join(FOLDER_V2)
+        } else if folder.join(FOLDER).is_dir() {
             folder.join(FOLDER)
         } else {
             folder.to_owned()
         };
         ensure!(dir.symlink_metadata()?.is_dir(), "invalid_target");
-        Ok(Self::Local(dir))
+        let v2 = dir.join(store::head(true)).try_exists()?;
+        Ok(Self::Local(dir, v2))
+    }
+    pub fn v2(&self) -> bool {
+        match self {
+            Self::Local(_, v2) => *v2,
+            Self::Remote(dav) => dav.v2,
+        }
     }
     pub fn remote(login: &WebDav) -> Result<Self> {
-        let base = login.base()?;
+        let modern = Self::webdav(login, true)?;
+        if modern.current()?.is_some() {
+            return Ok(modern);
+        }
+        Self::webdav(login, false)
+    }
+    fn webdav(login: &WebDav, v2: bool) -> Result<Self> {
+        let base = login.base(v2)?;
         let client = Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
@@ -342,6 +369,7 @@ impl Source {
             .timeout(Duration::from_secs(300))
             .build()?;
         Ok(Self::Remote(Box::new(Dav {
+            v2,
             client,
             base,
             login: login.clone(),
@@ -351,8 +379,8 @@ impl Source {
         let mut head = Vec::new();
         let mut etag = None;
         match self {
-            Self::Local(dir) => {
-                let file = dir.join(HEAD);
+            Self::Local(dir, _) => {
+                let file = dir.join(store::head(self.v2()));
                 if !file.try_exists()? {
                     return Ok(None);
                 }
@@ -362,7 +390,7 @@ impl Source {
                     .read_to_end(&mut head)?;
             }
             Self::Remote(dav) => {
-                let response = dav.request(Method::GET, HEAD)?.send()?;
+                let response = dav.request(Method::GET, store::head(self.v2()))?.send()?;
                 if response.status() == StatusCode::NOT_FOUND {
                     return Ok(None);
                 }
@@ -383,11 +411,11 @@ impl Source {
         Ok(self.current()?.context("not_found")?.head)
     }
     pub fn restore_object(&self, dir: &Path, hash: &str) -> Result<bool> {
-        let path = store::path(dir, hash)?;
+        let path = store::object_path(dir, hash, self.v2())?;
         let mut tmp = NamedTempFile::new_in(dir)?;
         match self {
-            Self::Local(root) => {
-                let source = store::path(root, hash)?;
+            Self::Local(root, _) => {
+                let source = store::object_path(root, hash, self.v2())?;
                 if !source.try_exists()? {
                     return Ok(false);
                 }
@@ -396,7 +424,7 @@ impl Source {
             }
             Self::Remote(dav) => {
                 let mut response = dav
-                    .request(Method::GET, &store::package_name(hash)?)?
+                    .request(Method::GET, &store::name(hash, self.v2())?)?
                     .send()?;
                 if response.status() == StatusCode::NOT_FOUND {
                     return Ok(false);
@@ -412,15 +440,15 @@ impl Source {
     }
     fn commit(&self, prior: Option<&Current>, bytes: &[u8]) -> Result<()> {
         match self {
-            Self::Local(dir) => {
+            Self::Local(dir, _) => {
                 ensure!(
                     self.current()?.as_ref().map(|v| &v.head) == prior.map(|v| &v.head),
                     "conflict"
                 );
-                store::atomic(&dir.join(HEAD), bytes)?;
+                store::atomic(&dir.join(store::head(self.v2())), bytes)?;
             }
             Self::Remote(dav) => {
-                let mut req = dav.request(Method::PUT, HEAD)?;
+                let mut req = dav.request(Method::PUT, store::head(self.v2()))?;
                 req = match prior {
                     Some(old) => req.header(IF_MATCH, old.etag.as_deref().context("conflict")?),
                     None => req.header(IF_NONE_MATCH, "*"),
@@ -435,9 +463,9 @@ impl Source {
         Ok(())
     }
     fn remove(&self, hash: &str) -> Result<()> {
-        let name = store::package_name(hash)?;
+        let name = store::name(hash, self.v2())?;
         match self {
-            Self::Local(dir) => {
+            Self::Local(dir, _) => {
                 let path = dir.join(name);
                 if path.try_exists()? {
                     ensure!(path.symlink_metadata()?.is_file(), "conflict");
@@ -481,7 +509,7 @@ fn push(dir: &Path, target: &Destination, s: &Snapshot) -> Result<()> {
         Receipt::default()
     };
     ensure!(ack.revision <= s.revision, "conflict");
-    let dest = target.connect()?;
+    let dest = target.connect(s.v2)?;
     let current = dest.current()?;
     let expected = store::digest(&s.head);
     let actual = current.as_ref().map(|p| store::digest(&p.head));
@@ -496,10 +524,10 @@ fn push(dir: &Path, target: &Destination, s: &Snapshot) -> Result<()> {
         ack.current = actual.clone();
     }
     for hash in &s.objects {
-        let source = store::path(dir, hash)?;
-        let name = store::package_name(hash)?;
+        let source = store::object_path(dir, hash, s.v2)?;
+        let name = store::name(hash, s.v2)?;
         match &dest {
-            Source::Local(root) => {
+            Source::Local(root, _) => {
                 let object = root.join(name);
                 if object.try_exists()? {
                     ensure!(object.symlink_metadata()?.is_file(), "invalid_data");
@@ -558,7 +586,7 @@ mod tests {
             password: "fixture".into(),
         };
         assert_eq!(
-            config.base().unwrap().as_str(),
+            config.base(false).unwrap().as_str(),
             "https://cloud.example/path%20name/shadow-notes-v1/"
         );
         for url in [
@@ -569,11 +597,11 @@ mod tests {
             "https://cloud.example/#fragment",
         ] {
             config.url = url.into();
-            assert!(config.base().is_err());
+            assert!(config.base(false).is_err());
         }
         config.url = "https://cloud.example/".into();
         config.username = "invalid:name".into();
-        assert!(config.base().is_err());
+        assert!(config.base(false).is_err());
     }
 
     #[test]
