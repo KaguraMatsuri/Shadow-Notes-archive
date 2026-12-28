@@ -156,6 +156,7 @@
   "add_tag": "タグを追加",
   "remove_tag": "タグを外す",
   "security": "セキュリティ",
+  "lower_device_security": "このデバイスのセキュリティレベルは低めです。",
   "more": "その他",
   "back": "戻る",
   "low": "低",

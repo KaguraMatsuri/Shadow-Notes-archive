@@ -32,7 +32,10 @@ impl Stream {
 impl Main {
     pub fn validate(&self, id: &str, end: u64) -> Result<()> {
         ensure!(
-            self.data.version == 2 && self.data.entry.id == id && self.data.revision != 0,
+            matches!(self.data.version, 2 | 3)
+                && self.note.object.is_none()
+                && self.data.entry.id == id
+                && self.data.revision != 0,
             "invalid_data"
         );
         ensure!(
@@ -53,7 +56,16 @@ impl Main {
             );
             let stream = self.stream(&info.id)?;
             ensure!(info.size == stream.size, "invalid_data");
-            stream.validate(&mut cursor)?;
+            if let Some(hash) = &stream.object {
+                ensure!(
+                    self.data.version == 3 && stream.size >= CHUNK as u64,
+                    "invalid_data"
+                );
+                store::package_name(hash)?;
+                stream.validate(&mut 0)?;
+            } else {
+                stream.validate(&mut cursor)?;
+            }
         }
         ensure!(cursor == end, "invalid_data");
         Ok(())

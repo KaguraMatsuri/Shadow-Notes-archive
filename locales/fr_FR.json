@@ -156,6 +156,7 @@
   "add_tag": "Ajouter un tag",
   "remove_tag": "Retirer le tag",
   "security": "Sécurité",
+  "lower_device_security": "Le niveau de sécurité de cet appareil est plus faible.",
   "more": "Plus",
   "back": "Retour",
   "low": "Faible",

@@ -1,11 +1,11 @@
-//! One immutable package per note. Blocks precede an authenticated, encrypted
-//! directory. Only the last 16 bytes are a public locator. The vault catalog
-//! authenticates the directory digest separately so seeking never scans a video.
+//! Immutable, independently authenticated blocks. V2 stores an inline directory
+//! with a public locator. V3 encrypts the locator and detaches large media.
 mod compression;
 mod decoder;
 mod encoder;
 mod format;
 mod index;
+pub(super) mod padding;
 mod reader;
 
 use super::{Entry, Loaded, Part, Row, Text, file_context};
@@ -33,6 +33,7 @@ use crate::crypto::Master;
 use serde::{Deserialize, Serialize};
 use std::io::{Seek, SeekFrom};
 
+const PORTABLE_V3: u64 = 4096;
 const PORTABLE: &[u8; 8] = b"SHADOWEX";
 const EXPORT_CONTEXT: &str = "shadow/2/export";
 #[derive(Serialize, Deserialize)]
@@ -58,7 +59,30 @@ impl ExportedNote {
         let end = file.seek(SeekFrom::End(-16))?;
         let mut locator = [0; 16];
         file.read_exact(&mut locator)?;
-        ensure!(&locator[8..] == PORTABLE, "invalid_data");
+        if &locator[8..] != PORTABLE {
+            let end = file.seek(SeekFrom::End(-(PORTABLE_V3 as i64)))?;
+            let mut params = [0; 17];
+            file.read_exact(&mut params)?;
+            let mut bytes = [0; PORTABLE_V3 as usize - 17];
+            file.read_exact(&mut bytes)?;
+            let parent = crypto::Stretch::portable(password, &params)?;
+            let access: Access = padding::open(
+                &parent,
+                &format!("shadow/3/export/{}", hex::encode(params)),
+                &bytes,
+                17,
+            )?;
+            let key = access
+                .key
+                .unlock(&parent, &note_context(&access.id), note_password)?;
+            let reader = Reader::opaque(file, end, &access.id, &access.index, &key)?;
+            ensure!(
+                reader.main.objects()?.is_empty()
+                    && access.key.protected() == reader.entry().protected,
+                "invalid_data"
+            );
+            return Ok(Self { reader, key });
+        }
         let size = u64::from_le_bytes(locator[..8].try_into()?);
         ensure!(size <= 65536, "invalid_data");
         let end = end.checked_sub(size).context("invalid_data")?;
@@ -143,6 +167,35 @@ impl Vault {
         );
         let key = row.key.unlock(&root, &note_context(id), note_password)?;
         drop(root);
+        if row.opaque {
+            let stopped = || session.load(Ordering::Acquire);
+            let reader = Reader::open(&self.dir, &row, &key)?;
+            let (mut out, index) =
+                encoder::portable(&reader, &key, &row.entry.tags, &directory, &stopped)?;
+            let mut params = crypto::random::<17>();
+            params[16] = (params[16] & 0xfc)
+                | match tier {
+                    Tier::Low => 0,
+                    Tier::Medium => 1,
+                    Tier::High => 2,
+                };
+            let parent = crypto::Stretch::portable(password, &params)?;
+            let access = Access {
+                id: id.to_owned(),
+                index,
+                key: Envelope::new(&parent, &note_context(id), note_password, tier, &key)?,
+            };
+            let sealed = padding::seal(
+                &parent,
+                &format!("shadow/3/export/{}", hex::encode(params)),
+                &access,
+                17,
+            )?;
+            ensure!(sealed.len() + 17 == PORTABLE_V3 as usize, "too_large");
+            out.write_all(&params)?;
+            out.write_all(&sealed)?;
+            return self.publish_export(out, dest, &row, &stopped);
+        }
         let parent = crypto::new_key();
         // Catalog-only tag changes must also be reflected inside the note-key
         // protected manifest of a portable copy, never outside its protection.
@@ -191,9 +244,19 @@ impl Vault {
         out.write_all(&footer)?;
         out.write_all(&(footer.len() as u64).to_le_bytes())?;
         out.write_all(PORTABLE)?;
+        self.publish_export(out, dest, &row, &|| session.load(Ordering::Acquire))
+    }
+    fn publish_export(
+        &self,
+        out: tempfile::NamedTempFile,
+        dest: &Path,
+        row: &Row,
+        stopped: &impl Fn() -> bool,
+    ) -> Result<()> {
+        let id = &row.entry.id;
         out.as_file().sync_all()?;
         let mut guard = self.state()?;
-        ensure!(!session.load(Ordering::Acquire), "locked");
+        ensure!(!stopped(), "locked");
         ensure!(
             guard
                 .room()?

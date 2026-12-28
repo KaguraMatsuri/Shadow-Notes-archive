@@ -156,6 +156,7 @@
   "add_tag": "Adicionar etiqueta",
   "remove_tag": "Remover etiqueta",
   "security": "Segurança",
+  "lower_device_security": "Este dispositivo tem um nível de segurança mais baixo.",
   "more": "Mais",
   "back": "Voltar",
   "low": "Baixa",

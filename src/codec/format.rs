@@ -2,6 +2,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+pub(super) const LOCATOR: u64 = 8 + OVERHEAD as u64;
 pub(super) const MAGIC: &[u8; 8] = b"SHADOW02";
 pub(super) const MAX_INDEX: u64 = 128 * 1024 * 1024;
 pub(super) const OVERHEAD: usize = 28;
@@ -15,7 +16,7 @@ pub(super) struct Main {
     pub other: BTreeMap<String, Stream>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Data {
     pub version: u8,
     pub revision: u64,
@@ -34,8 +35,10 @@ impl Drop for Data {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Stream {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
     pub size: u64,
     pub mime: String,
     pub blocks: Vec<Block>,
@@ -60,6 +63,15 @@ pub(super) fn context(id: &str, resource: &str, size: u64, ordinal: usize, lz4: 
 }
 
 impl Main {
+    pub fn objects(&self) -> Result<Vec<String>> {
+        let mut objects = Vec::new();
+        for part in &self.data.files {
+            if let Some(hash) = &self.stream(&part.info.id)?.object {
+                objects.push(hash.clone());
+            }
+        }
+        Ok(objects)
+    }
     pub fn insert(&mut self, id: String, stream: Stream) {
         let group = match stream.mime.split_once('/').map(|v| v.0) {
             Some("image") => &mut self.pictures,

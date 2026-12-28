@@ -156,6 +156,7 @@
   "add_tag": "태그 추가",
   "remove_tag": "태그 제거",
   "security": "보안",
+  "lower_device_security": "현재 기기의 보안 수준이 낮습니다.",
   "more": "더 보기",
   "back": "뒤로",
   "low": "낮음",

@@ -156,6 +156,7 @@
   "add_tag": "添加标签",
   "remove_tag": "移除标签",
   "security": "安全",
+  "lower_device_security": "当前设备安全性较低",
   "more": "更多",
   "back": "返回",
   "low": "低",

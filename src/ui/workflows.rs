@@ -1,5 +1,33 @@
 use super::*;
+use gpui_component::WindowExt as _;
 use zeroize::Zeroize;
+
+// GPUI can rebuild the dialog multiple times. Only a deliberate OK consumes
+// the pending action; Escape, Cancel and dismissal drop it without resuming.
+pub(super) fn warn_compatible(
+    window: &mut Window,
+    cx: &mut App,
+    proceed: impl FnOnce(&mut Window, &mut App) + 'static,
+) {
+    use std::{cell::RefCell, rc::Rc};
+    if window.has_active_dialog(cx) {
+        return;
+    }
+    let proceed = Rc::new(RefCell::new(Some(proceed)));
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let proceed = proceed.clone();
+        alert
+            .confirm()
+            .title(tr("security"))
+            .description(tr("lower_device_security"))
+            .on_ok(move |_, window, cx| {
+                if let Some(job) = proceed.borrow_mut().take() {
+                    job(window, cx)
+                }
+                true
+            })
+    });
+}
 
 #[derive(Default)]
 pub(super) struct Transfer {
@@ -224,6 +252,34 @@ impl Desktop {
         );
     }
 
+    fn unlock_after_warning(
+        &mut self,
+        approval: Option<shadow_notes::CompatibilityWarning>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page != Page::Auth || !self.exists || self.busy {
+            return;
+        }
+        let password = self.fields.value(cx);
+        self.work(
+            window,
+            cx,
+            "unlock_failed",
+            move |v| {
+                let result = v.unlock_desktop(&password)?;
+                if let Some(warning) = approval
+                    && let Err(err) = warning.acknowledge()
+                {
+                    v.lock()?;
+                    return Err(err);
+                }
+                Ok(result)
+            },
+            Self::after_password,
+        );
+    }
+
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -289,19 +345,29 @@ impl Desktop {
                     self.problem("password_required", cx);
                     return;
                 }
-                self.work(
-                    window,
-                    cx,
-                    "unlock_failed",
-                    move |v| {
-                        if create {
-                            v.create(&password, tier).map(|_| None)
-                        } else {
-                            v.unlock_desktop(&password)
+                if create {
+                    self.work(
+                        window,
+                        cx,
+                        "unlock_failed",
+                        move |v| v.create(&password, tier).map(|_| None),
+                        Self::after_password,
+                    );
+                } else {
+                    drop(password);
+                    match self.vault.compatibility_warning() {
+                        Ok(None) => self.unlock_after_warning(None, window, cx),
+                        Ok(Some(warning)) => {
+                            let weak = cx.weak_entity();
+                            warn_compatible(window, cx, move |window, cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    this.unlock_after_warning(Some(warning), window, cx)
+                                });
+                            });
                         }
-                    },
-                    Self::after_password,
-                );
+                        Err(err) => self.fail(err, "unlock_failed", cx),
+                    }
+                }
             }
             Page::Migration(_) => {
                 let password = self.fields.value(cx);

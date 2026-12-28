@@ -2,6 +2,7 @@
 //! No password, ticket or OS authorization token is serialized. This is an
 //! application lock; an attacker with arbitrary process memory access is outside
 //! its protection. Closing the process always requires a fresh full unlock.
+pub(crate) mod device;
 use crate::crypto::{self, Key};
 use anyhow::{Result, ensure};
 #[cfg(windows)]

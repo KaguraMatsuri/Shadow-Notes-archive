@@ -19,24 +19,59 @@ impl Reader {
         if range.is_empty() {
             return Ok(());
         }
+        let file = self.external(stream)?;
         let chunk = CHUNK as u64;
-        for ordinal in (range.start / chunk) as usize..range.end.div_ceil(chunk) as usize {
-            ensure!(!cancelled(), "locked");
+        let ordinals = (range.start / chunk) as usize..range.end.div_ceil(chunk) as usize;
+        let unpack = |ordinal: usize| -> Result<Zeroizing<Vec<u8>>> {
             let block = &stream.blocks[ordinal];
-            let bytes = self.ciphertext(block)?;
+            let bytes = self.block(file.as_ref(), block)?;
             let aad = context(owner, resource, stream.size, ordinal, block.lz4);
-            let plain = compression::unpack(
+            compression::unpack(
                 crypto::open(key, &aad, &bytes)?,
                 block.lz4,
                 stream.len_at(ordinal),
-            )?;
+            )
+        };
+        let mut emit = |ordinal: usize, plain: &[u8]| -> Result<()> {
             let base = ordinal as u64 * chunk;
             let start = range.start.saturating_sub(base) as usize;
             let end = (range.end - base).min(plain.len() as u64) as usize;
             ensure!(!cancelled(), "locked");
             output.write_all(&plain[start..end])?;
+            Ok(())
+        };
+        if self.main.data.version != 3 || ordinals.len() == 1 {
+            for ordinal in ordinals {
+                ensure!(!cancelled(), "locked");
+                emit(ordinal, &unpack(ordinal)?)?;
+            }
+            return Ok(());
         }
-        Ok(())
+        // One worker handles alternating blocks. A rendezvous bounds the
+        // number of in-flight buffers even when the sink is slow. The receiver
+        // drops before joining on any error, including cancellation.
+        ensure!(!cancelled(), "locked");
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let others = ordinals.clone().skip(1).step_by(2);
+            let read = &unpack;
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                for i in others {
+                    if tx.send(read(i)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+            let end = ordinals.end;
+            for i in ordinals.step_by(2) {
+                ensure!(!cancelled(), "locked");
+                emit(i, &unpack(i)?)?;
+                if i + 1 < end {
+                    emit(i + 1, &rx.recv().context("invalid_data")??)?;
+                }
+            }
+            Ok(())
+        })
     }
 
     pub(in crate::vault) fn text(&self, key: &Key, cancelled: &impl Fn() -> bool) -> Result<Text> {

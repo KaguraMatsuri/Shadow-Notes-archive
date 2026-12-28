@@ -41,6 +41,21 @@ impl Stretch {
             tier,
         }
     }
+    // Portable V3 only needs a salt and a bounded Argon2 profile before
+    // authentication. The selector is random apart from its low two bits.
+    pub(crate) fn portable(password: &str, params: &[u8; 17]) -> Result<Key> {
+        let tier = match params[16] & 3 {
+            0 => Tier::Low,
+            1 => Tier::Medium,
+            2 => Tier::High,
+            _ => anyhow::bail!("invalid_data"),
+        };
+        Self {
+            salt: params[..16].try_into()?,
+            tier,
+        }
+        .derive(password)
+    }
     fn derive(&self, password: &str) -> Result<Key> {
         ensure!(!password.is_empty(), "password_required");
         let params = Params::new(self.tier.mib() * 1024, 3, 4, Some(32))

@@ -1,0 +1,114 @@
+//! Only the device-bound handle and KEM ciphertext leave the platform.
+//! The shared secret is used for a single envelope, never for file contents.
+use super::*;
+use anyhow::Context;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceSecurity {
+    Native,
+    Compatible,
+    Unavailable,
+}
+
+pub(crate) trait Device: Sync {
+    fn security(&self) -> DeviceSecurity;
+    fn enroll(&self) -> Result<(Vec<u8>, Key)>;
+    fn open(&self, handle: &[u8]) -> Result<Key>;
+}
+
+pub(crate) struct System;
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn shadow_device_capability() -> i32;
+    fn shadow_mlkem1024_enroll(record: *mut u8, capacity: usize, secret: *mut u8) -> usize;
+    fn shadow_mlkem1024_open(record: *const u8, length: usize, secret: *mut u8) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+impl Device for System {
+    fn security(&self) -> DeviceSecurity {
+        // SAFETY: no arguments or callback; this only queries local capability.
+        match unsafe { shadow_device_capability() } {
+            1 => DeviceSecurity::Native,
+            2 => DeviceSecurity::Compatible,
+            _ => DeviceSecurity::Unavailable,
+        }
+    }
+    fn enroll(&self) -> Result<(Vec<u8>, Key)> {
+        ensure!(self.security() == DeviceSecurity::Native, "unsupported");
+        let mut record = vec![0; 8192];
+        let mut secret = Key::default();
+        // SAFETY: synchronous bridge checks the record's capacity and writes
+        // exactly 32 secret bytes on success. Neither pointer is retained.
+        let n = unsafe {
+            shadow_mlkem1024_enroll(record.as_mut_ptr(), record.len(), secret.as_mut_ptr())
+        };
+        ensure!((1569..=record.len()).contains(&n), "authentication_failed");
+        record.truncate(n);
+        Ok((record, secret))
+    }
+    fn open(&self, record: &[u8]) -> Result<Key> {
+        ensure!(self.security() == DeviceSecurity::Native, "unsupported");
+        let mut secret = Key::default();
+        // SAFETY: immutable slice remains alive for this synchronous call;
+        // the output buffer holds a full 256-bit shared secret.
+        let ok =
+            unsafe { shadow_mlkem1024_open(record.as_ptr(), record.len(), secret.as_mut_ptr()) };
+        ensure!(ok == 1, "authentication_failed");
+        Ok(secret)
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Device for System {
+    fn security(&self) -> DeviceSecurity {
+        DeviceSecurity::Unavailable
+    }
+    fn enroll(&self) -> Result<(Vec<u8>, Key)> {
+        anyhow::bail!("unsupported")
+    }
+    fn open(&self, _: &[u8]) -> Result<Key> {
+        anyhow::bail!("unsupported")
+    }
+}
+
+pub(crate) fn bind(dir: &Path, device: &dyn Device, id: &str, key: &Key) -> Result<()> {
+    let (mut record, secret) = device.enroll()?;
+    ensure!(!record.is_empty() && record.len() <= 8192, "invalid_data");
+    let mut bytes = crypto::seal(&secret, &format!("shadow/3/device/{id}"), key.as_slice())?;
+    bytes.append(&mut record);
+    crate::store::atomic(&dir.join(id), &bytes)
+}
+
+pub(crate) fn release(dir: &Path, device: &dyn Device, id: &str) -> Result<Key> {
+    let path = dir.join(id);
+    let meta = path.symlink_metadata().context("authentication_failed")?;
+    ensure!(
+        meta.is_file() && (61..=8192 + 60).contains(&meta.len()),
+        "invalid_data"
+    );
+    let record = std::fs::read(path)?;
+    let (wrapped, handle) = record.split_at_checked(60).context("invalid_data")?;
+    let secret = device.open(handle)?;
+    crypto::unkeyed_bytes(&crypto::open(
+        &secret,
+        &format!("shadow/3/device/{id}"),
+        wrapped,
+    )?)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn system_uses_a_new_key_for_each_native_enrollment() -> Result<()> {
+    if System.security() != DeviceSecurity::Native {
+        return Ok(());
+    }
+    // Enrollment cannot trigger LA UI and does not persist either handle.
+    let (first, a) = System.enroll()?;
+    let (second, b) = System.enroll()?;
+    assert!(first != second && a != b);
+    assert!(a.as_slice() != [0; 32]);
+    Ok(())
+}

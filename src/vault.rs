@@ -19,8 +19,12 @@ use std::{
 };
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
+mod bound;
 #[path = "codec/mod.rs"]
 mod codec;
+use auth::device;
+use bound::Binding;
+pub use bound::CompatibilityWarning;
 mod folders;
 mod inline;
 mod migration;
@@ -155,6 +159,8 @@ impl Loaded {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Row {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    opaque: bool,
     #[serde(default)]
     tag_ids: Vec<String>,
     entry: Entry,
@@ -252,6 +258,7 @@ impl TrashPlan {
 }
 
 struct Room {
+    binding: Option<Binding>,
     header: Header,
     root: Key,
     catalog: Catalog,
@@ -296,7 +303,7 @@ fn snippet(text: &Text) -> String {
 }
 impl Room {
     fn v2(&self) -> bool {
-        self.header.version == 2
+        self.header.version >= 2
     }
     fn touch(&mut self, id: &str) {
         if self.v2() {
@@ -347,15 +354,23 @@ impl Room {
         };
         stored.validate_locks()?;
         let index = STANDARD.encode(store::encode(&self.root, &context, stored)?);
-        Ok(serde_json::to_vec(&Head {
+        let head = Head {
             header: header.clone(),
             index,
-        })?)
+        };
+        match &self.binding {
+            Some(binding) => binding.encode(&head),
+            None => Ok(serde_json::to_vec(&head)?),
+        }
     }
     fn decrypt(bytes: &[u8], secret: Unlock<'_>) -> Result<Self> {
         let head: Head = serde_json::from_slice(bytes).context("invalid_data")?;
         ensure!(matches!(head.header.version, 1 | 2), "unsupported");
+        Self::from_head(head, secret, None)
+    }
+    fn from_head(head: Head, secret: Unlock<'_>, binding: Option<Binding>) -> Result<Self> {
         let root = match secret {
+            Unlock::Bound(..) => anyhow::bail!("invalid_data"),
             Unlock::Password(p) => head.header.master.unlock(&head.header.id.to_string(), p)?,
             Unlock::Session(k) => k,
             Unlock::Recovery(key) => {
@@ -377,13 +392,14 @@ impl Room {
         catalog.validate_locks()?;
         ensure!(
             head.header.folder_locks == !catalog.locks.is_empty()
-                && (!head.header.folder_locks || head.header.version == 2),
+                && (!head.header.folder_locks || head.header.version >= 2),
             "invalid_data"
         );
         for (id, row) in &catalog.rows {
             ensure!(
-                (head.header.version == 2) == row.index.is_some()
-                    && (row.index.is_none() || row.files.is_empty())
+                (head.header.version >= 2) == row.index.is_some()
+                    && row.opaque == binding.is_some()
+                    && (row.index.is_none() || row.opaque || row.files.is_empty())
                     && (!row.entry.protected || row.snippet.is_empty()),
                 "invalid_data"
             );
@@ -396,6 +412,7 @@ impl Room {
             store::package_name(&id)?;
         }
         Ok(Self {
+            binding,
             header: head.header,
             root,
             catalog,
@@ -671,6 +688,7 @@ enum Unlock<'a> {
     Password(&'a str),
     Session(Key),
     Recovery(&'a Key),
+    Bound(&'a str, &'a Key, &'a dyn device::Device),
 }
 #[derive(Default)]
 enum State {
@@ -748,11 +766,11 @@ impl Vault {
         self.create_version(password, tier, 2)
     }
     fn create_version(&self, password: &str, tier: Tier, version: u8) -> Result<()> {
-        self.initialize(password, tier, version, None)
+        self.initialize(password, tier, version, None, None)
     }
     pub fn create_with_recovery(&self, password: &str, tier: Tier) -> Result<Zeroizing<[u8; 32]>> {
         let recovery = crypto::new_key();
-        self.initialize(password, tier, 2, Some(&recovery))?;
+        self.initialize(password, tier, 2, Some(&recovery), None)?;
         Ok(recovery)
     }
     fn initialize(
@@ -761,13 +779,21 @@ impl Vault {
         tier: Tier,
         version: u8,
         recovery: Option<&Key>,
+        bound: Option<(Binding, &dyn device::Device)>,
     ) -> Result<()> {
         let mut guard = self.state()?;
         ensure!(!self.exists(), "already_exists");
         let id = Uuid::new_v4();
         let root = crypto::new_key();
         let master = Master::new(&id.to_string(), password, tier, &root)?;
+        let binding = if let Some((binding, device)) = bound {
+            binding.bind(&self.dir, device)?;
+            Some(binding)
+        } else {
+            None
+        };
         let mut room = Room {
+            binding,
             header: Header {
                 version,
                 folder_locks: false,
@@ -801,7 +827,12 @@ impl Vault {
     }
     fn activate(&self, guard: &mut State, secret: Unlock<'_>, full: bool) -> Result<()> {
         let bytes = fs::read(self.head_path()?)?;
-        let mut room = Room::decrypt(&bytes, secret)?;
+        let mut room = match secret {
+            Unlock::Password(password) if !Binding::legacy(&self.dir, &bytes)? => {
+                Binding::unlock(&self.dir, &device::System, &bytes, password)?
+            }
+            _ => Room::decrypt(&bytes, secret)?,
+        };
         room.targets = self.load_targets(&room.root);
         if full {
             room.preload(&self.dir)?;
@@ -822,6 +853,7 @@ impl Vault {
         let mut guard = self.state()?;
         let room = guard.room()?;
         ensure!(room.v2(), "unsupported");
+        ensure!(room.binding.is_none(), "unsupported");
         ensure!(room.header.recovery.is_none(), "already_exists");
         let id = room.header.id;
         let root = room.header.master.unlock(&id.to_string(), password)?;
@@ -1165,6 +1197,7 @@ impl Vault {
                 &key,
             )?;
             let row = Row {
+                opaque: room.header.version == 3,
                 tag_ids: vec![],
                 entry,
                 created: chrono::Utc::now().timestamp(),
@@ -1511,6 +1544,7 @@ impl Vault {
                 preview: String::new(),
             };
             let mut row = Row {
+                opaque: room.header.version == 3,
                 tag_ids: vec![],
                 entry,
                 created: date(note.created_at.as_deref()),
@@ -1603,7 +1637,12 @@ impl Vault {
         let mut guard = self.state()?;
         ensure!(!self.exists(), "already_exists");
         let head = source.restore_head()?;
-        let mut room = Room::decrypt(&head, secret)?;
+        let (mut room, device) = match secret {
+            Unlock::Bound(password, recovery, device) => {
+                (Binding::recover(&head, password, recovery)?, Some(device))
+            }
+            _ => (Room::decrypt(&head, secret)?, None),
+        };
         ensure!(room.v2() == source.v2(), "invalid_data");
         let staging = tempfile::tempdir_in(&self.dir)?;
         let mut missing = 0;
@@ -1614,6 +1653,7 @@ impl Vault {
             );
             for object in &row.files {
                 if !source.restore_object(staging.path(), object)? {
+                    ensure!(room.binding.is_none(), "invalid_data");
                     missing += 1;
                 }
             }
@@ -1625,6 +1665,9 @@ impl Vault {
                     "invalid_data"
                 );
             }
+        }
+        if let (Some(binding), Some(device)) = (&room.binding, device) {
+            binding.bind(staging.path(), device)?;
         }
         room.preload(staging.path())?;
         for entry in fs::read_dir(staging.path())? {

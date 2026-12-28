@@ -1555,3 +1555,43 @@ fn folder_lock_context_menu_unlock_and_leave(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn compatibility_warning_is_modal_and_requires_explicit_ok(cx: &mut TestAppContext) {
+    use super::gpui_component::WindowExt as _;
+    use std::{cell::Cell, rc::Rc};
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::open(dir.path()).unwrap());
+    i18n::set_language("zh_CN");
+    cx.update(init_ui);
+    let handle = cx.open_window(size(px(1180.), px(780.)), |window, cx| {
+        let view = cx.new(|cx| Desktop::new(vault.clone(), "zh_CN".into(), window, cx));
+        Root::new(view, window, cx)
+    });
+    let count = Rc::new(Cell::new(0u8));
+    for (button, want) in [("cancel", 0), ("ok", 1)] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            let count = count.clone();
+            super::workflows::warn_compatible(window, cx, move |_, _| count.set(count.get() + 1));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            assert_eq!(window.find("cancel").label(), Some("取消"));
+            assert_eq!(window.find("ok").label(), Some("确定"));
+            window.click(button, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(count.get(), want);
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(!window.has_active_dialog(cx));
+        })
+        .unwrap();
+    }
+}

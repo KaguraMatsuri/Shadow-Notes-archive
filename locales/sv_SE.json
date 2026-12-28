@@ -156,6 +156,7 @@
   "add_tag": "Lägg till tagg",
   "remove_tag": "Ta bort tagg",
   "security": "Säkerhet",
+  "lower_device_security": "Den här enheten har en lägre säkerhetsnivå.",
   "more": "Mer",
   "back": "Tillbaka",
   "low": "Låg",

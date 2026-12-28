@@ -17,6 +17,51 @@ struct Encoder {
     offset: u64,
 }
 impl Encoder {
+    fn new(dir: &Path) -> Result<Self> {
+        Ok(Self {
+            out: NamedTempFile::new_in(dir)?,
+            hash: Sha256::new(),
+            offset: 0,
+        })
+    }
+
+    fn publish(self, dir: &Path) -> Result<String> {
+        self.out.as_file().sync_all()?;
+        let hash = hex::encode(self.hash.finalize());
+        self.out
+            .persist_noclobber(store::object_path(dir, &hash, true)?)?;
+        #[cfg(unix)]
+        File::open(dir)?.sync_all()?;
+        Ok(hash)
+    }
+
+    fn directory(&mut self, id: &str, key: &Key, main: &Main, trailer: u64) -> Result<String> {
+        main.validate(id, self.offset)?;
+        let index = if main.data.version == 3 {
+            padding::seal(
+                key,
+                &index_context(id),
+                main,
+                self.offset
+                    .checked_add(LOCATOR + trailer)
+                    .context("too_large")?,
+            )?
+        } else {
+            let v = store::encode(key, &index_context(id), main)?;
+            ensure!(v.len() as u64 <= MAX_INDEX, "too_large");
+            v
+        };
+        self.emit(&index)?;
+        let len = (index.len() as u64).to_le_bytes();
+        if main.data.version == 3 {
+            self.emit(&crypto::seal(key, &format!("shadow/3/{id}/locator"), &len)?)?;
+        } else {
+            self.emit(&len)?;
+            self.emit(MAGIC)?;
+        }
+        Ok(store::digest(&index))
+    }
+
     fn emit(&mut self, bytes: &[u8]) -> Result<()> {
         self.out.write_all(bytes)?;
         self.hash.update(bytes);
@@ -55,10 +100,21 @@ impl Encoder {
             remaining -= n as u64;
         }
         ensure!(input.read(&mut buf[..1])? == 0, "conflict");
-        Ok(Stream { size, mime, blocks })
+        Ok(Stream {
+            size,
+            mime,
+            blocks,
+            object: None,
+        })
     }
     fn retain(&mut self, prior: &Reader, id: &str) -> Result<Stream> {
         let old = prior.main.stream(id)?;
+        if old.object.is_some() {
+            // The authenticated directory already binds the external ciphertext.
+            // Keep the reference, never read the video on a text-only edit.
+            prior.external(old)?.context("invalid_data")?;
+            return Ok(old.clone());
+        }
         let mut blocks = Vec::with_capacity(old.blocks.len());
         for block in &old.blocks {
             blocks.push(Block {
@@ -68,6 +124,7 @@ impl Encoder {
             self.emit(&prior.ciphertext(block)?)?;
         }
         Ok(Stream {
+            object: None,
             size: old.size,
             mime: old.mime.clone(),
             blocks,
@@ -102,16 +159,12 @@ pub(in crate::vault) fn write_from(
         .map_or(0, |old| old.main.data.revision)
         .checked_add(1)
         .context("too_large")?;
-    let mut encoder = Encoder {
-        out: NamedTempFile::new_in(dir)?,
-        hash: Sha256::new(),
-        offset: 0,
-    };
+    let mut encoder = Encoder::new(dir)?;
     let body = loaded.text.body.as_bytes();
     let content = crypto::new_key();
     let mut main = Main {
         data: Data {
-            version: 2,
+            version: if row.opaque { 3 } else { 2 },
             revision,
             entry: Entry {
                 folder_id: None,
@@ -143,33 +196,76 @@ pub(in crate::vault) fn write_from(
                     .first_or_octet_stream()
                     .to_string()
             });
-            encoder.stream(
+            let mut external = (row.opaque && info.size >= CHUNK as u64)
+                .then(|| Encoder::new(dir))
+                .transpose()?;
+            let mut stream = external.as_mut().unwrap_or(&mut encoder).stream(
                 (part.owner(id), &info.id),
                 mime,
                 info.size,
                 &source.key,
                 &mut source.reader,
-            )?
+            )?;
+            if let Some(mut blob) = external {
+                let pad = padding::padded(blob.offset)? - blob.offset;
+                blob.emit(&padding::noise(pad as usize))?;
+                stream.object = Some(blob.publish(dir)?);
+            }
+            stream
         } else {
             encoder.retain(source.or(prior.as_ref()).context("invalid_data")?, &info.id)?
         };
         main.insert(info.id.clone(), stream);
     }
     ensure!(inputs.next().is_none(), "invalid_data");
-    main.validate(id, encoder.offset)?;
-    let index = store::encode(key, &index_context(id), &main)?;
-    ensure!(index.len() as u64 <= MAX_INDEX, "too_large");
-    encoder.emit(&index)?;
-    encoder.emit(&(index.len() as u64).to_le_bytes())?;
-    encoder.emit(MAGIC)?;
-    encoder.out.as_file().sync_all()?;
-    let hash = hex::encode(encoder.hash.finalize());
-    encoder
-        .out
-        .persist_noclobber(store::object_path(dir, &hash, true)?)?;
-    #[cfg(unix)]
-    File::open(dir)?.sync_all()?;
-    row.index = Some(store::digest(&index));
-    row.body = hash;
+    let index = encoder.directory(id, key, &main, 0)?;
+    row.files = main.objects()?;
+    row.body = encoder.publish(dir)?;
+    row.index = Some(index);
     Ok(())
+}
+
+// Portable exports reassemble all streams in a single file without decoding
+// ciphertext or requiring each protected attachment's password.
+pub(super) fn portable(
+    reader: &Reader,
+    key: &Key,
+    tags: &[String],
+    directory: &Path,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(NamedTempFile, String)> {
+    let id = &reader.entry().id;
+    let mut encoder = Encoder::new(directory)?;
+    let mut main = Main {
+        data: reader.main.data.clone(),
+        note: reader.main.note.clone(),
+        pictures: reader.main.pictures.clone(),
+        video: reader.main.video.clone(),
+        other: reader.main.other.clone(),
+    };
+    main.data.entry.tags = tags.to_vec();
+    let mut copy = |stream: &mut Stream| -> Result<()> {
+        let external = reader.external(stream)?;
+        for block in &mut stream.blocks {
+            ensure!(!cancelled(), "locked");
+            let bytes = reader.block(external.as_ref(), block)?;
+            block.offset = encoder.offset;
+            encoder.emit(&bytes)?;
+        }
+        stream.object = None;
+        Ok(())
+    };
+    copy(&mut main.note)?;
+    for part in &main.data.files {
+        let id = &part.info.id;
+        copy(
+            main.pictures
+                .get_mut(id)
+                .or_else(|| main.video.get_mut(id))
+                .or_else(|| main.other.get_mut(id))
+                .context("invalid_data")?,
+        )?;
+    }
+    let digest = encoder.directory(id, key, &main, PORTABLE_V3)?;
+    Ok((encoder.out, digest))
 }

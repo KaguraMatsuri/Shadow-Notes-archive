@@ -156,6 +156,7 @@
   "add_tag": "Etiket ekle",
   "remove_tag": "Etiketi kaldır",
   "security": "Güvenlik",
+  "lower_device_security": "Bu cihazın güvenlik düzeyi daha düşük.",
   "more": "Diğer",
   "back": "Geri",
   "low": "Düşük",

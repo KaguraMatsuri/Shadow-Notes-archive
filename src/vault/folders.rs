@@ -111,6 +111,7 @@ impl Catalog {
                 .as_ref()
                 .is_some_and(|folder| children.contains(folder))
         }) {
+            objects.extend(row.files.iter().cloned());
             objects.insert(row.body.clone());
             contents.rows.insert(key, row);
         }
@@ -185,10 +186,11 @@ impl Catalog {
             ensure!(
                 row.entry.id == note
                     && row.index.is_some()
-                    && row.files.is_empty()
+                    && (row.opaque || row.files.is_empty())
                     && row.entry.protected == row.key.protected(),
                 "invalid_data"
             );
+            objects.extend(row.files.iter().cloned());
             objects.insert(row.body.clone());
             row.entry.tags = row
                 .tag_ids
