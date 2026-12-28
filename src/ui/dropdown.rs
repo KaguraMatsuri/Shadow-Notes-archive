@@ -39,11 +39,18 @@ impl RenderOnce for Dropdown {
         );
         let open = state.read(cx).open;
         let motion = Presence::new(self.key, open)
-            .transition(Transition::new(cx.theme().motion.duration_fast))
+            .transition(Transition::new(if open {
+                motion::FORMAT
+            } else {
+                motion::SELECT
+            }))
             .sample(window, cx);
         if !motion.should_render() && state.read(cx).menu.is_some() {
             state.update(cx, |s, _| s.menu = None);
         }
+        // During exit the popover is mounted for painting, so another trigger
+        // press reports "close" even though the user's target is open again.
+        let exiting = !open && motion.should_render();
         let toggle = state.clone();
         let build = self.build;
         Popover::new(SharedString::from(format!("dropdown:{}", self.key)))
@@ -53,8 +60,8 @@ impl RenderOnce for Dropdown {
             .open(motion.should_render())
             .on_open_change(move |open, window, cx| {
                 toggle.update(cx, |s, _| {
-                    s.open = *open;
-                    if *open {
+                    s.open = *open || (exiting && !window.last_input_was_keyboard());
+                    if s.open {
                         s.menu = None;
                     }
                 });
@@ -79,9 +86,15 @@ impl RenderOnce for Dropdown {
                     menu
                 });
                 div()
+                    .id("menu-surface")
+                    .test_support()
                     .opacity(motion.progress)
-                    .mt(px(4. * (1. - motion.progress)))
+                    .relative()
+                    .top(px(-8. * (1. - motion.progress)))
                     .child(menu)
+                    .when(!open, |view| {
+                        view.child(div().absolute().inset_0().occlude())
+                    })
             })
     }
 }

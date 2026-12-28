@@ -4,7 +4,7 @@ use gpui_component::menu::{ContextMenuExt, PopupMenu};
 use shadow_notes::NoteAction;
 use shadow_notes::{ListPreferences, NoteOrder};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -22,6 +22,11 @@ impl Desktop {
         }
         self.loading = None;
         let active = self.active_id().filter(|id| ids.contains(id));
+        let duration = match op {
+            NoteAction::Pin(_) => motion::REORDER,
+            NoteAction::Trash(_) => motion::REVEAL,
+            _ => Duration::ZERO,
+        };
         self.work(
             window,
             cx,
@@ -29,7 +34,7 @@ impl Desktop {
             move |vault| vault.change_notes(&ids, &op),
             move |this, _, _, cx| {
                 this.selected.clear();
-                this.refresh(cx);
+                this.refresh_moving(duration, cx);
                 if let Some(id) = active
                     && let Some(draft) = this.draft.as_mut()
                     && let Some(entry) = this.entries.iter().find(|e| e.id == id)
@@ -481,12 +486,17 @@ fn debounce(elapsed: Duration) -> Duration {
 
 impl Desktop {
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_moving(Duration::ZERO, cx);
+    }
+
+    fn refresh_moving(&mut self, duration: Duration, cx: &mut Context<Self>) {
         match self
             .vault
             .list()
             .and_then(|entries| Ok((entries, self.vault.tags()?, self.vault.folders()?)))
         {
             Ok((entries, tree, folders)) => {
+                let before = motion::PreviousRows::capture(self, duration, cx);
                 self.folders.zeroize();
                 self.folders = folders;
                 if let Folder::Directory(id) = &self.folder
@@ -499,7 +509,7 @@ impl Desktop {
                 self.tree.zeroize();
                 self.tree = tree;
                 sort_entries(&mut self.entries, self.list_options);
-                self.refresh_filter(cx);
+                self.filter_from(before, cx);
             }
             Err(error) => self.fail(error, "error_open", cx),
         }
@@ -507,11 +517,16 @@ impl Desktop {
     }
 
     pub(super) fn refresh_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter_from(None, cx);
+    }
+
+    fn filter_from(&mut self, before: Option<motion::PreviousRows>, cx: &mut Context<Self>) {
+        self.list_motion = None;
         self.selected.clear();
         self.filtering = None;
         let query = Zeroizing::new(self.search.read(cx).value().trim().to_string());
         if query.is_empty() {
-            self.filter_ids(None);
+            self.filter_ids(None, before, cx);
             return;
         }
         if self.filters.titles {
@@ -522,7 +537,7 @@ impl Desktop {
                 .filter(|e| e.title.to_lowercase().contains(&q))
                 .map(|e| e.id.clone())
                 .collect();
-            self.filter_ids(Some(&ids));
+            self.filter_ids(Some(&ids), before, cx);
             return;
         }
         self.visible.clear();
@@ -547,7 +562,7 @@ impl Desktop {
                     return;
                 }
                 match result {
-                    Ok(ids) => this.filter_ids(Some(&ids)),
+                    Ok(ids) => this.filter_ids(Some(&ids), before, cx),
                     Err(error) => this.fail(error, "error_open", cx),
                 }
                 cx.notify();
@@ -558,7 +573,12 @@ impl Desktop {
             _task: task,
         });
     }
-    fn filter_ids(&mut self, ids: Option<&HashSet<String>>) {
+    fn filter_ids(
+        &mut self,
+        ids: Option<&HashSet<String>>,
+        before: Option<motion::PreviousRows>,
+        cx: &Context<Self>,
+    ) {
         self.visible = self
             .entries
             .iter()
@@ -570,6 +590,7 @@ impl Desktop {
             })
             .map(|(index, _)| index)
             .collect();
+        self.list_motion = before.and_then(|old| motion::ListMotion::between(old, self, cx));
     }
 
     fn change_folder(&mut self, folder: Folder, window: &mut Window, cx: &mut Context<Self>) {
@@ -590,6 +611,13 @@ impl Desktop {
 
     pub(super) fn focus_note(&mut self, note: Note, window: &mut Window, cx: &mut Context<Self>) {
         self.loading = None;
+        if self
+            .draft
+            .as_ref()
+            .is_none_or(|draft| draft.note.entry.id != note.entry.id)
+        {
+            self.note_entered = Some(cx.background_executor().now());
+        }
         // The checklist composer must not carry a pending task to another note.
         if !self.fields.name.read(cx).value().is_empty() {
             self.fields = Fields::new(window, cx);
@@ -750,7 +778,7 @@ impl Desktop {
                 self.search
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 self.focus_note(note, window, cx);
-                self.refresh(cx);
+                self.refresh_moving(motion::REVEAL, cx);
                 if let Some(draft) = &self.draft {
                     draft.title.update(cx, |input, cx| input.focus(window, cx));
                 }
@@ -818,11 +846,18 @@ impl Desktop {
             Ok(note) => {
                 let moved = note.entry.archived != draft.note.entry.archived
                     || note.entry.trashed != draft.note.entry.trashed;
+                let duration = if note.entry.pinned != draft.note.entry.pinned {
+                    motion::REORDER
+                } else if note.entry.trashed != draft.note.entry.trashed {
+                    motion::REVEAL
+                } else {
+                    Duration::ZERO
+                };
                 draft.note = note;
                 if moved {
                     self.draft = None;
                 }
-                self.refresh(cx);
+                self.refresh_moving(duration, cx);
                 true
             }
             Err(err) => {
@@ -840,7 +875,10 @@ impl Desktop {
         self.tree.iter().map(|t| t.path.clone()).collect()
     }
 
-    pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.tag_query.read(cx).value().trim().to_lowercase();
+        let branches = self.tag_branches(window, cx);
+        let gap = f32::from(window.rem_size()) * 0.25;
         let colors = cx.theme();
         let mut nav = v_flex()
             .w_full()
@@ -947,58 +985,48 @@ impl Desktop {
         }
         let mut tags = v_flex()
             .id("tags")
-            .gap_1()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .child(self.nav_link(4, Folder::Untagged, Glyph::Tag, None, cx));
-        let query = self.tag_query.read(cx).value().trim().to_lowercase();
-        let parents: HashSet<_> = self.tree.iter().filter_map(|t| t.parent.as_ref()).collect();
-        let mut hidden = HashSet::new();
-        let mut moving = HashSet::new();
-        let motion = self.tag_motion.as_ref().map(|(id, start)| {
-            let progress = Self::progress(Some(*start), cx.theme().motion.duration_normal, cx);
-            (
-                id,
-                if self.collapsed.contains(id) {
-                    1. - progress
-                } else {
-                    progress
-                },
-            )
-        });
+        // Paths are in preorder. Each branch clips one contiguous run, including
+        // its spacing. The rows keep their full size, even for nested reversals.
+        let mut ends = HashMap::new();
+        let mut y = 0_f32;
+        let stride = 34. + gap;
         for (index, tag) in self.tree.iter().enumerate() {
-            let animated = query.is_empty()
-                && tag.parent.as_ref().is_some_and(|parent| {
-                    moving.contains(parent) || motion.is_some_and(|(id, _)| id == parent)
-                });
-            if query.is_empty()
-                && tag.parent.as_ref().is_some_and(|p| {
-                    hidden.contains(p)
-                        || (self.collapsed.contains(p) && !motion.is_some_and(|(id, _)| id == p))
-                })
-            {
-                hidden.insert(tag.id.clone());
-                continue;
-            }
             if !query.is_empty() && !tag.path.to_lowercase().contains(&query) {
                 continue;
             }
-            let row = self.tag_row(index, tag, parents.contains(&tag.id), cx);
-            if let Some((_, fraction)) = motion.filter(|_| animated) {
-                moving.insert(tag.id.clone());
-                if fraction > 0. {
-                    tags = tags.child(
-                        div()
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .h(px(34. * fraction))
-                            .opacity(fraction)
-                            .child(row),
-                    );
-                }
+            let end = if query.is_empty() {
+                tag.parent
+                    .as_ref()
+                    .and_then(|id| ends.get(id.as_str()))
+                    .copied()
+                    .unwrap_or(f32::INFINITY)
             } else {
-                tags = tags.child(row);
+                f32::INFINITY
+            };
+            let height = (end - y).clamp(0., stride);
+            y += height;
+            let branch = branches.get(tag.id.as_str());
+            if let Some((_, children)) = branch {
+                ends.insert(tag.id.as_str(), end.min(y + children * stride));
+            }
+            if height > 0. {
+                tags = tags.child(
+                    div()
+                        .flex_shrink_0()
+                        .h(px(height))
+                        .overflow_hidden()
+                        .opacity(height / stride)
+                        .child(div().pt_1().child(self.tag_row(
+                            index,
+                            tag,
+                            branch.map(|(p, _)| *p),
+                            cx,
+                        ))),
+                );
             }
         }
         nav.child(
@@ -1065,7 +1093,11 @@ impl Desktop {
         let colors = cx.theme();
         let tint = appearance::function_color(&glyph, cx);
         let hover = tint.map_or(colors.sidebar_accent, |color| color.opacity(0.12));
-        h_flex()
+        let key = match &folder {
+            Folder::Directory(id) => format!("directory:{id}"),
+            _ => format!("nav:{index}"),
+        };
+        let row = h_flex()
             .id(("folder", index))
             .test_support()
             .when(
@@ -1085,17 +1117,14 @@ impl Desktop {
                     }))
                 },
             )
-            .mx_2()
             .h(px(34.))
             .px_3()
             .gap_2()
             .rounded_md()
             .cursor_pointer()
             .flex_shrink_0()
-            .hover(move |row| row.bg(hover))
             .when(active, |row| {
-                row.bg(hover)
-                    .text_color(colors.sidebar_accent_foreground)
+                row.text_color(colors.sidebar_accent_foreground)
                     .font_weight(FontWeight::SEMIBOLD)
             })
             .child(
@@ -1118,8 +1147,14 @@ impl Desktop {
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.change_folder(folder.clone(), window, cx)
-            }))
-            .into_any_element()
+            }));
+        motion::Highlight {
+            key,
+            active,
+            color: hover,
+            row: row.into_any_element(),
+        }
+        .into_any_element()
     }
 
     pub(super) fn note_list(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1185,7 +1220,11 @@ impl Desktop {
                         )
                         .child(self.filter_button(cx)),
                 );
-        if self.visible.is_empty() {
+        let count = self
+            .list_motion
+            .as_ref()
+            .map_or(self.visible.len(), |list| list.count);
+        if count == 0 {
             let empty = self.search.read(cx).value().is_empty();
             pane = pane.child(
                 div()
@@ -1199,13 +1238,29 @@ impl Desktop {
             pane = pane.child(
                 uniform_list(
                     "notes",
-                    self.visible.len(),
-                    cx.processor(|this, range: Range<usize>, _, cx| {
+                    count,
+                    cx.processor(|this, range: Range<usize>, window, cx| {
+                        let Some(list) = &this.list_motion else {
+                            return range
+                                .map(|row| {
+                                    this.note_row(&this.entries[this.visible[row]], window, cx)
+                                })
+                                .collect();
+                        };
+                        let progress = list.progress(cx);
+                        // Paint the row travelling furthest (usually the pinned
+                        // note) on top, without instantiating off-screen notes.
+                        let mut rows = range.clone().collect::<Vec<_>>();
+                        rows.sort_by_key(|&i| {
+                            list.origins
+                                .get(i)
+                                .copied()
+                                .flatten()
+                                .map_or(0, |old| (old - i as f32).abs().round() as usize)
+                        });
                         range
-                            .filter_map(|row| {
-                                this.visible.get(row).and_then(|i| this.entries.get(*i))
-                            })
-                            .map(|entry| this.note_row(entry, cx))
+                            .zip(rows)
+                            .map(|pair| this.note_slot(pair, list, progress, window, cx))
                             .collect()
                     }),
                 )
@@ -1226,59 +1281,88 @@ impl Desktop {
         .into_any_element()
     }
 
-    fn note_row(&self, note: &Entry, cx: &Context<Self>) -> AnyElement {
-        let weak = cx.weak_entity();
-        let target = note.id.clone();
-        let selected = self.selected.contains(&note.id)
-            || self.selected.is_empty()
-                && self
-                    .draft
-                    .as_ref()
-                    .is_some_and(|d| d.note.entry.id == note.id);
-        let id = note.id.clone();
-        let colors = cx.theme();
-        let hover = colors.list_hover;
-        let title = if note.title.trim().is_empty() {
+    fn row_height(&self) -> f32 {
+        93. - if self.list_options.hide_preview {
+            22.
+        } else {
+            0.
+        } - if self.list_options.hide_date && self.list_options.hide_tags {
+            20.
+        } else {
+            0.
+        }
+    }
+
+    fn note_slot(
+        &self,
+        (slot_index, index): (usize, usize),
+        list: &motion::ListMotion,
+        p: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Keep UniformList's measured stride fixed. Clip and translate the
+        // contents only, so the scroll range never depends on which row it measures.
+        let height = self.row_height();
+        let mut slot = div().relative().w_full().h(px(height));
+        if let Some((entry, y)) = list.exit_at(index, p) {
+            let note = &self.entries[entry];
+            slot = slot.child(
+                div()
+                    .absolute()
+                    .top(px((y - slot_index as f32) * height))
+                    .w_full()
+                    .overflow_hidden()
+                    .h(px((1. - p) * height))
+                    .opacity(1. - p)
+                    .child(self.note_card(note, 0., cx)),
+            );
+        }
+        if let Some(i) = self.visible.get(index) {
+            let offset = list.position(index, p) - slot_index as f32;
+            let fraction = if list.origins[index].is_some() { 1. } else { p };
+            slot = slot.child(
+                div()
+                    .relative()
+                    .top(px(offset * height))
+                    .w_full()
+                    .h(px(fraction * height))
+                    .overflow_hidden()
+                    .opacity(fraction)
+                    .child(self.note_row(&self.entries[*i], window, cx)),
+            );
+        }
+        slot.into_any_element()
+    }
+
+    fn row_title(note: &Entry) -> String {
+        if note.title.trim().is_empty() {
             tr("untitled")
         } else {
             note.title.clone()
-        };
+        }
+    }
+
+    fn note_card(&self, note: &Entry, active: f32, cx: &Context<Self>) -> Div {
+        let colors = cx.theme();
+        let title = Self::row_title(note);
         let preview = if note.protected && note.preview.is_empty() {
             tr("note_locked")
         } else {
             note.preview.lines().next().unwrap_or_default().to_string()
         };
         v_flex()
-            .id(SharedString::from(id.clone()))
-            .test_support()
-            .when(!note.trashed, |row| {
-                row.on_drag(NoteDrag(id.clone(), title.clone()), |drag, _, _, cx| {
-                    cx.new(|_| drag.clone())
-                })
-            })
             .w_full()
-            .h(px(93.
-                - if self.list_options.hide_preview {
-                    22.
-                } else {
-                    0.
-                }
-                - if self.list_options.hide_date && self.list_options.hide_tags {
-                    20.
-                } else {
-                    0.
-                }))
+            .h(px(self.row_height()))
+            .bg(colors.background.blend(colors.list_active.opacity(active)))
             .px_4()
             .py_3()
             .gap_1()
-            .cursor_pointer()
             .border_b_1()
             .border_color(colors.border)
-            .when(!selected, |row| row.hover(move |row| row.bg(hover)))
-            .when(selected, |row| {
-                row.bg(colors.list_active)
-                    .border_l_2()
-                    .border_color(colors.primary)
+            .when(active > 0., |row| {
+                row.border_l(px(2. * active))
+                    .border_color(colors.border.blend(colors.primary.opacity(active)))
             })
             .child(
                 h_flex()
@@ -1331,6 +1415,37 @@ impl Desktop {
                     )
                 },
             )
+    }
+
+    fn note_row(&self, note: &Entry, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.weak_entity();
+        let target = note.id.clone();
+        let selected = self.selected.contains(&note.id)
+            || self.selected.is_empty()
+                && self
+                    .draft
+                    .as_ref()
+                    .is_some_and(|d| d.note.entry.id == note.id);
+        let id = note.id.clone();
+        let active = gpui_kit::base::transition(
+            (id.clone(), "selection"),
+            f32::from(selected),
+            gpui_kit::base::Transition::new(motion::SELECT),
+            window,
+            cx,
+        );
+        let hover = cx.theme().list_hover;
+        self.note_card(note, active, cx)
+            .id(SharedString::from(id.clone()))
+            .test_support()
+            .cursor_pointer()
+            .when(!note.trashed, |row| {
+                row.on_drag(
+                    NoteDrag(id.clone(), Self::row_title(note)),
+                    |drag, _, _, cx| cx.new(|_| drag.clone()),
+                )
+            })
+            .when(!selected, |row| row.hover(move |row| row.bg(hover)))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.modifiers().platform || event.modifiers().control {
                     if this.selected.is_empty()
@@ -1371,9 +1486,9 @@ impl Desktop {
             .into_any_element()
     }
 
-    pub(super) fn library(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn library(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let editor = match &self.draft {
-            Some(draft) => self.editor(draft, cx),
+            Some(draft) => self.editor(draft, window, cx),
             None => v_flex()
                 .flex_1()
                 .size_full()
@@ -1404,7 +1519,7 @@ impl Desktop {
             .min_h_0()
             .w_full()
             .child(
-                self.panes(cx).child(
+                self.panes(window, cx).child(
                     gpui_component::resizable::resizable_panel()
                         .size_range(px(300.)..px(f32::MAX))
                         .child(h_flex().size_full().child(editor)),
@@ -1434,8 +1549,24 @@ impl Desktop {
             .into_any_element()
     }
 
-    fn editor(&self, draft: &Draft, cx: &mut Context<Self>) -> AnyElement {
+    fn editor(&self, draft: &Draft, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let entry = &draft.note.entry;
+        let formats = [
+            ("plain", "plain_text", Glyph::Type),
+            ("markdown", "markdown", Glyph::FileCode),
+            ("checklist", "checklist", Glyph::ListChecks),
+        ];
+        let selected = formats
+            .iter()
+            .position(|(value, _, _)| entry.format == *value)
+            .unwrap_or_default();
+        let position = gpui_kit::base::transition(
+            (entry.id.clone(), "format"),
+            selected as f32,
+            gpui_kit::base::Transition::new(motion::FORMAT),
+            window,
+            cx,
+        );
         let colors = cx.theme();
         let mut toolbar = h_flex().w_full().h(px(52.)).px_4().gap_1();
         if entry.trashed {
@@ -1453,57 +1584,53 @@ impl Desktop {
                         .danger(),
                 );
         } else {
-            for (value, label, icon) in [
-                ("plain", "plain_text", Glyph::Type),
-                ("markdown", "markdown", Glyph::FileCode),
-                ("checklist", "checklist", Glyph::ListChecks),
-            ] {
-                toolbar = toolbar.child(
-                    tool(label, icon, cx)
-                        .disabled(entry.read_only)
-                        .when(
-                            entry.format == value,
-                            |b| match appearance::function_color(&icon, cx) {
-                                Some(color) => b.custom(
-                                    gpui_component::button::ButtonCustomVariant::new(cx)
-                                        .color(color)
-                                        .foreground(color)
-                                        .hover(color.opacity(0.25))
-                                        .active(color.opacity(0.3)),
-                                ),
-                                None => b.secondary(),
-                            },
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.update_entry(|e| e.format = value.to_owned(), cx) {
-                                this.preview = value == "checklist";
-                            }
-                        })),
-                );
+            let tint = appearance::function_color(&formats[selected].2, cx)
+                .map_or(colors.secondary, |color| color.opacity(0.2));
+            let step = window.rem_size() * 1.75;
+            let mut strip = h_flex().relative().gap_1().child(
+                div()
+                    .id("format-highlight")
+                    .test_support()
+                    .absolute()
+                    .left(step * position)
+                    .size_6()
+                    .rounded(colors.radius)
+                    .bg(tint),
+            );
+            for (value, label, icon) in formats {
+                let button = tool(label, icon, cx)
+                    .disabled(entry.read_only)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.update_entry(|e| e.format = value.to_owned(), cx) {
+                            this.preview = value == "checklist";
+                        }
+                    }));
+                strip = strip.child(motion::Tool(label, icon, button));
             }
+            toolbar = toolbar.child(strip);
             if matches!(entry.format.as_str(), "markdown" | "checklist") {
                 let (key, icon) = if self.preview {
                     ("edit", Glyph::Pencil)
                 } else {
                     ("preview", Glyph::Eye)
                 };
-                toolbar =
-                    toolbar.child(tool(key, icon, cx).on_click(cx.listener(|this, _, _, cx| {
+                toolbar = toolbar.child(motion::Tool(
+                    key,
+                    icon,
+                    tool(key, icon, cx).on_click(cx.listener(|this, _, _, cx| {
                         if this.flush(cx) {
                             this.preview = !this.preview;
                             cx.notify();
                         }
-                    })));
+                    })),
+                ));
             }
-            toolbar = toolbar
-                .child(div().flex_1())
-                .child(
-                    self.goto("created", Glyph::Calendar, Page::Created, cx)
-                        .disabled(self.busy || entry.read_only),
-                )
-                .child(self.goto("attachments", Glyph::Paperclip, Page::Attachments, cx))
-                .child(self.goto("tags", Glyph::Tag, Page::Tags, cx))
-                .child(self.goto(
+            toolbar = toolbar.child(div().flex_1());
+            for (key, icon, page) in [
+                ("created", Glyph::Calendar, Page::Created),
+                ("attachments", Glyph::Paperclip, Page::Attachments),
+                ("tags", Glyph::Tag, Page::Tags),
+                (
                     "note_password",
                     if entry.protected {
                         Glyph::Lock
@@ -1511,47 +1638,47 @@ impl Desktop {
                         Glyph::LockOpen
                     },
                     Page::NotePassword,
-                    cx,
-                ))
-                .child(
-                    tool(
-                        if entry.pinned { "unpin" } else { "pin" },
-                        if entry.pinned {
-                            Glyph::PinOff
-                        } else {
-                            Glyph::Pin
-                        },
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
+                ),
+            ] {
+                let button = self
+                    .goto(key, icon, page, cx)
+                    .disabled(self.busy || (key == "created" && entry.read_only));
+                toolbar = toolbar.child(motion::Tool(key, icon, button));
+            }
+            let (pin_key, pin) = if entry.pinned {
+                ("unpin", Glyph::PinOff)
+            } else {
+                ("pin", Glyph::Pin)
+            };
+            let (archive_key, archive) = if entry.archived {
+                ("unarchive", Glyph::ArchiveRestore)
+            } else {
+                ("archive", Glyph::Archive)
+            };
+            toolbar = toolbar
+                .child(motion::Tool(
+                    pin_key,
+                    pin,
+                    tool(pin_key, pin, cx).on_click(cx.listener(|this, _, _, cx| {
                         this.update_entry(|e| e.pinned = !e.pinned, cx);
                     })),
-                )
-                .child(
-                    tool(
-                        if entry.archived {
-                            "unarchive"
-                        } else {
-                            "archive"
-                        },
-                        if entry.archived {
-                            Glyph::ArchiveRestore
-                        } else {
-                            Glyph::Archive
-                        },
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
+                ))
+                .child(motion::Tool(
+                    archive_key,
+                    archive,
+                    tool(archive_key, archive, cx).on_click(cx.listener(|this, _, _, cx| {
                         this.update_entry(|e| e.archived = !e.archived, cx);
                     })),
-                )
-                .child(
+                ))
+                .child(motion::Tool(
+                    "move_to_trash",
+                    Glyph::Trash,
                     tool("move_to_trash", Glyph::Trash, cx).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.update_entry(|e| e.trashed = true, cx);
                         },
                     )),
-                );
+                ));
         }
 
         let a = self.list_options.appearance;
@@ -1641,39 +1768,47 @@ impl Desktop {
                 }))
                 .into_any_element(),
         };
-        pane.child(column().flex_1().min_h_0().px_6().pb_3().child(body))
-            .child(
-                h_flex()
-                    .border_t_1()
-                    .border_color(colors.border)
-                    .px_4()
-                    .h(px(42.))
-                    .gap_3()
-                    .text_xs()
-                    .text_color(colors.muted_foreground)
-                    .child(
-                        Button::new("created-footer")
-                            .ghost()
-                            .small()
-                            .label(crate::ui::created_label(entry.created))
-                            .disabled(self.busy || entry.trashed || entry.read_only)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.go(Page::Created, window, cx)
-                            })),
-                    )
-                    .when(!draft.note.attachments.is_empty(), |row| {
-                        row.child(tr_count("attachments_count", draft.note.attachments.len()))
-                    })
-                    .child(div().flex_1())
-                    .when(!entry.trashed, |row| {
-                        row.child(tr(if draft.dirty_since.is_some() {
-                            "saving"
-                        } else {
-                            "saved"
-                        }))
-                    }),
-            )
-            .into_any_element()
+        pane.child(
+            column()
+                .flex_1()
+                .min_h_0()
+                .px_6()
+                .pb_3()
+                .opacity(0.65 + 0.35 * Self::progress(self.note_entered, motion::SELECT, cx))
+                .child(body),
+        )
+        .child(
+            h_flex()
+                .border_t_1()
+                .border_color(colors.border)
+                .px_4()
+                .h(px(42.))
+                .gap_3()
+                .text_xs()
+                .text_color(colors.muted_foreground)
+                .child(
+                    Button::new("created-footer")
+                        .ghost()
+                        .small()
+                        .label(crate::ui::created_label(entry.created))
+                        .disabled(self.busy || entry.trashed || entry.read_only)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.go(Page::Created, window, cx)),
+                        ),
+                )
+                .when(!draft.note.attachments.is_empty(), |row| {
+                    row.child(tr_count("attachments_count", draft.note.attachments.len()))
+                })
+                .child(div().flex_1())
+                .when(!entry.trashed, |row| {
+                    row.child(tr(if draft.dirty_since.is_some() {
+                        "saving"
+                    } else {
+                        "saved"
+                    }))
+                }),
+        )
+        .into_any_element()
     }
 
     fn checklist(&self, draft: &Draft, cx: &Context<Self>) -> AnyElement {
@@ -1982,11 +2117,34 @@ impl Desktop {
             },
         );
     }
+    // One spring per parent. Sum the *visible* heights bottom-up, so a child
+    // folding while its parent opens cannot leave a gap. No recursive views.
+    fn tag_branches(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> HashMap<&str, (f32, f32)> {
+        let mut branches = HashMap::<&str, (f32, f32)>::new();
+        for tag in self.tree.iter().rev() {
+            let children = if let Some((p, count)) = branches.get_mut(tag.id.as_str()) {
+                *p = motion::branch(&tag.id, !self.collapsed.contains(&tag.id), window, cx);
+                *count *= *p;
+                *count
+            } else {
+                0.
+            };
+            if let Some(parent) = tag.parent.as_deref() {
+                branches.entry(parent).or_default().1 += 1. + children;
+            }
+        }
+        branches
+    }
+
     fn tag_row(
         &self,
         index: usize,
         tag: &shadow_notes::TagInfo,
-        branch: bool,
+        branch: Option<f32>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let weak = cx.weak_entity();
@@ -1994,30 +2152,20 @@ impl Desktop {
         let dest = id.clone();
         let toggle = id.clone();
         let folder = Folder::Tag(tag.path.clone());
-        let folded = self.collapsed.contains(&id);
-        let progress = Self::progress(
-            self.tag_motion
-                .as_ref()
-                .filter(|(key, _)| key == &id)
-                .map(|(_, start)| *start),
-            cx.theme().motion.duration_normal,
-            cx,
-        );
-        let angle = if folded { 1. - progress } else { progress };
         let purple = appearance::function_color(&Glyph::Hash, cx).unwrap_or(cx.theme().foreground);
         let depth = tag.path.matches('/').count().min(6);
-        h_flex()
+        let active = self.folder == folder;
+        let key = format!("tag:{id}");
+        let row = h_flex()
             .id(("tree-tag", index))
-            .mx_2()
             .h(px(34.))
             .pl(px(6. + depth as f32 * 14.))
             .gap_1()
             .rounded_md()
             .cursor_pointer()
             .flex_shrink_0()
-            .when(self.folder == folder, |r| r.bg(purple.opacity(0.12)))
-            .hover(|r| r.bg(purple.opacity(0.12)))
-            .when(branch, |r| {
+            .test_support()
+            .when_some(branch, |r, angle| {
                 r.child(
                     Button::new(("fold", index))
                         .ghost()
@@ -2029,8 +2177,6 @@ impl Desktop {
                         .accessibility_label(tag.name.clone())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.tag_motion =
-                                Some((toggle.clone(), cx.background_executor().now()));
                             if !this.collapsed.remove(&toggle) {
                                 this.collapsed.insert(toggle.clone());
                             }
@@ -2038,7 +2184,7 @@ impl Desktop {
                         })),
                 )
             })
-            .when(!branch, |r| {
+            .when(branch.is_none(), |r| {
                 r.child(Icon::new(Glyph::Hash).small().text_color(purple))
             })
             .child(div().flex_1().truncate().child(tag.name.clone()))
@@ -2076,7 +2222,13 @@ impl Desktop {
                     ));
                 }
                 menu
-            })
-            .into_any_element()
+            });
+        motion::Highlight {
+            key,
+            active,
+            color: purple.opacity(0.12),
+            row: row.into_any_element(),
+        }
+        .into_any_element()
     }
 }

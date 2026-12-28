@@ -842,3 +842,370 @@ fn desktop_upgrade_prompts_before_opening_library(cx: &mut TestAppContext) {
     .unwrap();
     assert!(dir.path().join("current").is_file());
 }
+
+fn motion_window(
+    cx: &mut TestAppContext,
+) -> (
+    tempfile::TempDir,
+    gpui_kit::WindowHandle<Root>,
+    gpui_kit::Entity<Desktop>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::open(dir.path()).unwrap());
+    vault.create("fixture", Tier::Low).unwrap();
+    for _ in 0..3 {
+        vault.save(&Default::default()).unwrap();
+    }
+    cx.update(init_ui);
+    let mut view = None;
+    let handle = cx.open_window(size(px(1180.), px(780.)), |window, cx| {
+        let desktop = cx.new(|cx| Desktop::new(vault, "auto".into(), window, cx));
+        view = Some(desktop.clone());
+        Root::new(desktop, window, cx)
+    });
+    let view = view.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        cx.set_reduce_motion(false);
+        view.update(cx, |v, cx| {
+            v.unlocked = true;
+            v.go(Page::Library, window, cx);
+            v.refresh(cx);
+            let last = v.entries.last().unwrap();
+            v.focus_note(v.vault.read(&last.id, None).unwrap(), window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    (dir, handle, view)
+}
+
+#[gpui_kit::test]
+fn motion_tree_reverses_independently_and_respects_reduced_motion(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    let initial = cx
+        .update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                for name in ["A", "B"] {
+                    v.vault
+                        .change_tag(shadow_notes::TagChange::Create {
+                            parent: None,
+                            name: name.into(),
+                        })
+                        .unwrap();
+                    let id = v.vault.tags().unwrap().last().unwrap().id.clone();
+                    v.vault
+                        .change_tag(shadow_notes::TagChange::Create {
+                            parent: Some(id),
+                            name: "child".into(),
+                        })
+                        .unwrap();
+                }
+                v.refresh(cx);
+            });
+            window.render_frame(cx);
+            let y = window.find(("fold", 2usize)).bounds().origin.y;
+            window.click(("fold", 0usize), cx);
+            window.render_frame(cx);
+            y
+        })
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(55));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let y = window.find(("fold", 2usize)).bounds().origin.y;
+        assert!(y < initial && y > initial - px(38.));
+        window.click(("fold", 2usize), cx);
+        window.click(("fold", 0usize), cx);
+        window.render_frame(cx);
+        assert_eq!(window.find(("fold", 2usize)).bounds().origin.y, y);
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(550));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(("fold", 2usize)).bounds().origin.y, initial);
+        assert!(window.find(("tree-tag", 1usize)).visible());
+        assert!(window.try_find(("tree-tag", 3usize)).is_none());
+        cx.set_reduce_motion(true);
+        window.click(("fold", 0usize), cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("tree-tag", 1usize)).is_none());
+        window.click(("fold", 2usize), cx);
+        window.render_frame(cx);
+        assert!(window.find(("tree-tag", 3usize)).visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn motion_list_reorders_clips_and_drops_exiting_rows_on_lock(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    let (key, start) = cx
+        .update_window(handle.into(), |_, window, cx| {
+            let key = gpui_kit::SharedString::from(view.read(cx).active_id().unwrap());
+            let start = window.find(key.clone()).bounds().origin.y;
+            window.click("pin", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find(key.clone()).bounds().origin.y, start);
+            (key, start)
+        })
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(75));
+    let middle = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.find(key.clone()).bounds().origin.y
+        })
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(180));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let end = window.find(key.clone()).bounds().origin.y;
+        assert!(start > middle && middle > end);
+        assert!(view.read(cx).list_motion.is_none());
+        window.click("move_to_trash", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(key.clone()).is_none());
+        let desktop = view.read(cx);
+        assert_eq!(desktop.visible.len(), 2);
+        assert_eq!(desktop.list_motion.as_ref().unwrap().exiting.len(), 1);
+        window.click("lock", cx);
+        window.render_frame(cx);
+        let desktop = view.read(cx);
+        assert!(desktop.list_motion.is_none() && desktop.entries.is_empty());
+        assert!(window.find("unlock").visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn motion_format_and_palette_keep_their_layout_on_reversal(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    let (first, last) = cx
+        .update_window(handle.into(), |_, window, cx| {
+            let first = window.find("plain_text").bounds();
+            let last = window.find("checklist").bounds();
+            assert_eq!(first, window.find("format-highlight").bounds());
+            window.click("checklist", cx);
+            window.render_frame(cx);
+            (first, last)
+        })
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(60));
+    let start = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let x = window.find("format-highlight").bounds().origin.x;
+            assert!(x > first.origin.x && x < last.origin.x);
+            window.press("cmd-shift-;", cx);
+            window.render_frame(cx);
+            window.find("palette-surface").bounds()
+        })
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(110));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(last, window.find("format-highlight").bounds());
+        let middle = window.find("palette-surface").bounds();
+        assert_eq!(start.size, middle.size);
+        assert!(start.origin.y < middle.origin.y);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).palette_closing);
+        assert_eq!(window.find("palette-surface").bounds(), middle);
+        window.press("cmd-shift-;", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("palette-surface").bounds(), middle);
+        cx.set_reduce_motion(true);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).palette.is_none());
+        window.click("new_note", cx);
+        assert!(view.read(cx).list_motion.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn motion_creation_and_menu_can_be_interrupted(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("new_note", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        let motion = v.list_motion.as_ref().unwrap();
+        assert_eq!(motion.origins.iter().filter(|row| row.is_none()).count(), 1);
+        assert_eq!(v.visible.len(), 4);
+        window.click("display", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("menu-surface").is_some());
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(95));
+    let middle = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let middle = window.find("menu-surface").bounds();
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("menu-surface").bounds(), middle);
+            middle
+        })
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(30));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let closing = window.find("menu-surface").bounds();
+        assert!(closing.origin.y < middle.origin.y);
+        window.click("display", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("menu-surface").bounds(), closing);
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("menu-surface").visible());
+        assert!(view.read(cx).list_motion.is_none());
+        cx.set_reduce_motion(true);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("menu-surface").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn motion_settings_enters_and_returns_from_opposite_sides(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    let entering = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.click("settings", cx);
+            window.render_frame(cx);
+            window.find("appearance").bounds()
+        })
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(225));
+    let settled = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let settled = window.find("appearance").bounds();
+            assert_eq!(entering.origin.x - settled.origin.x, px(20.));
+            window.click("appearance", cx);
+            window.render_frame(cx);
+            assert!(view.read(cx).leaving_settings);
+            settled
+        })
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(225));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!view.read(cx).leaving_settings);
+        window.click("back", cx);
+        window.render_frame(cx);
+        let back = window.find("appearance").bounds();
+        assert_eq!(settled.origin.x - back.origin.x, px(20.));
+        cx.set_reduce_motion(true);
+        window.render_frame(cx);
+        assert_eq!(window.find("appearance").bounds(), settled);
+        window.click("appearance", cx);
+        assert!(!view.read(cx).leaving_settings);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn motion_virtual_search_and_batch_trash(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            for _ in 0..30 {
+                v.vault
+                    .save(&shadow_notes::Note {
+                        body: "needle".into(),
+                        ..Default::default()
+                    })
+                    .unwrap();
+            }
+            v.refresh(cx);
+        });
+        window.render_frame(cx);
+        let search = view.read(cx).search.entity_id();
+        window.click(("input", search), cx);
+        window.input("needle", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let pinned = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let v = view.read(cx);
+            assert_eq!(v.visible.len(), 30);
+            let pinned = v.entries[v.visible[3]].id.clone();
+            let far = gpui_kit::SharedString::from(v.entries[v.visible[29]].id.clone());
+            assert!(window.try_find(far).is_none());
+            window.click(gpui_kit::SharedString::from(pinned.clone()), cx);
+            pinned
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).active_id().as_ref(), Some(&pinned));
+        window.click("pin", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.entries[v.visible[0]].id, pinned);
+        assert_eq!(v.list_motion.as_ref().unwrap().origins[0], Some(3.));
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.selected = v.visible[..2]
+                .iter()
+                .map(|i| v.entries[*i].id.clone())
+                .collect();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.right_click(gpui_kit::SharedString::from(pinned.clone()), cx);
+    })
+    .unwrap();
+    // ContextMenu defers construction until the original pointer event has finished.
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("popup-menu").visible());
+        window.press("up", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert_eq!(v.visible.len(), 28);
+        assert_eq!(v.entries.iter().filter(|item| item.trashed).count(), 2);
+        let list = v.list_motion.as_ref().unwrap();
+        assert_eq!(list.exiting.len(), 2);
+        assert_eq!(list.exit_at(1, 0.5).unwrap().1, 0.5);
+        assert!(
+            window
+                .try_find(gpui_kit::SharedString::from(pinned))
+                .is_none()
+        );
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(185));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).list_motion.is_none());
+    })
+    .unwrap();
+}

@@ -60,7 +60,7 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(super) fn panes(&self, cx: &mut Context<Self>) -> ResizablePanelGroup {
+    pub(super) fn panes(&self, window: &mut Window, cx: &mut Context<Self>) -> ResizablePanelGroup {
         let a = self.list_options.appearance;
         let weak = cx.weak_entity();
         h_resizable("library-panes")
@@ -73,7 +73,7 @@ impl Desktop {
                     }))
                     .size_range(px(160.)..px(f32::MAX))
                     .fixed()
-                    .child(self.sidebar(cx)),
+                    .child(self.sidebar(window, cx)),
             )
             .child(
                 resizable_panel()
@@ -204,26 +204,23 @@ impl Desktop {
         }
         if self.palette.is_some() && !self.palette_closing {
             self.palette_closing = true;
-            self.palette_motion = Some(cx.background_executor().now());
             self.focus.focus(window, cx);
         } else {
             let state = cx.new(|cx| CommandState::new(window, cx));
             state.update(cx, |model, cx| model.focus(window, cx));
-            self.palette_motion = Some(cx.background_executor().now());
             self.palette_closing = false;
             self.palette = Some(state);
         }
         cx.notify();
     }
-    pub(super) fn command_palette(&self, state: &Entity<CommandState>, cx: &Context<Self>) -> Div {
+    pub(super) fn command_palette(
+        &self,
+        state: &Entity<CommandState>,
+        progress: f32,
+        cx: &Context<Self>,
+    ) -> Div {
         let weak = cx.weak_entity();
         let cancel = weak.clone();
-        let progress = Self::progress(self.palette_motion, cx.theme().motion.duration_fast, cx);
-        let progress = if self.palette_closing {
-            1. - progress
-        } else {
-            progress
-        };
         div()
             .absolute()
             .inset_0()
@@ -233,9 +230,13 @@ impl Desktop {
             .occlude()
             .child(
                 div()
+                    .id("palette-surface")
+                    .test_support()
                     .opacity(progress)
-                    .w(px(480. - 10. * (1. - progress)))
-                    .h(px(360. - 8. * (1. - progress)))
+                    .relative()
+                    .top(px(-12. * (1. - progress)))
+                    .w(px(480.))
+                    .h(px(360.))
                     .bg(cx.theme().background)
                     .shadow_lg()
                     .child(
@@ -249,7 +250,6 @@ impl Desktop {
                             .on_cancel(move |window, cx| {
                                 let _ = cancel.update(cx, |this, cx| {
                                     this.palette_closing = true;
-                                    this.palette_motion = Some(cx.background_executor().now());
                                     this.focus.focus(window, cx);
                                     cx.notify();
                                 });

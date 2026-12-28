@@ -2,6 +2,7 @@
 mod appearance;
 mod dropdown;
 mod library;
+mod motion;
 mod panels;
 #[cfg(all(test, feature = "desktop-tests"))]
 mod tests;
@@ -218,9 +219,9 @@ struct Desktop {
     preview: bool,
     folders: Vec<shadow_notes::TagInfo>,
     tree: Vec<shadow_notes::TagInfo>,
-    panel_motion: Option<Instant>,
-    tag_motion: Option<(String, Instant)>,
-    palette_motion: Option<Instant>,
+    leaving_settings: bool,
+    note_entered: Option<Instant>,
+    list_motion: Option<motion::ListMotion>,
     palette_closing: bool,
     collapsed: std::collections::BTreeSet<String>,
     tag_query: Entity<InputState>,
@@ -243,6 +244,13 @@ impl Desktop {
         appearance::set_theme(list_options.appearance.theme, window, cx);
         cx.observe_window_appearance(window, |this, window, cx| {
             appearance::set_theme(this.list_options.appearance.theme, window, cx)
+        })
+        .detach();
+        cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                gpui_kit::base::apply_system_reduce_motion(cx);
+                cx.notify();
+            }
         })
         .detach();
         let this = Self {
@@ -276,9 +284,9 @@ impl Desktop {
             preview: false,
             folders: vec![],
             tree: vec![],
-            panel_motion: None,
-            tag_motion: None,
-            palette_motion: None,
+            leaving_settings: false,
+            note_entered: None,
+            list_motion: None,
             palette_closing: false,
             collapsed: Default::default(),
             tag_query,
@@ -424,15 +432,11 @@ impl Desktop {
             Tier::Medium
         };
         self.palette = None;
-        self.panel_motion = (self.unlocked
-            && self.page != page
-            && !cx.reduce_motion()
-            && (matches!(page, Page::Settings | Page::Attachments | Page::Tags)
-                || matches!(self.page, Page::Settings | Page::Attachments | Page::Tags)))
-        .then(|| cx.background_executor().now());
-        self.palette_motion = None;
+        self.leaving_settings =
+            self.unlocked && self.page == Page::Settings && page != Page::Library;
         self.palette_closing = false;
-        self.tag_motion = None;
+        self.note_entered = None;
+        self.list_motion = None;
         self.trash_plan = None;
         self.page = page;
         self.focus.focus(window, cx);
@@ -607,24 +611,43 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.theme();
-        let normal = colors.motion.duration_normal;
-        let fast = colors.motion.duration_fast;
-        let palette = Self::progress(self.palette_motion, fast, cx);
-        if self.palette_closing && palette == 1. {
-            self.palette = None;
-            self.palette_closing = false;
+        let page = if self.unlocked {
+            motion::PageMotion::sample(&self.page, window, cx)
+        } else {
+            motion::PageMotion {
+                opacity: 1.,
+                ..Default::default()
+            }
+        };
+        if page.opacity == 1. {
+            self.leaving_settings = false;
         }
-        if palette < 1.
-            || Self::progress(self.panel_motion, normal, cx) < 1.
-            || Self::progress(
-                self.tag_motion.as_ref().map(|(_, start)| *start),
-                normal,
-                cx,
-            ) < 1.
-        {
+        let mut palette_progress = 0.;
+        if self.palette.is_some() {
+            let palette = gpui_kit::base::Presence::new("command-palette", !self.palette_closing)
+                .transition(gpui_kit::base::Transition::new(
+                    cx.theme().motion.duration_normal,
+                ))
+                .sample(window, cx);
+            palette_progress = palette.progress;
+            if !palette.should_render() {
+                self.palette = None;
+                self.palette_closing = false;
+            }
+        }
+        if let Some(list) = &self.list_motion {
+            if list.progress(cx) < 1. {
+                window.request_animation_frame();
+            } else {
+                self.list_motion = None;
+            }
+        }
+        if Self::progress(self.note_entered, motion::SELECT, cx) < 1. {
             window.request_animation_frame();
+        } else {
+            self.note_entered = None;
         }
+        let colors = cx.theme();
         let mut frame = v_flex()
             .size_full()
             .bg(colors.background)
@@ -673,26 +696,23 @@ impl Render for Desktop {
             );
         }
         if self.page == Page::Library {
-            let progress = Self::progress(self.panel_motion, colors.motion.duration_normal, cx);
-            let library = self.library(cx);
-            let library = if progress < 1. {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .opacity(progress)
-                    .pt(px(4. * (1. - progress)))
-                    .child(library)
-                    .into_any_element()
-            } else {
-                library
-            };
+            let library = self.library(window, cx);
             frame
-                .child(library)
+                .overflow_hidden()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .relative()
+                        .left(px(page.x))
+                        .opacity(page.opacity)
+                        .child(library),
+                )
                 .when_some(self.palette.as_ref(), |frame, state| {
-                    frame.child(self.command_palette(state, cx))
+                    frame.child(self.command_palette(state, palette_progress, cx))
                 })
         } else {
-            frame.child(self.panel(cx))
+            frame.child(self.panel(page, cx))
         }
     }
 }

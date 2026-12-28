@@ -20,6 +20,15 @@ pub(super) fn tool(key: &'static str, icon: Glyph, cx: &App) -> Button {
         .tooltip(title)
 }
 
+// Give outgoing buttons distinct identities and no tooltip or input handlers.
+fn leaving_tool(key: &'static str, icon: Glyph) -> Button {
+    Button::new(SharedString::from(format!("leaving:{key}")))
+        .small()
+        .ghost()
+        .icon(icon)
+        .tab_stop(false)
+}
+
 fn hint(text: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .text_sm()
@@ -169,7 +178,7 @@ impl Desktop {
         tr(key)
     }
 
-    pub(super) fn panel(&self, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn panel(&self, motion: motion::PageMotion, cx: &Context<Self>) -> AnyElement {
         let auth = self.page == Page::Auth;
         let theme = cx.theme();
         let body = match &self.page {
@@ -358,17 +367,20 @@ impl Desktop {
                     )
                 })
         };
-        let progress = Self::progress(self.panel_motion, theme.motion.duration_normal, cx);
-        let card = v_flex()
-            .opacity(progress)
-            .mt(px(8. * (1. - progress)))
-            .w(px(width))
-            .gap_4()
-            .p_6()
-            .rounded(theme.radius_lg)
-            .bg(theme.background)
-            .border_1()
-            .border_color(theme.border)
+        let surface = |width| {
+            v_flex()
+                .w(px(width))
+                .gap_4()
+                .p_6()
+                .rounded(theme.radius_lg)
+                .bg(theme.background)
+                .border_1()
+                .border_color(theme.border)
+        };
+        let card = surface(width)
+            .relative()
+            .left(px(motion.x))
+            .opacity(motion.opacity)
             .child(header)
             .when_some(self.failure.clone(), |view, error| {
                 view.child(div().text_color(theme.danger).child(error))
@@ -384,7 +396,7 @@ impl Desktop {
             .flex_1()
             .min_h_0()
             .w_full()
-            .bg(theme.sidebar)
+            .bg(theme.sidebar.blend(black().opacity(motion.dim * 0.12)))
             .overflow_y_scroll()
             .child(
                 v_flex()
@@ -393,6 +405,40 @@ impl Desktop {
                     .py_6()
                     .items_center()
                     .justify_center()
+                    // Only the static settings menu can leave behind a visual layer.
+                    // Never keep the previous page's fields, draft or focus handlers.
+                    .when(self.leaving_settings, |stack| {
+                        stack.child(
+                            v_flex()
+                                .id("leaving-settings")
+                                .absolute()
+                                .inset_0()
+                                .items_center()
+                                .justify_center()
+                                .opacity(1. - motion.opacity)
+                                .child(
+                                    surface(488.)
+                                        .relative()
+                                        .left(px(-10. * motion.opacity))
+                                        .child(
+                                            h_flex()
+                                                .gap_2()
+                                                .w_full()
+                                                .child(leaving_tool("back", Glyph::ArrowLeft))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_xl()
+                                                        .child(tr("settings")),
+                                                )
+                                                .child(leaving_tool("lock", Glyph::Lock)),
+                                        )
+                                        .child(self.settings(cx)),
+                                )
+                                .child(div().absolute().inset_0().occlude()),
+                        )
+                    })
                     .child(card.flex_shrink_0()),
             )
             .into_any_element()
@@ -439,11 +485,15 @@ impl Desktop {
             ("import", Glyph::FileInput, Page::Import),
         ] {
             list = list.child(
-                self.goto(key, icon, page, cx)
-                    .w_full()
-                    .h(px(42.))
-                    .label(tr(key))
-                    .justify_start(),
+                (if self.page == Page::Settings {
+                    self.goto(key, icon, page, cx)
+                } else {
+                    leaving_tool(key, icon)
+                })
+                .w_full()
+                .h(px(42.))
+                .label(tr(key))
+                .justify_start(),
             );
         }
         list
