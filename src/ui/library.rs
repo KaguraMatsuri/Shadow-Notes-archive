@@ -1139,6 +1139,26 @@ impl Desktop {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(self.folder.title(&self.folders)),
                         )
+                        .when(self.folder == Folder::Trash, |header| {
+                            let count = self.entries.iter().filter(|e| e.trashed).count();
+                            header.child(
+                                Button::new("empty_trash")
+                                    .small()
+                                    .ghost()
+                                    .icon(
+                                        Icon::new(Glyph::Trash).text_color(
+                                            appearance::function_color(&Glyph::Trash, cx)
+                                                .unwrap_or(colors.danger),
+                                        ),
+                                    )
+                                    .accessibility_label(Self::empty_trash_label())
+                                    .tooltip(Self::empty_trash_label())
+                                    .disabled(self.busy || count == 0)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.prepare_empty_trash(window, cx);
+                                    })),
+                            )
+                        })
                         .child(self.display_button(cx))
                         .child(tool("new_note", Glyph::SquarePen, cx).primary().on_click(
                             cx.listener(|this, _, window, cx| this.new_note(window, cx)),

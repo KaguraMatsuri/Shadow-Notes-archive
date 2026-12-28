@@ -178,6 +178,50 @@ impl Desktop {
         );
     }
 
+    pub(super) fn prepare_empty_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.folder != Folder::Trash || !self.flush(cx) {
+            return;
+        }
+        match self.vault.prepare_empty_trash() {
+            Ok(plan) if plan.count() > 0 => {
+                self.go(Page::EmptyTrash, window, cx);
+                self.trash_plan = Some(plan);
+            }
+            Ok(_) => self.refresh(cx),
+            Err(error) => self.fail(error, "error_open", cx),
+        }
+    }
+
+    fn continue_empty_trash(
+        &mut self,
+        plan: shadow_notes::TrashPlan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = plan.next_locked() {
+            self.go(Page::UnlockTrash(id.to_owned()), window, cx);
+            self.trash_plan = Some(plan);
+            return;
+        }
+        self.work(
+            window,
+            cx,
+            "save_failed",
+            move |v| v.empty_trash(plan),
+            |this, _, window, cx| {
+                if this
+                    .draft
+                    .as_ref()
+                    .is_some_and(|draft| draft.note.entry.trashed)
+                {
+                    this.draft = None;
+                }
+                this.go(Page::Library, window, cx);
+                this.refresh(cx);
+            },
+        );
+    }
+
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -404,6 +448,31 @@ impl Desktop {
                     "error_attachment",
                     move |v| v.remove_attachment(&id, &file.id),
                     |this, _, window, cx| this.reload_note(Page::Attachments, window, cx),
+                );
+            }
+            Page::EmptyTrash => {
+                if let Some(plan) = self.trash_plan.clone() {
+                    self.continue_empty_trash(plan, window, cx);
+                }
+            }
+            Page::UnlockTrash(_) => {
+                let Some(mut plan) = self.trash_plan.clone() else {
+                    return;
+                };
+                let password = self.fields.value(cx);
+                if password.is_empty() {
+                    self.problem("password_required", cx);
+                    return;
+                }
+                self.work(
+                    window,
+                    cx,
+                    "unlock_failed",
+                    move |v| {
+                        v.unlock_trash_note(&mut plan, &password)?;
+                        Ok(plan)
+                    },
+                    Self::continue_empty_trash,
                 );
             }
             Page::Purge => {

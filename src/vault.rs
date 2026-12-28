@@ -213,6 +213,34 @@ struct Head {
     index: String,
 }
 
+/// A confirmation applies only to the catalog revision and unlock session
+/// it was prepared for. Keep approvals independent of the bounded note cache.
+#[derive(Clone)]
+pub struct TrashPlan {
+    session: Arc<AtomicBool>,
+    revision: u64,
+    count: usize,
+    pending: Vec<String>,
+}
+
+impl TrashPlan {
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn next_locked(&self) -> Option<&str> {
+        self.pending.last().map(String::as_str)
+    }
+
+    fn check(&self, room: &Room) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&self.session, &room.cancelled) && room.header.revision == self.revision,
+            "conflict"
+        );
+        Ok(())
+    }
+}
+
 struct Room {
     header: Header,
     root: Key,
@@ -1130,6 +1158,60 @@ impl Vault {
         };
         room.save_loaded(self, row, loaded)
     }
+    pub fn prepare_empty_trash(&self) -> Result<TrashPlan> {
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        let mut count = 0;
+        let mut pending = Vec::new();
+        for (id, row) in &room.catalog.rows {
+            if row.entry.trashed {
+                count += 1;
+                if row.key.protected() && !room.cache.contains_key(id) {
+                    pending.push(id.clone());
+                }
+            }
+        }
+        Ok(TrashPlan {
+            session: room.cancelled.clone(),
+            revision: room.header.revision,
+            count,
+            pending,
+        })
+    }
+
+    pub fn unlock_trash_note(&self, plan: &mut TrashPlan, password: &str) -> Result<()> {
+        let id = plan.next_locked().context("not_found")?;
+        let (envelope, root) = {
+            let mut guard = self.state()?;
+            let room = guard.room()?;
+            plan.check(room)?;
+            (room.catalog.rows[id].key.clone(), room.root.clone())
+        };
+        // Authenticate the note key outside the vault lock. The body and
+        // attachment data stay encrypted and no plaintext enters the cache.
+        envelope.unlock(&root, &note_context(id), Some(password))?;
+        plan.check(self.state()?.room()?)?;
+        plan.pending.pop();
+        Ok(())
+    }
+
+    pub fn empty_trash(&self, plan: TrashPlan) -> Result<usize> {
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        plan.check(room)?;
+        ensure!(plan.pending.is_empty(), "password_required");
+        if plan.count == 0 {
+            return Ok(0);
+        }
+        let mut catalog = room.catalog.clone();
+        catalog.rows.retain(|_, row| !row.entry.trashed);
+        room.commit(self, catalog, None)?;
+        room.cache
+            .retain(|id, _| room.catalog.rows.contains_key(id));
+        room.recent.retain(|id| room.catalog.rows.contains_key(id));
+        Ok(plan.count)
+    }
+
     pub fn purge(&self, id: &str) -> Result<()> {
         let mut guard = self.state()?;
         let room = guard.room()?;
@@ -2019,6 +2101,60 @@ mod tests {
 #[cfg(test)]
 mod library_tests {
     use super::*;
+    #[test]
+    fn empty_trash_checks_every_factor_and_commits_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        vault.create("fixture", Tier::Low)?;
+        let live = vault.save(&Note::default())?.entry.id;
+        let a = vault.save(&Note::default())?.entry.id;
+        let b = vault.save(&Note::default())?.entry.id;
+        let plain = vault.save(&Note::default())?.entry.id;
+        vault.protect(&a, None, None, Some("first password"), Tier::Low)?;
+        vault.protect(&b, None, None, Some("second password"), Tier::Low)?;
+        let ids = BTreeSet::from([a.clone(), b, plain]);
+        vault.change_notes(&ids, &NoteAction::Trash(true))?;
+        vault.lock()?;
+        vault.unlock("fixture")?;
+        let mut plan = vault.prepare_empty_trash()?;
+        assert_eq!(plan.count(), 3);
+        let password = |id: &str| {
+            if id == a {
+                "first password"
+            } else {
+                "second password"
+            }
+        };
+        let first = password(plan.next_locked().unwrap());
+        vault.unlock_trash_note(&mut plan, first)?;
+        assert!(vault.empty_trash(plan.clone()).is_err());
+        assert!(vault.unlock_trash_note(&mut plan, first).is_err());
+        assert_eq!(vault.list()?.len(), 4);
+        let second = password(plan.next_locked().unwrap());
+        vault.unlock_trash_note(&mut plan, second)?;
+        let stale = plan.clone();
+        vault.change_notes(&BTreeSet::from([live.clone()]), &NoteAction::Trash(true))?;
+        assert!(vault.empty_trash(stale).is_err());
+        assert_eq!(vault.list()?.len(), 4);
+        vault.change_notes(&BTreeSet::from([live.clone()]), &NoteAction::Trash(false))?;
+        let mut plan = vault.prepare_empty_trash()?;
+        while let Some(id) = plan.next_locked() {
+            let pass = password(id);
+            vault.unlock_trash_note(&mut plan, pass)?;
+        }
+        let before = plan.revision;
+        assert_eq!(vault.empty_trash(plan)?, 3);
+        let after = vault.prepare_empty_trash()?;
+        assert_eq!(after.revision, before + 1);
+        assert_eq!(after.count(), 0);
+        vault.lock()?;
+        vault.unlock("fixture")?;
+        assert!(vault.empty_trash(after).is_err());
+        assert_eq!(vault.list()?.len(), 1);
+        assert_eq!(vault.list()?[0].id, live);
+        Ok(())
+    }
+
     #[test]
     fn actions_preflight_protection_and_survive_restart() -> Result<()> {
         let dir = tempfile::tempdir()?;

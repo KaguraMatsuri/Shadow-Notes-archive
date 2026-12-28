@@ -160,6 +160,8 @@ enum Page {
     AttachmentPassword(AttachmentRef),
     RemoveAttachment(AttachmentRef),
     Purge,
+    EmptyTrash,
+    UnlockTrash(String),
     Backups,
     WebDav,
     Import,
@@ -190,6 +192,7 @@ struct Desktop {
     exists: bool,
     quick: bool,
     page: Page,
+    trash_plan: Option<shadow_notes::TrashPlan>,
     busy: bool,
     failure: Option<String>,
     notice: Option<String>,
@@ -251,6 +254,7 @@ impl Desktop {
             vault,
             unlocked: false,
             page: Page::Auth,
+            trash_plan: None,
             busy: false,
             failure: None,
             notice: None,
@@ -428,6 +432,7 @@ impl Desktop {
         self.palette_motion = None;
         self.palette_closing = false;
         self.tag_motion = None;
+        self.trash_plan = None;
         self.page = page;
         self.focus.focus(window, cx);
         match &self.page {
@@ -436,6 +441,7 @@ impl Desktop {
             | Page::Duplicate(_)
             | Page::UnlockCopy(_)
             | Page::UnlockNote(_)
+            | Page::UnlockTrash(_)
             | Page::Export(_) => {
                 self.fields
                     .password

@@ -198,6 +198,95 @@ fn app_password_does_not_open_a_protected_note(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn empty_trash_includes_filtered_notes_and_can_be_cancelled(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::open(dir.path()).unwrap());
+    vault.create("fixture", Tier::Low).unwrap();
+    let live = vault.save(&Default::default()).unwrap().entry.id;
+    let plain = vault.save(&Default::default()).unwrap().entry.id;
+    let locked = vault.save(&Default::default()).unwrap().entry.id;
+    vault
+        .protect(&locked, None, None, Some("separate"), Tier::Low)
+        .unwrap();
+    vault
+        .change_notes(
+            &[plain, locked.clone()].into_iter().collect(),
+            &shadow_notes::NoteAction::Trash(true),
+        )
+        .unwrap();
+    vault.lock().unwrap();
+    vault.unlock("fixture").unwrap();
+    cx.update(init_ui);
+    let mut desktop = None;
+    let handle = cx.open_window(size(px(1180.), px(780.)), |window, cx| {
+        let view = cx.new(|cx| Desktop::new(vault.clone(), "auto".into(), window, cx));
+        desktop = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let desktop = desktop.unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        desktop.update(cx, |v, cx| {
+            v.unlocked = true;
+            v.go(Page::Library, window, cx);
+            v.refresh(cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("empty_trash").is_none());
+        window.click(("folder", 3usize), cx);
+        window.render_frame(cx);
+        let field = desktop.read(cx).search.entity_id();
+        window.click(("input", field), cx);
+        window.input("hidden fixture", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    for attempt in 0..2 {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(desktop.read(cx).visible.is_empty());
+            window.click("empty_trash", cx);
+            window.render_frame(cx);
+            assert!(matches!(desktop.read(cx).page, Page::EmptyTrash));
+            assert_eq!(desktop.read(cx).trash_plan.as_ref().unwrap().count(), 2);
+            window.click("delete_forever", cx);
+            window.render_frame(cx);
+            assert!(matches!(&desktop.read(cx).page, Page::UnlockTrash(id) if id == &locked));
+            let field = desktop.read(cx).fields.password.entity_id();
+            window.click(("input", field), cx);
+            window.input(
+                if attempt == 0 {
+                    "incorrect"
+                } else {
+                    "separate"
+                },
+                cx,
+            );
+            window.click("unlock", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        if attempt == 0 {
+            assert_eq!(vault.list().unwrap().len(), 3);
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(desktop.read(cx).failure.is_some());
+                window.click("back", cx);
+                assert!(desktop.read(cx).trash_plan.is_none());
+            })
+            .unwrap();
+            assert_eq!(vault.list().unwrap().len(), 3);
+        }
+    }
+    assert_eq!(vault.list().unwrap().len(), 1);
+    assert_eq!(vault.list().unwrap()[0].id, live);
+    cx.update_window(handle.into(), |_, _, cx| {
+        assert!(desktop.read(cx).page == Page::Library);
+        assert!(desktop.read(cx).trash_plan.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn switching_and_lock_discard_pending_reads_and_preserve_the_latest_draft(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let v = Arc::new(Vault::open(dir.path().join("vault")).unwrap());

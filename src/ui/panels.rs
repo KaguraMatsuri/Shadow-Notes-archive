@@ -115,6 +115,14 @@ impl Desktop {
             .child(self.tier_picker(cx))
     }
 
+    pub(super) fn empty_trash_label() -> String {
+        if i18n::active_locale() == "zh_CN" {
+            "清空回收站".to_owned()
+        } else {
+            format!("{} · {}", tr("trash"), tr("delete_forever"))
+        }
+    }
+
     fn title(&self) -> String {
         let key = match &self.page {
             Page::Auth => return NAME.to_string(),
@@ -145,6 +153,8 @@ impl Desktop {
             Page::AttachmentPassword(_) => "attachment_password",
             Page::RemoveAttachment(_) => "remove_attachment",
             Page::Purge => "delete_forever",
+            Page::EmptyTrash => return Self::empty_trash_label(),
+            Page::UnlockTrash(_) => "unlock_note",
             Page::Backups => "backup_targets",
             Page::WebDav => "webdav",
             Page::Import if self.transfer.preview.is_some() => "import_preview",
@@ -207,7 +217,7 @@ impl Desktop {
             Page::MasterPassword | Page::NotePassword | Page::AttachmentPassword(_) => {
                 self.password_form(cx)
             }
-            Page::UnlockCopy(id) | Page::UnlockNote(id) => v_flex()
+            Page::UnlockCopy(id) | Page::UnlockNote(id) | Page::UnlockTrash(id) => v_flex()
                 .gap_4()
                 .when_some(self.entries.iter().find(|e| e.id == *id), |view, entry| {
                     view.child(
@@ -274,6 +284,14 @@ impl Desktop {
                 .gap_3()
                 .child(div().truncate().child(file.name.clone()))
                 .child(self.confirm("remove_attachment", cx).danger()),
+            Page::EmptyTrash => v_flex()
+                .gap_3()
+                .child(tr("delete_confirm"))
+                .child(tr_count(
+                    "notes_count",
+                    self.trash_plan.as_ref().map_or(0, |plan| plan.count()),
+                ))
+                .child(self.confirm("delete_forever", cx).danger()),
             Page::Purge => v_flex()
                 .gap_3()
                 .child(tr("delete_confirm"))
