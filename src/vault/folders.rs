@@ -232,6 +232,10 @@ impl Vault {
             &context(id),
             Some(password),
         )?;
+        Self::expand_folder(room, id, key)
+    }
+
+    fn expand_folder(room: &mut Room, id: &str, key: Key) -> Result<()> {
         let mut catalog = room.catalog.clone();
         catalog.expand(id, key)?;
         let closed = catalog.seal_except(Some(id))?;
@@ -240,6 +244,77 @@ impl Vault {
             room.discard_closed();
         }
         Ok(())
+    }
+
+    fn touch_record(&self, room: &Room, id: &str) -> Result<(PathBuf, String)> {
+        let lock = room.catalog.locks.get(id).context("not_found")?;
+        let digest = store::digest(&serde_json::to_vec(&lock.envelope)?);
+        let name = format!("shadow/touch/1/{}/{id}/{digest}", room.header.id);
+        Ok((self.dir.join(store::digest(name.as_bytes())), name))
+    }
+
+    pub fn folder_touch_enabled(&self, id: &str) -> bool {
+        self.state()
+            .and_then(|mut guard| self.touch_record(guard.room()?, id))
+            .is_ok_and(|(p, _)| p.symlink_metadata().is_ok_and(|m| m.is_file()))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn set_folder_touch(&self, id: &str, password: &str, enabled: bool) -> Result<()> {
+        self.configure_touch(id, password, enabled, device::protect_folder)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn configure_touch(
+        &self,
+        id: &str,
+        password: &str,
+        enabled: bool,
+        protect: impl FnOnce(&Key) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        let (path, name) = self.touch_record(room, id)?;
+        let outer = room.catalog.outer_key(&room.root, id)?;
+        let key = room.catalog.locks[id]
+            .envelope
+            .unlock(outer, &context(id), Some(password))?;
+        if enabled {
+            store::atomic(&path, &crypto::seal(outer, &name, &protect(&key)?)?)?;
+        } else {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn unlock_folder_touch(&self, id: &str) -> Result<()> {
+        self.open_touch(id, device::release_folder)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn open_touch(&self, id: &str, release: impl FnOnce(&[u8]) -> Result<Key>) -> Result<()> {
+        let (session, path, name, record, handle) = {
+            let mut guard = self.state()?;
+            let room = guard.room()?;
+            let (path, name) = self.touch_record(room, id)?;
+            let meta = path.symlink_metadata()?;
+            ensure!(meta.is_file() && meta.len() <= 16384, "invalid_data");
+            let record = fs::read(&path)?;
+            let handle = crypto::open(room.catalog.outer_key(&room.root, id)?, &name, &record)?;
+            (room.cancelled.clone(), path, name, record, handle)
+        };
+        // No vault lock held while macOS waits for the user's fingerprint.
+        let key = release(&handle)?;
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        ensure!(
+            Arc::ptr_eq(&session, &room.cancelled)
+                && self.touch_record(room, id)?.1 == name
+                && fs::read(path)? == record,
+            "conflict"
+        );
+        Self::expand_folder(room, id, key)
     }
 
     /// Keep only the passwords needed for the destination and its ancestors.
@@ -297,7 +372,11 @@ impl Vault {
         catalog.rebind(&previous, &room.root)?;
         let parent_id = catalog.folders[id].parent.clone();
         catalog.seal_except(parent_id.as_deref())?;
+        let previous_touch = self.touch_record(room, id).ok();
         room.commit(self, catalog, None)?;
+        if let Some((path, _)) = previous_touch {
+            let _ = fs::remove_file(path);
+        }
         room.discard_closed();
         Ok(())
     }
@@ -322,6 +401,43 @@ mod tests {
             .find(|item| item.name == name)
             .unwrap()
             .id)
+    }
+
+    #[test]
+    fn touch_requires_password_and_live_session() -> Result<()> {
+        let local = tempfile::tempdir()?;
+        let v = Vault::open(local.path())?;
+        v.create("session", Tier::Low)?;
+        let id = folder(&v, "protected", None)?;
+        v.protect_folder(&id, None, Some("private"), Tier::Low)?;
+        let hardware = crypto::new_key();
+        let protect = |key: &Key| crypto::seal(&hardware, "fixture", key.as_slice());
+        let release =
+            |data: &[u8]| crypto::unkeyed_bytes(&crypto::open(&hardware, "fixture", data)?);
+        assert!(v.configure_touch(&id, "wrong", true, protect).is_err());
+        assert!(!v.folder_touch_enabled(&id));
+        v.configure_touch(&id, "private", true, protect)?;
+        assert!(v.folder_touch_enabled(&id));
+        assert!(v.open_touch(&id, |_| Err(anyhow!("cancelled"))).is_err());
+        assert!(v.state()?.room()?.catalog.locks[&id].locked());
+        assert!(
+            v.open_touch(&id, |data| {
+                v.lock()?;
+                v.unlock("session")?;
+                release(data)
+            })
+            .is_err()
+        );
+        assert!(v.state()?.room()?.catalog.locks[&id].locked());
+        v.open_touch(&id, release)?;
+        assert!(v.leave_folders(None)?);
+        v.configure_touch(&id, "private", false, protect)?;
+        assert!(!v.folder_touch_enabled(&id));
+        v.configure_touch(&id, "private", true, protect)?;
+        v.protect_folder(&id, Some("private"), Some("another"), Tier::Low)?;
+        assert!(!v.folder_touch_enabled(&id));
+        assert!(v.open_touch(&id, release).is_err());
+        v.unlock_folder(&id, "another")
     }
 
     #[test]

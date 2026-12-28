@@ -39,6 +39,8 @@ pub(crate) struct System;
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
+    fn shadow_folder_protect(seed: *const u8, record: *mut u8, capacity: usize) -> usize;
+    fn shadow_folder_release(record: *const u8, length: usize, seed: *mut u8) -> i32;
     fn shadow_device_capability() -> i32;
     fn shadow_protect_seed(seed: *const u8, record: *mut u8, capacity: usize) -> usize;
     fn shadow_release_seed(record: *const u8, length: usize, seed: *mut u8) -> i32;
@@ -144,4 +146,26 @@ fn system_uses_a_new_key_for_each_native_enrollment() -> Result<()> {
     assert!(first != second && a != b);
     assert!(a.as_slice() != [0; 32]);
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn protect_folder(key: &Key) -> Result<Vec<u8>> {
+    let mut seed = zeroize::Zeroizing::new(crypto::random::<64>());
+    seed[..32].copy_from_slice(key.as_slice());
+    let mut handle = vec![0; MAX_HANDLE];
+    // SAFETY: synchronous bridge reads 64 bytes, limiting output to capacity.
+    let n = unsafe { shadow_folder_protect(seed.as_ptr(), handle.as_mut_ptr(), handle.len()) };
+    ensure!((146..=MAX_HANDLE).contains(&n), "touch_failed");
+    handle.truncate(n);
+    Ok(handle)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn release_folder(handle: &[u8]) -> Result<Key> {
+    ensure!((146..=MAX_HANDLE).contains(&handle.len()), "invalid_data");
+    let mut seed = zeroize::Zeroizing::new([0u8; 64]);
+    // SAFETY: authenticated release writes exactly 64 bytes on success.
+    let ok = unsafe { shadow_folder_release(handle.as_ptr(), handle.len(), seed.as_mut_ptr()) };
+    ensure!(ok == 1, "touch_failed");
+    crypto::unkeyed_bytes(&seed[..32])
 }

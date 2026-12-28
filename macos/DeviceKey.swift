@@ -62,10 +62,27 @@ private let seedInfo = Data("shadow/3/device/mlkem1024/seed".utf8)
 @_cdecl("shadow_protect_seed")
 public func protectSeed(_ seed: UnsafePointer<UInt8>, _ output: UnsafeMutablePointer<UInt8>,
                         _ capacity: Int) -> Int {
+    protect(seed, output, capacity, folder: false)
+}
+
+@_cdecl("shadow_folder_protect")
+public func protectFolder(_ seed: UnsafePointer<UInt8>, _ output: UnsafeMutablePointer<UInt8>,
+                          _ capacity: Int) -> Int {
+    let context = LAContext()
+    defer { context.invalidate() }
+    guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil),
+          context.biometryType == .touchID else { return 0 }
+    return protect(seed, output, capacity, folder: true)
+}
+
+private let folderInfo = Data("shadow/folder/touch-id/1".utf8)
+
+private func protect(_ seed: UnsafePointer<UInt8>, _ output: UnsafeMutablePointer<UInt8>,
+                     _ capacity: Int, folder: Bool) -> Int {
     guard SecureEnclave.isAvailable,
           let access = SecAccessControlCreateWithFlags(nil,
             kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            [.privateKeyUsage, .userPresence], nil) else { return 0 }
+            folder ? [.privateKeyUsage, .biometryCurrentSet] : [.privateKeyUsage, .userPresence], nil) else { return 0 }
     let context = LAContext()
     context.interactionNotAllowed = true
     defer { context.invalidate() }
@@ -73,7 +90,7 @@ public func protectSeed(_ seed: UnsafePointer<UInt8>, _ output: UnsafeMutablePoi
         let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(
             compactRepresentable: false, accessControl: access, authenticationContext: context)
         var sender = try HPKE.Sender(recipientKey: key.publicKey,
-            ciphersuite: .P256_SHA256_AES_GCM_256, info: seedInfo)
+            ciphersuite: .P256_SHA256_AES_GCM_256, info: folder ? folderInfo : seedInfo)
         let clear = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: seed),
                          count: 64, deallocator: .none)
         let sealed = try sender.seal(clear)
@@ -90,6 +107,17 @@ public func protectSeed(_ seed: UnsafePointer<UInt8>, _ output: UnsafeMutablePoi
 @_cdecl("shadow_release_seed")
 public func releaseSeed(_ record: UnsafePointer<UInt8>, _ length: Int,
                         _ seed: UnsafeMutablePointer<UInt8>) -> Int32 {
+    release(record, length, seed, folder: false)
+}
+
+@_cdecl("shadow_folder_release")
+public func releaseFolder(_ record: UnsafePointer<UInt8>, _ length: Int,
+                          _ seed: UnsafeMutablePointer<UInt8>) -> Int32 {
+    release(record, length, seed, folder: true)
+}
+
+private func release(_ record: UnsafePointer<UInt8>, _ length: Int,
+                     _ seed: UnsafeMutablePointer<UInt8>, folder: Bool) -> Int32 {
     guard SecureEnclave.isAvailable, length > 145 else { return 0 }
     let context = LAContext()
     defer { context.invalidate() }
@@ -98,7 +126,7 @@ public func releaseSeed(_ record: UnsafePointer<UInt8>, _ length: Int,
         let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(
             dataRepresentation: handle, authenticationContext: context)
         var recipient = try HPKE.Recipient(privateKey: key,
-            ciphersuite: .P256_SHA256_AES_GCM_256, info: seedInfo,
+            ciphersuite: .P256_SHA256_AES_GCM_256, info: folder ? folderInfo : seedInfo,
             encapsulatedKey: Data(bytes: record, count: 65))
         var clear = try recipient.open(Data(bytes: record.advanced(by: 65), count: 80))
         defer { clear.resetBytes(in: clear.indices) }
