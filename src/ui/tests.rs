@@ -1813,6 +1813,13 @@ fn inline_paste_keeps_selection_history_and_files(cx: &mut TestAppContext) {
             let draft = v.draft.as_ref().unwrap();
             assert_eq!(draft.note.attachments.len(), 2);
             assert_eq!(draft.body.read(cx).tokens().len(), 2);
+            assert!(
+                draft
+                    .body
+                    .read(cx)
+                    .sealed_history_count()
+                    .is_some_and(|n| n > 0)
+            );
             assert!(draft.note.body.starts_with("前") && draft.note.body.ends_with("后"));
             assert!(!draft.note.body.contains("fallback"));
             let id = draft.note.entry.id.clone();
@@ -2855,4 +2862,121 @@ fn note_copy_timeout_respects_newer_contents(cx: &mut TestAppContext) {
         cx.run_until_parked();
         assert_eq!(clipboard::text().as_deref(), replace.then_some("later"));
     }
+}
+
+#[gpui_kit::test]
+fn protected_history_includes_preedit_and_both_stacks(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let draft = view.read(cx).draft.as_ref().unwrap();
+        let title = draft.title.clone();
+        let body = draft.body.clone();
+        let remarks = draft.remarks.clone();
+        window.click(("input", title.entity_id()), cx);
+        window.input("abc", cx);
+        assert_eq!(title.read(cx).sealed_history_count(), Some(1));
+        window.press("cmd-z", cx);
+        assert!(title.read(cx).value().is_empty());
+        assert_eq!(title.read(cx).sealed_history_count(), Some(1));
+        window.press("cmd-shift-z", cx);
+        assert_eq!(title.read(cx).value(), "abc");
+        window.click(("input", remarks.entity_id()), cx);
+        window.input("メモ", cx);
+        assert!(
+            remarks
+                .read(cx)
+                .sealed_history_count()
+                .is_some_and(|n| n > 0)
+        );
+        window.click(("input", body.entity_id()), cx);
+        body.update(cx, |s, cx| {
+            s.replace_and_mark_text_in_range(None, "n", Some(1..1), window, cx);
+            s.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+            assert!(s.is_composing());
+            assert!(s.sealed_history_count().is_some_and(|n| n > 0));
+            s.replace_text_in_range(None, "你", window, cx);
+        });
+        assert_eq!(body.read(cx).value(), "你");
+        window.press("cmd-z", cx);
+        assert!(body.read(cx).value().is_empty());
+        assert!(body.read(cx).sealed_history_count().is_some_and(|n| n > 0));
+        window.press("cmd-shift-z", cx);
+        assert_eq!(body.read(cx).value(), "你");
+        window.press("cmd-z", cx);
+        window.input("好", cx);
+        window.press("cmd-shift-z", cx);
+        assert_eq!(body.read(cx).value(), "好");
+        assert_eq!(title.read(cx).value(), "abc");
+        assert_eq!(remarks.read(cx).value(), "メモ");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn protected_history_surviving_widget_cannot_replay_after_note_switch(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let old = view.read(cx).draft.as_ref().unwrap().body.clone();
+        window.click(("input", old.entity_id()), cx);
+        window.input("秘密", cx);
+        window.press("cmd-z", cx);
+        assert!(old.read(cx).value().is_empty());
+        assert!(old.read(cx).sealed_history_count().unwrap() > 0);
+        view.update(cx, |v, cx| {
+            v.new_note(window, cx);
+            let current = v.draft.as_mut().unwrap();
+            assert_ne!(old.entity_id(), current.body.entity_id());
+            // Deliberately reattach a stale widget after its owning draft was dropped.
+            current.body = old.clone();
+        });
+        window.render_frame(cx);
+        window.click(("input", old.entity_id()), cx);
+        window.press("cmd-shift-z", cx);
+        assert!(old.read(cx).value().is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn protected_history_failed_read_does_not_partially_replay(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+    use std::{cell::Cell, rc::Rc};
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let fail = Rc::new(Cell::new(false));
+        let history = shadow_notes::BlockHistory::new([]).unwrap();
+        let flag = fail.clone();
+        let body = cx.new(|cx| {
+            super::TextareaState::new(window, cx).protected_history(Rc::new(
+                move |old, new, tokens| {
+                    let read = history.seal_edit(old, new, tokens).unwrap();
+                    let first = new == "a";
+                    let flag = flag.clone();
+                    Some(Rc::new(move |a, b, c| {
+                        !(first && flag.get()) && read(a, b, c)
+                    }))
+                },
+            ))
+        });
+        view.update(cx, |v, _| v.draft.as_mut().unwrap().body = body.clone());
+        window.render_frame(cx);
+        window.click(("input", body.entity_id()), cx);
+        body.update(cx, |s, cx| {
+            s.begin_undo_group();
+            s.replace_text_in_range(None, "a", window, cx);
+            s.replace_text_in_range(None, "b", window, cx);
+            s.end_undo_group();
+        });
+        assert_eq!(body.read(cx).sealed_history_count(), Some(2));
+        fail.set(true);
+        window.press("cmd-z", cx);
+        assert_eq!(body.read(cx).value(), "ab");
+        fail.set(false);
+        window.press("cmd-z", cx);
+        assert!(body.read(cx).value().is_empty());
+        window.press("cmd-shift-z", cx);
+        assert_eq!(body.read(cx).value(), "ab");
+    })
+    .unwrap();
 }

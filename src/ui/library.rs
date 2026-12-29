@@ -507,6 +507,8 @@ pub(super) struct Draft {
     pub(super) body: Entity<TextareaState>,
     pub(super) remarks: Entity<TextareaState>,
     pub(super) dirty_since: Option<Instant>,
+    // Only the open draft keeps the history key alive, never an input widget.
+    _history: std::rc::Rc<std::cell::OnceCell<Result<shadow_notes::BlockHistory>>>,
     pub(super) snapshot: Option<Arc<SealedDraft>>,
     pending: Option<Pending>,
     _events: [Subscription; 3],
@@ -869,13 +871,26 @@ impl Desktop {
             self.fields = Fields::new(window, cx);
         }
         // Each note owns a separate undo history. Dropping this draft also removes its subscriptions.
+        let history = std::rc::Rc::new(std::cell::OnceCell::new());
+        let owner = std::rc::Rc::downgrade(&history);
+        let encoder: gpui_kit::base::input::UndoEncoder =
+            std::rc::Rc::new(move |old, new, tokens| {
+                let owner = owner.upgrade()?;
+                let history = owner
+                    .get_or_init(|| shadow_notes::BlockHistory::new([]))
+                    .as_ref()
+                    .ok()?;
+                Some(std::rc::Rc::new(history.seal_edit(old, new, tokens).ok()?))
+            });
         let title = cx.new(|cx| {
             InputState::new(window, cx)
+                .protected_history(encoder.clone())
                 .placeholder(tr("title"))
                 .default_value(note.entry.title.clone())
         });
         let body = cx.new(|cx| {
             TextareaState::new(window, cx)
+                .protected_history(encoder.clone())
                 .placeholder(tr("body"))
                 .soft_wrap(true)
                 .default_value(note.body.clone())
@@ -887,6 +902,7 @@ impl Desktop {
         }
         let remarks = cx.new(|cx| {
             TextareaState::new(window, cx)
+                .protected_history(encoder.clone())
                 .soft_wrap(true)
                 .auto_grow(1, 6)
                 .placeholder(tr("remarks"))
@@ -936,6 +952,7 @@ impl Desktop {
             title,
             body,
             dirty_since: None,
+            _history: history,
             snapshot: None,
             pending: None,
             _events,

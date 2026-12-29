@@ -36,6 +36,49 @@ impl BlockHistory {
         Ok(history)
     }
 
+    /// GPUI owns the transaction order. Each entry owns ciphertext only.
+    /// A retained widget cannot recover the text once this document closes.
+    pub fn seal_edit(
+        &self,
+        old: &str,
+        new: &str,
+        tokens: &str,
+    ) -> Result<impl Fn(&mut String, &mut String, &mut String) -> bool + use<>> {
+        let SealedDraft {
+            session,
+            fields,
+            manifest_nonce,
+            manifest_tag,
+        } = SealedDraft::capture(
+            Some(&self.seed),
+            std::iter::once(old).filter(|s| !s.is_empty()),
+            std::iter::once(tokens).filter(|s| !s.is_empty()),
+            std::iter::once(new).filter(|s| !s.is_empty()),
+        )?;
+        let key = Arc::downgrade(&session);
+        Ok(
+            move |old: &mut String, new: &mut String, tokens: &mut String| {
+                let Some(session) = key.upgrade() else {
+                    return false;
+                };
+                let snapshot = SealedDraft {
+                    session,
+                    fields: fields.clone(),
+                    manifest_nonce,
+                    manifest_tag,
+                };
+                let mut note = Zeroizing::new(Note::default());
+                if snapshot.restore(&mut note, &|| false).is_err() {
+                    return false;
+                }
+                std::mem::swap(old, &mut note.entry.title);
+                std::mem::swap(new, &mut note.body);
+                std::mem::swap(tokens, &mut note.remarks);
+                true
+            },
+        )
+    }
+
     fn seal(&self, text: &str) -> Result<Block> {
         SealedDraft::capture(
             Some(&self.seed),
@@ -189,6 +232,22 @@ mod tests {
         assert!(doc.undo().is_err());
         assert!(!doc.redo()?);
         assert_eq!(&*doc.block(0)?, "b");
+        Ok(())
+    }
+
+    #[test]
+    fn retained_reader_loses_access_after_close() -> Result<()> {
+        let history = BlockHistory::new([])?;
+        let read = history.seal_edit("旧", "新", "附件")?;
+        let (mut a, mut b, mut c) = (String::new(), String::new(), String::new());
+        assert!(read(&mut a, &mut b, &mut c));
+        assert_eq!((a.as_str(), b.as_str(), c.as_str()), ("旧", "新", "附件"));
+        drop(history);
+        a.clear();
+        b.clear();
+        c.clear();
+        assert!(!read(&mut a, &mut b, &mut c));
+        assert!(a.is_empty() && b.is_empty() && c.is_empty());
         Ok(())
     }
 
