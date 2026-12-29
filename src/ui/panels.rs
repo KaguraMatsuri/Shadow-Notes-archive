@@ -303,6 +303,9 @@ impl Desktop {
                     panel
                         .when(self.system_enabled, |v| v.child(self.system_button(cx)))
                         .child(self.field("password", &self.fields.password, true, cx))
+                        .when(!self.system_enabled && !self.folder_touch, |v| {
+                            self.system_option(v, cx)
+                        })
                         .child(self.confirm("unlock", cx))
                 } else {
                     panel.child(self.password_form(cx))
@@ -763,6 +766,22 @@ impl Desktop {
         list
     }
 
+    fn system_option(&self, panel: Div, cx: &Context<Self>) -> Div {
+        panel
+            .child(
+                Checkbox::new("system-enable")
+                    .label(tr("system_enable"))
+                    .checked(self.system_enabled)
+                    .disabled(
+                        self.busy
+                            || (!self.system_enabled && !self.recovery.device.supports_bound()),
+                    )
+                    .on_change(cx.listener(|this, checked, window, cx| {
+                        this.toggle_system(*checked, window, cx)
+                    })),
+            )
+            .child(hint(tr("system_hint"), cx))
+    }
     fn system_button(&self, cx: &Context<Self>) -> Button {
         Button::new("system-open")
             .label(tr("system_open"))
@@ -808,22 +827,7 @@ impl Desktop {
             )
             .when(
                 protected && !self.folder_touch && self.system_item(&self.page).is_some(),
-                |v| {
-                    v.child(
-                        Checkbox::new("system-enable")
-                            .label(tr("system_enable"))
-                            .checked(self.system_enabled)
-                            .disabled(
-                                self.busy
-                                    || (!self.system_enabled
-                                        && !self.recovery.device.supports_bound()),
-                            )
-                            .on_change(cx.listener(|this, checked, window, cx| {
-                                this.toggle_system(*checked, window, cx)
-                            })),
-                    )
-                    .child(hint(tr("system_hint"), cx))
-                },
+                |v| self.system_option(v, cx),
             )
             .child(self.new_password("new_password", cx))
             .child(hint(tr("password_no_recovery"), cx))

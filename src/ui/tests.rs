@@ -2421,3 +2421,41 @@ fn drag_folder_sidebar(cx: &mut TestAppContext) {
         assert_eq!(nodes[1].parent.is_some(), offset == 0.);
     }
 }
+
+#[gpui_kit::test]
+fn folder_unlock_enrollment(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    let vault = cx.update(|cx| view.read(cx).vault.clone());
+    vault
+        .change_folder(shadow_notes::TagChange::Create {
+            name: "Diary".into(),
+            parent: None,
+        })
+        .unwrap();
+    let id = vault.folders().unwrap()[0].id.clone();
+    vault
+        .protect_folder(&id, None, Some("private"), Tier::Low)
+        .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.refresh(cx);
+            v.recovery.device = shadow_notes::DeviceSecurity::Compatible;
+            v.go(Page::UnlockFolder(id.clone()), window, cx);
+            v.fields
+                .password
+                .update(cx, |f, cx| f.set_value("incorrect", window, cx));
+        });
+        window.render_frame(cx);
+        assert!(window.find("system-enable").visible());
+        window.click("system-enable", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let v = view.read(cx);
+        assert!(v.failure.is_some() && !v.system_enabled);
+        assert_ne!(v.failure, Some(i18n::tr("password_required")));
+    });
+    assert!(vault.folders().unwrap()[0].locked);
+    assert!(!vault.system_enabled(&shadow_notes::SystemItem::Folder(id)));
+}

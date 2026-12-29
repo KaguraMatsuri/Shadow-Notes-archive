@@ -736,7 +736,12 @@ impl Desktop {
         let Some(item) = self.system_item(&self.page) else {
             return;
         };
-        let password = Zeroizing::new(self.fields.old.read(cx).value().to_string());
+        let field = if matches!(self.page, Page::UnlockFolder(_)) {
+            self.fields.password.clone()
+        } else {
+            self.fields.old.clone()
+        };
+        let password = Zeroizing::new(field.read(cx).value().to_string());
         if password.is_empty() {
             self.problem("password_required", cx);
             return;
@@ -748,9 +753,7 @@ impl Desktop {
             move |v| v.set_system_unlock(&item, &password, enabled),
             move |this, (), window, cx| {
                 this.system_enabled = enabled;
-                this.fields
-                    .old
-                    .update(cx, |field, cx| field.set_value("", window, cx));
+                field.update(cx, |field, cx| field.set_value("", window, cx));
             },
         );
     }
