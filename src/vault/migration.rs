@@ -162,6 +162,7 @@ impl RecoverySetup {
             version: 3,
             id,
             revision: 1,
+            authorization_epoch: None,
             folder_locks: !next.locks.is_empty(),
             recovery: None,
             master: Master::new(
@@ -210,9 +211,11 @@ impl RecoverySetup {
             }
             #[cfg(unix)]
             File::open(&target.dir)?.sync_all()?;
-            target
-                .location()
-                .publish(&target.dir.join(store::head(true)), &bytes)
+            checkpoint::publish(target, &checked.header, &bytes, || {
+                target
+                    .location()
+                    .publish(&target.dir.join(store::head(true)), &bytes)
+            })
         })();
         if let Err(err) = publish {
             for path in installed {

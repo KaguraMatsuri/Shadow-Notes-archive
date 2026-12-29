@@ -882,6 +882,7 @@ pub(super) mod tests {
         assert!(restore("wrong").is_err());
         assert!(!other.exists());
         assert_eq!(restore("pass")?, 0);
+        assert_eq!(other.active_head()?, fs::read(backup.join("current"))?);
         assert!(other.list()?.is_empty());
         other.unlock_folder(&folder, "folder")?;
         assert!(other.read(&id, None).is_err());

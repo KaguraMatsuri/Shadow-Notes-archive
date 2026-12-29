@@ -58,7 +58,11 @@ impl SystemItem {
         ensure!(envelope.protected(), "invalid_target");
         let digest = store::digest(&serde_json::to_vec(envelope)?);
         let name = store::digest(
-            format!("shadow/system/1/{}/{scope}/{digest}", room.header.id).as_bytes(),
+            format!(
+                "shadow/system/1/{}/{scope}/{digest}",
+                room.header.authorization_scope()
+            )
+            .as_bytes(),
         );
         Ok(Access {
             parent,
@@ -185,6 +189,87 @@ mod tests {
             self.0.unlock("master")?;
             self.1.open(handle)
         }
+    }
+
+    #[test]
+    fn password_rotation_revokes_unopened_nested_items_and_permits_reenrollment() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let device = Fixture(crypto::new_key());
+        let recovery = crypto::new_key();
+        let v = Vault::open(tmp.path())?;
+        v.initialize(
+            "master",
+            Tier::Low,
+            3,
+            None,
+            Some((Binding::new(&recovery)?, &device)),
+        )?;
+        v.change_folder(TagChange::Create {
+            name: "parent".into(),
+            parent: None,
+        })?;
+        let parent = v.folders()?[0].id.clone();
+        v.change_folder(TagChange::Create {
+            name: "child".into(),
+            parent: Some(parent.clone()),
+        })?;
+        let child = v
+            .folders()?
+            .into_iter()
+            .find(|f| f.name == "child")
+            .unwrap()
+            .id;
+        let mut n = Note::default();
+        n.entry.folder_id = Some(child.clone());
+        n.body = "sample".into();
+        let id = v.save(&n)?.entry.id;
+        let path = tmp.path().join("attachment");
+        fs::write(&path, b"payload")?;
+        let file = v.add_attachment(&id, &path, Some("secret"), Tier::Low)?;
+        v.protect(&id, None, None, Some("private"), Tier::Low)?;
+        v.protect_folder(&child, None, Some("inside"), Tier::Low)?;
+        v.protect_folder(&parent, None, Some("outside"), Tier::Low)?;
+        let folder = SystemItem::Folder(child.clone());
+        let note = SystemItem::Note(id.clone());
+        let attachment = SystemItem::Attachment(id.clone(), file.id.clone());
+        v.unlock_folder(&parent, "outside")?;
+        v.configure_system(&folder, "inside", true, &device)?;
+        v.unlock_folder(&child, "inside")?;
+        v.configure_system(&note, "private", true, &device)?;
+        v.read(&id, Some("private"))?;
+        v.configure_system(&attachment, "secret", true, &device)?;
+        assert!(
+            [&folder, &note, &attachment]
+                .into_iter()
+                .all(|i| v.system_enabled(i))
+        );
+        v.leave_folders(None)?;
+        assert!(v.change_password("wrong!", "changed", Tier::Low).is_err());
+        v.unlock_folder(&parent, "outside")?;
+        assert!(v.system_enabled(&folder));
+        v.leave_folders(None)?;
+        v.change_password("master", "changed", Tier::Low)?;
+        drop(v);
+        let v = Vault::open(tmp.path())?;
+        let head = fs::read(v.head_path()?)?;
+        let room = v.password_room(&head, "changed", &device, &device)?;
+        v.activate_room(&mut *v.state()?, room, head, true)?;
+        v.unlock_folder(&parent, "outside")?;
+        assert!(!v.system_enabled(&folder));
+        assert!(v.with_system(&folder, &device, |_, _| Ok(())).is_err());
+        v.unlock_folder(&child, "inside")?;
+        assert!(!v.system_enabled(&note));
+        assert!(v.read_system_on(&id, &device).is_err());
+        v.configure_system(&note, "private", true, &device)?;
+        assert_eq!(v.read_system_on(&id, &device)?.body, "sample");
+        assert!(!v.system_enabled(&attachment));
+        assert!(v.media_on(&id, &file.id, &device).is_err());
+        v.configure_system(&attachment, "secret", true, &device)?;
+        assert_eq!(
+            v.media_on(&id, &file.id, &device)?.read(0..7)?.as_slice(),
+            b"payload"
+        );
+        Ok(())
     }
 
     #[test]

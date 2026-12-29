@@ -187,7 +187,7 @@ impl Vault {
                 index,
                 key: Envelope::new(&parent, &note_context(id), note_password, tier, &key)?,
             };
-            let sealed = padding::seal(
+            let sealed = padding::seal_export_access(
                 &parent,
                 &format!("shadow/3/export/{}", hex::encode(params)),
                 &access,

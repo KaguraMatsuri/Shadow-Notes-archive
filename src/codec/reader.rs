@@ -96,7 +96,7 @@ impl Reader {
             .checked_add(last.stored as u64)
             .context("invalid_data")?;
         ensure!(
-            file.metadata()?.len() == padding::padded(len)?,
+            padding::matches_size(len, file.metadata()?.len())?,
             "invalid_data"
         );
         Ok(Some(file))

@@ -182,32 +182,31 @@ impl Vault {
         self.location().check_known_head(bytes)?;
         let id = store::digest(bytes.get(..bound::PREFIX).context("invalid_data")?);
         let local = Local::new(&self.dir, &id);
-        if !self.dir.join(&local.outer).try_exists()? {
-            let mut room = Binding::unlock(&self.dir, presence, bytes, password)?;
-            room.sealed.password_login = true;
-            let _ = local.migrate(&room);
-            return Ok(room);
-        }
-        let (key, record) = match device::release_record(&self.dir, silent, &local.outer) {
-            Ok(key) => key,
-            Err(err) if err.to_string() == "system_cancelled" => return Err(err),
-            Err(_) => {
-                // Only an explicit password attempt may use the original device
-                // binding. Never recreate the optional user-presence record.
-                let mut room = Binding::unlock(&self.dir, presence, bytes, password)?;
-                let binding = room.binding.as_ref().context("invalid_data")?;
-                if self.dir.join(&local.outer).symlink_metadata()?.is_file() {
-                    // A read-only device must still be able to open its notes.
-                    room.sealed.device = self.write_silent(&local, binding, silent).ok();
-                }
-                room.sealed.password_login = true;
-                let _ = local.migrate(&room);
-                return Ok(room);
+        let outer = self.dir.join(&local.outer);
+        let exists = outer.try_exists()?;
+        let record = if exists {
+            match device::release_record(&self.dir, silent, &local.outer) {
+                Ok(pair) => Some(pair),
+                Err(err) if err.to_string() == "system_cancelled" => return Err(err),
+                Err(_) => None,
             }
+        } else {
+            None
         };
-        let (head, binding) = Binding::decode_head(bytes, key)?;
-        let mut room = Room::from_head(head, Unlock::Password(password), Some(binding))?;
-        room.sealed.device = Some(record);
+        let mut room = if let Some((key, record)) = record {
+            let (head, binding) = Binding::decode_head(bytes, key)?;
+            let mut room = Room::from_head(head, Unlock::Password(password), Some(binding))?;
+            room.sealed.device = Some(record);
+            room
+        } else {
+            Binding::unlock(&self.dir, presence, bytes, password)?
+        };
+        checkpoint::verify(self, &room.header, bytes)?;
+        if exists && room.sealed.device.is_none() && outer.symlink_metadata()?.is_file() {
+            // Only repair after both password and persisted revision checks pass.
+            let binding = room.binding.as_ref().context("invalid_data")?;
+            room.sealed.device = self.write_silent(&local, binding, silent).ok();
+        }
         room.sealed.password_login = true;
         let _ = local.migrate(&room);
         Ok(room)

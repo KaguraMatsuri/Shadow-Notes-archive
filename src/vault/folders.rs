@@ -320,7 +320,10 @@ impl Vault {
     ) -> Result<(PathBuf, String)> {
         let lock = catalog.locks.get(id).context("not_found")?;
         let digest = store::digest(&serde_json::to_vec(&lock.envelope)?);
-        let name = format!("shadow/touch/1/{}/{id}/{digest}", room.header.id);
+        let name = format!(
+            "shadow/touch/1/{}/{id}/{digest}",
+            room.header.authorization_scope()
+        );
         Ok((self.dir.join(store::digest(name.as_bytes())), name))
     }
 
@@ -505,6 +508,35 @@ mod tests {
         assert_eq!(v.folders()?[2].id, a);
         Ok(())
     }
+    #[test]
+    fn changing_app_password_revokes_nested_touch_record() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let v = Vault::open(dir.path())?;
+        v.create("master", Tier::Low)?;
+        let outer = folder(&v, "private", None)?;
+        let inner = folder(&v, "nested", Some(&outer))?;
+        v.protect_folder(&inner, None, Some("inside"), Tier::Low)?;
+        v.protect_folder(&outer, None, Some("outside"), Tier::Low)?;
+        v.unlock_folder(&outer, "outside")?;
+        let device = crypto::new_key();
+        v.configure_touch(&inner, "inside", true, |key| {
+            crypto::seal(&device, "fixture", key.as_slice())
+        })?;
+        assert!(v.folder_touch_enabled(&inner));
+        v.leave_folders(None)?;
+        v.change_password("master", "another", Tier::Low)?;
+        v.lock()?;
+        v.unlock("another")?;
+        v.unlock_folder(&outer, "outside")?;
+        assert!(!v.folder_touch_enabled(&inner));
+        assert!(
+            v.open_touch(&inner, |_| panic!("revoked authorization prompted"))
+                .is_err()
+        );
+        v.unlock_folder(&inner, "inside")?;
+        Ok(())
+    }
+
     #[test]
     fn touch_requires_password_and_live_session() -> Result<()> {
         let local = tempfile::tempdir()?;
