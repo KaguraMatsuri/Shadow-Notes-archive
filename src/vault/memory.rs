@@ -3,6 +3,7 @@ use super::*;
 use serde::de::DeserializeOwned;
 
 pub(super) struct SealedCache {
+    pub(super) app: Option<Arc<app_unlock::Session>>,
     key: Option<LockedKey>,
     // Already authenticated hardware handle, never an unwrapped key.
     pub(super) device: Option<Vec<u8>>,
@@ -14,6 +15,7 @@ impl SealedCache {
         let key = LockedKey::from(crypto::new_key());
         Self {
             key: key.wired().then_some(key),
+            app: None,
             entries: HashMap::new(),
             device: None,
         }

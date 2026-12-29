@@ -2627,9 +2627,12 @@ fn app_system_switch_and_password_fallback(cx: &mut TestAppContext) {
     let added = files();
     let paths = added.difference(&before).collect::<Vec<_>>();
     assert_eq!(paths.len(), 1);
-    // Force a failure before the interactive key can be opened.
-    std::fs::write(paths[0], b"missing handle").unwrap();
+    assert_eq!(std::fs::metadata(paths[0]).unwrap().len(), 28);
     vault.lock().unwrap();
+    drop(vault);
+    let vault = Arc::new(Vault::open(dir.path()).unwrap());
+    assert!(!vault.app_unlock_enabled());
+    assert_eq!(vault.unlock_app_system().unwrap_err().to_string(), "locked");
     cx.update(init_ui);
     let mut desktop = None;
     let handle = cx.open_window(size(px(900.), px(580.)), |window, cx| {
@@ -2642,7 +2645,7 @@ fn app_system_switch_and_password_fallback(cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let v = view.read(cx);
-        assert!(v.failure.is_some() && !v.busy && !v.unlocked);
+        assert!(v.failure.is_none() && !v.busy && !v.unlocked && !v.system_pending);
         assert!(
             v.fields
                 .password
@@ -2650,14 +2653,15 @@ fn app_system_switch_and_password_fallback(cx: &mut TestAppContext) {
                 .focus_handle(cx)
                 .is_focused(window)
         );
-        assert!(window.find("app-system-open").visible());
+        assert!(window.try_find("app-system-open").is_none());
+        assert!(window.try_find("quick").is_none());
         window.input("fixture", cx);
         window.click("unlock", cx);
     })
     .unwrap();
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
-        assert!(view.read(cx).unlocked);
+        assert!(view.read(cx).unlocked && view.read(cx).app_system);
         window.click("settings", cx);
         assert!(window.find("app-system-enable").visible());
         window.click("app-system-enable", cx);

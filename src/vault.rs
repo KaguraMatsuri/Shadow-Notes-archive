@@ -868,6 +868,7 @@ enum Unlock<'a> {
 enum State {
     #[default]
     Cold,
+    AppLocked(Arc<app_unlock::Session>),
     Active(Box<Room>),
     Paused(Box<SealedPause>),
     Migrating(Box<migration::Migration>),
@@ -1093,7 +1094,12 @@ impl Vault {
     pub fn lock(&self) -> Result<()> {
         let mut guard = self.state()?;
         *guard = if guard.room()?.v2() {
-            State::Cold
+            guard
+                .room()?
+                .sealed
+                .app
+                .take()
+                .map_or(State::Cold, State::AppLocked)
         } else {
             State::Locked(auth::Ticket::new(&guard.room()?.root)?)
         };

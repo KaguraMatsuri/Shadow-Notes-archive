@@ -200,6 +200,10 @@ impl Desktop {
         self.folder = Folder::All;
         self.go(Page::Library, window, cx);
         self.refresh(cx);
+        self.prepare_system_session(window, cx);
+    }
+
+    fn prepare_system_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.app_system = self.vault.app_unlock_enabled();
         if !self.app_system && matches!(self.vault.is_bound(), Ok(true)) {
             self.work(
@@ -444,7 +448,9 @@ impl Desktop {
                             }
                             this.preview = preview;
                             this.refresh(cx);
-                            this.flush(cx);
+                            if this.flush(cx) {
+                                this.prepare_system_session(window, cx);
+                            }
                         },
                     );
                     return;

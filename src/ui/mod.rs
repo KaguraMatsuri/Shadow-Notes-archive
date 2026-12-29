@@ -293,7 +293,7 @@ impl Desktop {
             }
         })
         .detach();
-        let mut this = Self {
+        let this = Self {
             palette: None,
             paste_focus: None,
             task_target: None,
@@ -303,7 +303,7 @@ impl Desktop {
             selected: Default::default(),
             exists: vault.exists(),
             quick: false,
-            app_system: vault.app_unlock_enabled(),
+            app_system: false,
             vault,
             #[cfg(target_os = "macos")]
             _titlebar: titlebar::Monitor::install(),
@@ -353,13 +353,9 @@ impl Desktop {
             _search_listener: search_listener,
         };
         this.refresh_menu(cx);
-        if this.app_system {
-            this.prompt_app(window, cx);
-        } else {
-            this.fields
-                .password
-                .update(cx, |field, cx| field.focus(window, cx));
-        }
+        this.fields
+            .password
+            .update(cx, |field, cx| field.focus(window, cx));
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |this, cx| this.prepare_exit(cx))
