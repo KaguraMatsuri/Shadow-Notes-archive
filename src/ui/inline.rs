@@ -72,7 +72,7 @@ impl Desktop {
         let weak = cx.weak_entity();
         let click = weak.clone();
         let note = draft.note.entry.id.clone();
-        let editable = !draft.note.entry.trashed && !draft.note.entry.read_only;
+        let editable = !self.busy && !draft.note.entry.trashed && !draft.note.entry.read_only;
         let thumbnails = self.media.thumbnails.clone();
         Textarea::new(&draft.body)
             .on_paste(move |item, window, cx| {
@@ -163,11 +163,13 @@ impl Desktop {
         self.loading = None;
         self.paste_focus = window.focused(cx);
         self.focus.focus(window, cx);
-        self.work(
+        self.attachment_work(
             window,
             cx,
-            "error_attachment",
-            move |v| v.paste_files(&note, at, files).map(Zeroizing::new),
+            move |v, task| {
+                v.paste_files_tracked(&note, at, files, task)
+                    .map(Zeroizing::new)
+            },
             move |this, mut saved, window, cx| {
                 let Some(draft) = this.draft.as_mut() else {
                     return;

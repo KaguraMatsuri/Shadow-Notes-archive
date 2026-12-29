@@ -497,7 +497,7 @@ impl Room {
         Ok(())
     }
     fn save_loaded(&mut self, vault: &Vault, row: Row, loaded: Loaded) -> Result<Note> {
-        self.save_with(vault, row, loaded, vec![])
+        self.save_with(vault, row, loaded, vec![], None)
     }
     fn store_note(
         &self,
@@ -527,12 +527,28 @@ impl Room {
         mut row: Row,
         loaded: Loaded,
         inputs: Vec<codec::Input<'_>>,
+        transfer: Option<&store::AttachmentTransfer>,
     ) -> Result<Note> {
         let id = row.entry.id.clone();
         row.entry.updated = chrono::Utc::now().timestamp();
         row.entry.protected = row.key.protected();
         row.entry.preview.clear();
         self.store_note(vault, &mut row, &loaded, inputs)?;
+        if let Some(task) = transfer
+            && let Err(err) = task.publish()
+        {
+            // Only remove new immutable objects belonging to this aborted edit.
+            let old = self.catalog.objects();
+            for hash in std::iter::once(&row.body)
+                .chain(row.files.iter())
+                .filter(|h| !old.contains(*h))
+            {
+                if let Ok(path) = store::object_path(&vault.storage_path(), hash, self.v2()) {
+                    let _ = fs::remove_file(path);
+                }
+            }
+            return Err(err);
+        }
         let note = loaded.note(&row);
         let mut catalog = self.catalog.clone();
         catalog.rows.insert(id.clone(), row);
@@ -1495,6 +1511,22 @@ impl Vault {
         password: Option<&str>,
         tier: Tier,
     ) -> Result<Attachment> {
+        self.add_attachment_tracked(
+            id,
+            path,
+            password,
+            tier,
+            &store::AttachmentTransfer::default(),
+        )
+    }
+    pub fn add_attachment_tracked(
+        &self,
+        id: &str,
+        path: &Path,
+        password: Option<&str>,
+        tier: Tier,
+        transfer: &store::AttachmentTransfer,
+    ) -> Result<Attachment> {
         let mut guard = self.state()?;
         let room = guard.room()?;
         let row = room.catalog.rows.get(id).context("not_found")?;
@@ -1516,7 +1548,7 @@ impl Vault {
             NewFile {
                 name,
                 mime: None,
-                input: file,
+                input: transfer.track(file, meta.len()),
                 size: meta.len(),
                 password,
                 tier,
@@ -1524,7 +1556,13 @@ impl Vault {
         )?;
         let info = part.info.clone();
         loaded.text.files.push(part);
-        room.save_with(self, room.catalog.rows[id].clone(), loaded, inputs)?;
+        room.save_with(
+            self,
+            room.catalog.rows[id].clone(),
+            loaded,
+            inputs,
+            Some(transfer),
+        )?;
         Ok(info)
     }
     pub fn export_attachment(
@@ -1534,9 +1572,31 @@ impl Vault {
         password: Option<&str>,
         dest: &Path,
     ) -> Result<()> {
+        self.export_attachment_tracked(
+            id,
+            attachment,
+            password,
+            dest,
+            &store::AttachmentTransfer::default(),
+        )
+    }
+    pub fn export_attachment_tracked(
+        &self,
+        id: &str,
+        attachment: &str,
+        password: Option<&str>,
+        dest: &Path,
+        transfer: &store::AttachmentTransfer,
+    ) -> Result<()> {
         let mut guard = self.state()?;
         let room = guard.room()?;
         let loaded = room.cache.get(id).context("locked")?;
+        let part = loaded
+            .text
+            .files
+            .iter()
+            .find(|p| p.info.id == attachment)
+            .context("not_found")?;
         let parent = dest.parent().context("invalid_target")?.canonicalize()?;
         ensure!(
             !parent.starts_with(self.storage_path()) && !parent.starts_with(&self.dir),
@@ -1545,31 +1605,33 @@ impl Vault {
         if room.v2() {
             let row = room.catalog.rows.get(id).context("not_found")?.clone();
             let key = loaded.key.clone();
+            let size = part.info.size;
             let session = room.cancelled.clone();
             drop(guard);
             ensure!(!dest.try_exists()?, "already_exists");
             let mut out =
                 tempfile::NamedTempFile::new_in(dest.parent().context("invalid_target")?)?;
-            let stopped = || session.load(Ordering::Acquire);
-            codec::Reader::open(&self.storage_path(), &row, &key)?
-                .attachment(&key, attachment, password, None, &mut out, &stopped)?;
+            let stopped = || session.load(Ordering::Acquire) || transfer.cancelled();
+            codec::Reader::open(&self.storage_path(), &row, &key)?.attachment(
+                &key,
+                attachment,
+                password,
+                None,
+                &mut transfer.track(&mut out, size),
+                &stopped,
+            )?;
             out.as_file().sync_all()?;
             let _guard = self.state()?;
             ensure!(!stopped(), "locked");
+            transfer.publish()?;
             out.persist_noclobber(dest)?;
             return Ok(());
         }
-        let part = loaded
-            .text
-            .files
-            .iter()
-            .find(|p| p.info.id == attachment)
-            .context("not_found")?;
         let context = file_context(part.owner(id), attachment);
         let key = part.key.unlock(&loaded.key, &context, password)?;
         let source = store::path(&self.storage_path(), &part.object)?;
         ensure!(source.symlink_metadata()?.is_file(), "invalid_data");
-        store::export_attachment(&source, dest, part.info.size, &key, &context)
+        store::export_attachment(&source, dest, part.info.size, &key, &context, transfer)
     }
     pub fn remove_attachment(&self, id: &str, attachment: &str) -> Result<()> {
         let mut guard = self.state()?;

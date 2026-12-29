@@ -209,6 +209,7 @@ struct Desktop {
     trash_plan: Option<shadow_notes::TrashPlan>,
     copy_permit: Option<shadow_notes::CopyPermit>,
     busy: bool,
+    attachment_job: Option<Arc<shadow_notes::AttachmentTransfer>>,
     moving_storage: bool,
     folder_touch: bool,
     #[cfg(target_os = "macos")]
@@ -293,6 +294,7 @@ impl Desktop {
             trash_plan: None,
             copy_permit: None,
             busy: false,
+            attachment_job: None,
             moving_storage: false,
             folder_touch: false,
             #[cfg(target_os = "macos")]
@@ -608,6 +610,48 @@ impl Desktop {
         self.go(page, window, cx);
     }
 
+    fn attachment_work<T: Send + 'static>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        job: impl FnOnce(Arc<Vault>, &shadow_notes::AttachmentTransfer) -> Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.busy {
+            return;
+        }
+        let progress = Arc::new(shadow_notes::AttachmentTransfer::default());
+        self.attachment_job = Some(progress.clone());
+        let weak_task = Arc::downgrade(&progress);
+        cx.spawn(async move |weak, cx| {
+            let mut previous = None;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let Some(task) = weak_task.upgrade() else {
+                    break;
+                };
+                let (done, total) = task.progress();
+                let state = (done, total, task.cancellable());
+                if total >= 1024 * 1024 && previous != Some(state) {
+                    previous = Some(state);
+                    if weak.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+        self.work(
+            window,
+            cx,
+            "error_attachment",
+            move |vault| job(vault, &progress),
+            done,
+        );
+    }
+
     /// Expensive operations own their inputs and run outside the GPUI event loop.
     /// Busy state serializes credential changes, import and file operations.
     fn work<T: Send + 'static>(
@@ -632,11 +676,16 @@ impl Desktop {
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 this.moving_storage = false;
+                let cancelled = this
+                    .attachment_job
+                    .take()
+                    .is_some_and(|job| job.cancelled());
                 if let Some(focus) = this.paste_focus.take() {
                     focus.focus(window, cx);
                 }
                 match outcome {
                     Ok(value) => done(this, value, window, cx),
+                    Err(_) if cancelled => (),
                     Err(error) => {
                         if matches!(this.page, Page::Migration(_))
                             && !matches!(
@@ -787,6 +836,38 @@ impl Render for Desktop {
                     .h(px(32.))
                     .child(self.menu.clone()),
             );
+        }
+        if let Some(job) = &self.attachment_job {
+            let (done, total) = job.progress();
+            if total >= 1024 * 1024 {
+                frame = frame.child(
+                    h_flex()
+                        .w_full()
+                        .flex_shrink_0()
+                        .px_3()
+                        .gap_2()
+                        .child(
+                            div().flex_1().child(
+                                gpui_component::progress::Progress::new("attachment-progress")
+                                    .accessibility_label(tr("attachments"))
+                                    .value(100. * done as f32 / total as f32),
+                            ),
+                        )
+                        .child(
+                            Button::new("cancel-attachment")
+                                .small()
+                                .ghost()
+                                .label(tr("cancel"))
+                                .disabled(!job.cancellable())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(job) = &this.attachment_job {
+                                        job.cancel();
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                );
+            }
         }
         if self.page == Page::Library {
             self.load_thumbnails(window, cx);

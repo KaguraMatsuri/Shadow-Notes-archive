@@ -493,20 +493,30 @@ mod tests {
             folders: vec![cloud.path().to_owned()],
             webdav: None,
         })?;
-        let until = Instant::now() + Duration::from_secs(15);
-        while !v
-            .backup_status()
-            .iter()
-            .any(|b| b.state == backup::BackupState::Saved)
-        {
-            ensure!(Instant::now() < until, "backup_failed");
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let wait_for_backup = || -> Result<()> {
+            let until = Instant::now() + Duration::from_secs(15);
+            loop {
+                match v.backup_status()[0].state {
+                    backup::BackupState::Saved => return Ok(()),
+                    backup::BackupState::Failed => anyhow::bail!("backup_failed"),
+                    _ => ensure!(Instant::now() < until, "backup_failed"),
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for_backup()?;
         let binding_id = v.state()?.room()?.binding.as_ref().unwrap().id();
         let backup = cloud.path().join(store::digest(&recovery[..]));
         assert!(!cloud.path().join("shadow-notes-v2").exists());
         assert!(!backup.join(binding_id).exists());
-        assert!(backup.join(&before.files[0]).exists());
+        let replica = backup.join(&before.files[0]);
+        assert_eq!(fs::read(&replica)?, ciphertext);
+        let mut damage = ciphertext.clone();
+        damage[store::CHUNK] ^= 1;
+        fs::write(&replica, &damage)?;
+        v.retry_backup()?;
+        wait_for_backup()?;
+        assert_eq!(fs::read(&replica)?, ciphertext);
         v.lock()?;
         let other = Vault::open(tmp.path().join("recovered"))?;
         let second = Fixture(crypto::new_key());

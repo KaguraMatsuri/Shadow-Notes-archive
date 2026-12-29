@@ -41,6 +41,15 @@ impl Vault {
     /// One publication for the text and all resources. The editor supplies
     /// a byte range in the last flushed body, never a path embedded in text.
     pub fn paste_files(&self, note: &Note, at: PasteAt, files: Vec<PasteFile>) -> Result<Note> {
+        self.paste_files_tracked(note, at, files, &store::AttachmentTransfer::default())
+    }
+    pub fn paste_files_tracked(
+        &self,
+        note: &Note,
+        at: PasteAt,
+        files: Vec<PasteFile>,
+        transfer: &store::AttachmentTransfer,
+    ) -> Result<Note> {
         ensure!(!files.is_empty(), "invalid_data");
         let mut guard = self.state()?;
         let room = guard.room()?;
@@ -117,7 +126,7 @@ impl Vault {
                 NewFile {
                     name: &name,
                     mime: None,
-                    input,
+                    input: transfer.track(input, size),
                     size,
                     password: None,
                     tier: Tier::Medium,
@@ -127,7 +136,7 @@ impl Vault {
             loaded.text.files.push(part);
         }
         loaded.text.body.replace_range(range, &inserted);
-        room.save_with(self, row, loaded, inputs)
+        room.save_with(self, row, loaded, inputs, Some(transfer))
     }
 }
 
@@ -188,6 +197,48 @@ impl Media {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tracked_attachments_publish_only_on_completion() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let vault = Vault::open(tmp.path().join("vault"))?;
+        vault.create("fixture", Tier::Low)?;
+        let note = vault.save(&Note::default())?;
+        let id = &note.entry.id;
+        let data = vec![63; store::CHUNK + 7];
+        let src = tmp.path().join("source");
+        let dest = tmp.path().join("export");
+        fs::write(&src, &data)?;
+        let files = || vec![PasteFile::Path(src.clone()), PasteFile::Path(src.clone())];
+        let aborted = store::AttachmentTransfer::default();
+        assert!(aborted.cancel());
+        assert!(
+            vault
+                .paste_files_tracked(&note, PasteAt::End, files(), &aborted)
+                .is_err()
+        );
+        assert!(vault.read(id, None)?.attachments.is_empty());
+        let job = store::AttachmentTransfer::default();
+        let saved = vault.paste_files_tracked(&note, PasteAt::End, files(), &job)?;
+        let len = data.len() as u64;
+        assert_eq!(job.progress(), (2 * len, 2 * len));
+        assert!(!job.cancel());
+        let file = &saved.attachments[0].id;
+        let aborted = store::AttachmentTransfer::default();
+        assert!(aborted.cancel());
+        assert!(
+            vault
+                .export_attachment_tracked(id, file, None, &dest, &aborted)
+                .is_err()
+        );
+        assert!(!dest.exists());
+        let job = store::AttachmentTransfer::default();
+        vault.export_attachment_tracked(id, file, None, &dest, &job)?;
+        assert_eq!(job.progress(), (len, len));
+        assert!(!job.cancel());
+        assert_eq!(fs::read(dest)?, data);
+        Ok(())
+    }
+
     #[test]
     fn inline_batch_is_atomic_and_media_is_session_bound() -> Result<()> {
         let dir = tempfile::tempdir()?;

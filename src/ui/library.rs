@@ -1845,7 +1845,7 @@ impl Desktop {
                     .appearance(false)
                     .bordered(false)
                     .focus_bordered(false)
-                    .readonly(self.busy || entry.trashed || entry.read_only)
+                    .readonly(entry.trashed || entry.read_only)
                     .text_2xl()
                     .line_height(relative(1.25))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1860,7 +1860,7 @@ impl Desktop {
                     .bordered(false)
                     .text_size(px(14.))
                     .text_color(colors.muted_foreground)
-                    .readonly(self.busy || entry.trashed || entry.read_only),
+                    .readonly(entry.trashed || entry.read_only),
             ),
         );
         if !entry.tags.is_empty() {
@@ -1890,7 +1890,7 @@ impl Desktop {
                 .h(relative(1.))
                 .appearance(false)
                 .bordered(false)
-                .readonly(self.busy || entry.trashed || entry.read_only)
+                .readonly(entry.trashed || entry.read_only)
                 .when(a.mono, |body| {
                     body.font_family(colors.mono_font_family.clone())
                 })
@@ -1968,6 +1968,12 @@ impl Desktop {
                     ))
                 }),
         )
+        // Batch and paste move focus out of the editor. Block re-entry without
+        // toggling GPUI's readonly flag, which discards the entire undo stack.
+        .when(self.busy, |pane| {
+            pane.relative()
+                .child(div().absolute().inset_0().block_mouse_except_scroll())
+        })
         .into_any_element()
     }
 

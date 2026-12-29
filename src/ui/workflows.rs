@@ -551,16 +551,16 @@ impl Desktop {
                 let Some(password) = self.verified_password(true, cx) else {
                     return;
                 };
-                self.work(
+                self.attachment_work(
                     window,
                     cx,
-                    "error_attachment",
-                    move |v| {
-                        v.add_attachment(
+                    move |v, task| {
+                        v.add_attachment_tracked(
                             &id,
                             &path,
                             (!password.is_empty()).then_some(password.as_str()),
                             tier,
+                            task,
                         )
                     },
                     |this, _, window, cx| this.reload_note(Page::Attachments, window, cx),
@@ -1005,16 +1005,16 @@ impl Desktop {
                             return;
                         };
                         let password = this.fields.value(cx);
-                        this.work(
+                        this.attachment_work(
                             window,
                             cx,
-                            "error_attachment",
-                            move |v| {
-                                v.export_attachment(
+                            move |v, task| {
+                                v.export_attachment_tracked(
                                     &id,
                                     &file.id,
                                     file.protected.then_some(password.as_str()),
                                     &path,
+                                    task,
                                 )
                             },
                             |this, _, window, cx| {

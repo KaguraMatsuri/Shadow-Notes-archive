@@ -7,8 +7,9 @@ use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU8, AtomicU64, Ordering},
 };
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
@@ -18,6 +19,96 @@ pub(crate) fn head(v2: bool) -> &'static str {
     if v2 { "current" } else { HEAD }
 }
 pub(crate) const CHUNK: usize = 1024 * 1024;
+
+/// Per-operation progress. A cancellation and the final publication race for
+/// the same state so an accepted cancellation cannot later report success.
+#[derive(Default)]
+pub struct AttachmentTransfer {
+    state: AtomicU8,
+    total: AtomicU64,
+    completed: AtomicU64,
+}
+
+impl AttachmentTransfer {
+    const RUNNING: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const PUBLISHING: u8 = 2;
+
+    pub fn progress(&self) -> (u64, u64) {
+        (
+            self.completed.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+        )
+    }
+    pub fn cancellable(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::RUNNING
+    }
+    pub fn cancelled(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::CANCELLED
+    }
+    pub fn cancel(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::RUNNING,
+                Self::CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+    pub(crate) fn publish(&self) -> Result<()> {
+        ensure!(
+            self.state
+                .compare_exchange(
+                    Self::RUNNING,
+                    Self::PUBLISHING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire
+                )
+                .is_ok(),
+            "cancelled"
+        );
+        Ok(())
+    }
+    pub(crate) fn track<T>(&self, stream: T, size: u64) -> Tracked<'_, T> {
+        self.total.fetch_add(size, Ordering::Relaxed);
+        Tracked {
+            stream,
+            transfer: self,
+        }
+    }
+}
+pub(crate) struct Tracked<'a, T> {
+    stream: T,
+    transfer: &'a AttachmentTransfer,
+}
+impl<R: Read> Read for Tracked<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if !self.transfer.cancellable() {
+            return Err(io::Error::other("cancelled"));
+        }
+        let n = self.stream.read(buf)?;
+        self.transfer
+            .completed
+            .fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+impl<W: Write> Write for Tracked<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if !self.transfer.cancellable() {
+            return Err(io::Error::other("cancelled"));
+        }
+        let n = self.stream.write(buf)?;
+        self.transfer
+            .completed
+            .fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.flush()
+    }
+}
 
 pub(crate) fn private_directory(path: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
@@ -151,15 +242,17 @@ pub(crate) fn export_attachment(
     size: u64,
     key: &Key,
     context: &str,
+    transfer: &AttachmentTransfer,
 ) -> Result<()> {
     // Verify each authenticated chunk before exposing a user-selected export.
     let mut input = File::open(source)?;
     ensure!(!dest.try_exists()?, "already_exists");
     let mut out = NamedTempFile::new_in(dest.parent().ok_or_else(|| anyhow!("invalid_target"))?)?;
+    let mut writer = transfer.track(&mut out, size);
     let mut offset = 0;
     loop {
         let part = legacy_block(&mut input, size, offset, key, context)?;
-        out.write_all(&part)?;
+        writer.write_all(&part)?;
         offset += part.len() as u64;
         if offset == size {
             break;
@@ -167,6 +260,7 @@ pub(crate) fn export_attachment(
     }
     ensure!(input.read(&mut [0; 1])? == 0, "invalid_data");
     out.as_file().sync_all()?;
+    transfer.publish()?;
     out.persist_noclobber(dest)?;
     Ok(())
 }
@@ -174,6 +268,23 @@ pub(crate) fn export_attachment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_stops_io_and_prevents_publication() -> Result<()> {
+        let transfer = AttachmentTransfer::default();
+        let mut reader = transfer.track(&b"1234"[..], 4);
+        let mut writer = transfer.track(Vec::new(), 2);
+        let mut buf = [0; 2];
+        reader.read_exact(&mut buf)?;
+        writer.write_all(&buf)?;
+        assert_eq!(transfer.progress(), (4, 6));
+        assert!(transfer.cancel());
+        assert!(reader.read(&mut buf).is_err());
+        assert!(writer.write_all(&buf).is_err());
+        assert!(transfer.publish().is_err());
+        assert_eq!(transfer.progress(), (4, 6));
+        Ok(())
+    }
 
     #[test]
     fn attachment_boundaries_and_failed_exports_are_atomic() {
@@ -188,15 +299,29 @@ mod tests {
             let hash = write_attachment(root, &mut data.as_slice(), size, &key, ctx).unwrap();
             let file = path(root, &hash).unwrap();
             assert_eq!(file_digest(&file).unwrap(), hash);
-            export_attachment(&file, &out, size, &key, ctx).unwrap();
+            export_attachment(&file, &out, size, &key, ctx, &AttachmentTransfer::default())
+                .unwrap();
             assert_eq!(fs::read(&out).unwrap(), data);
             fs::remove_file(&out).unwrap();
-            assert!(export_attachment(&file, &out, size, &key, "wrong-id").is_err());
+            assert!(
+                export_attachment(
+                    &file,
+                    &out,
+                    size,
+                    &key,
+                    "wrong-id",
+                    &AttachmentTransfer::default()
+                )
+                .is_err()
+            );
             assert!(!out.exists());
             let mut cipher = fs::read(&file).unwrap();
             cipher.pop();
             fs::write(&file, &cipher).unwrap();
-            assert!(export_attachment(&file, &out, size, &key, ctx).is_err());
+            assert!(
+                export_attachment(&file, &out, size, &key, ctx, &AttachmentTransfer::default())
+                    .is_err()
+            );
             assert!(!out.exists());
             assert_eq!(root.read_dir().unwrap().count(), 1);
             fs::remove_file(&file).unwrap();

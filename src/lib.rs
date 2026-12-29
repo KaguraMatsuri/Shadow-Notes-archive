@@ -11,6 +11,7 @@ mod vault;
 pub use auth::device::folder_available;
 pub use backup::{BackupState, BackupStatus, Targets, WebDav, local_candidates};
 pub use crypto::Tier;
+pub use store::AttachmentTransfer;
 pub use vault::{
     Appearance, Attachment, CompatibilityWarning, CopyPermit, Entry, ExportedNote, ListPreferences,
     Media, MigrationPrompt, Note, NoteAction, NoteOrder, PasteAt, PasteFile, TagChange, TagInfo,

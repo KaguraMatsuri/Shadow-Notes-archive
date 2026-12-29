@@ -187,6 +187,18 @@ pub(in crate::vault) fn write_from(
         video: BTreeMap::new(),
         other: BTreeMap::new(),
     };
+    // A later file may fail or be cancelled after earlier detached blobs
+    // reached disk. Keep only the blobs created by this encoding attempt.
+    #[derive(Default)]
+    struct Unpublished(Vec<std::path::PathBuf>);
+    impl Drop for Unpublished {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    let mut staged = Unpublished::default();
     let mut inputs = inputs.into_iter().peekable();
     for part in &loaded.text.files {
         let info = &part.info;
@@ -209,7 +221,9 @@ pub(in crate::vault) fn write_from(
             if let Some(mut blob) = external {
                 let pad = padding::padded(blob.offset)? - blob.offset;
                 blob.emit(&padding::noise(pad as usize))?;
-                stream.object = Some(blob.publish(dir)?);
+                let object = blob.publish(dir)?;
+                staged.0.push(dir.join(&object));
+                stream.object = Some(object);
             }
             stream
         } else {
@@ -221,6 +235,7 @@ pub(in crate::vault) fn write_from(
     let index = encoder.directory(id, key, &main, 0)?;
     row.files = main.objects()?;
     row.body = encoder.publish(dir)?;
+    staged.0.clear();
     row.index = Some(index);
     Ok(())
 }

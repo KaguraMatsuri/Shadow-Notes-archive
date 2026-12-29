@@ -1229,6 +1229,37 @@ fn motion_virtual_search_and_batch_trash(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn inline_cancel_preserves_the_current_draft(cx: &mut TestAppContext) {
+    let (dir, handle, view) = motion_window(cx);
+    let path = dir.path().join("large.mp4");
+    std::fs::write(&path, vec![1; 1024 * 1024 + 8]).unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        let body = view.read(cx).draft.as_ref().unwrap().body.clone();
+        window.click(("input", body.entity_id()), cx);
+        window.input("原文", cx);
+        view.update(cx, |d, cx| {
+            d.paste_files(vec![shadow_notes::PasteFile::Path(path)], None, window, cx)
+        });
+        assert!(view.read(cx).attachment_job.as_ref().unwrap().cancel());
+        window.render_frame(cx);
+        window.input("late", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let d = view.read(cx);
+        assert!(!d.busy && d.failure.is_none() && d.attachment_job.is_none());
+        let draft = d.draft.as_ref().unwrap();
+        assert_eq!(draft.body.read(cx).value(), "原文");
+        let note = d.vault.read(&draft.note.entry.id, None).unwrap();
+        assert_eq!(note.body, "原文");
+        assert!(note.attachments.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn inline_paste_keeps_selection_history_and_files(cx: &mut TestAppContext) {
     use gpui_kit::{ClipboardEntry, ClipboardItem, ExternalPaths, SharedString};
     let (dir, handle, view) = motion_window(cx);
