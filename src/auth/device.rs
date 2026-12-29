@@ -46,7 +46,11 @@ pub(crate) trait Device: Sync {
     fn open(&self, handle: &[u8]) -> Result<Key>;
 }
 
-pub(crate) struct System;
+pub(crate) enum Hardware {
+    System,
+    Silent,
+}
+pub(crate) use Hardware::{Silent, System};
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -54,14 +58,21 @@ unsafe extern "C" {
     fn shadow_folder_protect(seed: *const u8, record: *mut u8, capacity: usize) -> usize;
     fn shadow_folder_release(record: *const u8, length: usize, seed: *mut u8) -> i32;
     fn shadow_device_capability() -> i32;
-    fn shadow_protect_seed(seed: *const u8, record: *mut u8, capacity: usize) -> usize;
-    fn shadow_release_seed(record: *const u8, length: usize, seed: *mut u8) -> i32;
-    fn shadow_mlkem1024_enroll(record: *mut u8, capacity: usize, secret: *mut u8) -> usize;
-    fn shadow_mlkem1024_open(record: *const u8, length: usize, secret: *mut u8) -> i32;
+    fn shadow_protect_seed(seed: *const u8, record: *mut u8, capacity: usize, silent: i32)
+    -> usize;
+    fn shadow_release_seed(record: *const u8, length: usize, seed: *mut u8, silent: i32) -> i32;
+    fn shadow_mlkem1024_enroll(
+        record: *mut u8,
+        capacity: usize,
+        secret: *mut u8,
+        silent: i32,
+    ) -> usize;
+    fn shadow_mlkem1024_open(record: *const u8, length: usize, secret: *mut u8, silent: i32)
+    -> i32;
 }
 
 #[cfg(target_os = "macos")]
-impl Device for System {
+impl Device for Hardware {
     fn security(&self) -> DeviceSecurity {
         // SAFETY: no arguments or callback; this only queries local capability.
         match unsafe { shadow_device_capability() } {
@@ -71,8 +82,11 @@ impl Device for System {
         }
     }
     fn enroll(&self) -> Result<(Vec<u8>, Key)> {
+        let silent = matches!(self, Self::Silent);
         match self.security() {
-            DeviceSecurity::Compatible => return compat::enroll(compat::protect_seed),
+            DeviceSecurity::Compatible => {
+                return compat::enroll(|seed| compat::protect_seed(seed, silent));
+            }
             DeviceSecurity::Unavailable => anyhow::bail!("unsupported"),
             DeviceSecurity::Native => (),
         }
@@ -81,7 +95,12 @@ impl Device for System {
         // SAFETY: synchronous bridge checks the record's capacity and writes
         // exactly 32 secret bytes on success. Neither pointer is retained.
         let n = unsafe {
-            shadow_mlkem1024_enroll(record.as_mut_ptr(), record.len(), secret.as_mut_ptr())
+            shadow_mlkem1024_enroll(
+                record.as_mut_ptr(),
+                record.len(),
+                secret.as_mut_ptr(),
+                silent.into(),
+            )
         };
         ensure!((1569..=record.len()).contains(&n), "authentication_failed");
         record.truncate(n);
@@ -90,18 +109,25 @@ impl Device for System {
     fn open(&self, record: &[u8]) -> Result<Key> {
         // Choose by the existing binding, even after an OS upgrade. Never
         // retry a failed native operation through the compatibility provider.
+        let silent = matches!(self, Self::Silent);
         let capability = self.security();
         ensure!(capability != DeviceSecurity::Unavailable, "unsupported");
         if record.len() == COMPAT_RECORD {
-            return compat::open(record, compat::release_seed);
+            return compat::open(record, |handle| compat::release_seed(handle, silent));
         }
         ensure!(capability == DeviceSecurity::Native, "unsupported");
         ensure!((1569..=MAX_HANDLE).contains(&record.len()), "invalid_data");
         let mut secret = Key::default();
         // SAFETY: immutable slice remains alive for this synchronous call;
         // the output buffer holds a full 256-bit shared secret.
-        let ok =
-            unsafe { shadow_mlkem1024_open(record.as_ptr(), record.len(), secret.as_mut_ptr()) };
+        let ok = unsafe {
+            shadow_mlkem1024_open(
+                record.as_ptr(),
+                record.len(),
+                secret.as_mut_ptr(),
+                silent.into(),
+            )
+        };
         ensure!(ok != -1, "system_cancelled");
         ensure!(ok == 1, "authentication_failed");
         Ok(secret)
@@ -109,7 +135,7 @@ impl Device for System {
 }
 
 #[cfg(not(target_os = "macos"))]
-impl Device for System {
+impl Device for Hardware {
     fn security(&self) -> DeviceSecurity {
         DeviceSecurity::Unavailable
     }

@@ -2549,3 +2549,75 @@ fn system_prompt_on_entry(cx: &mut TestAppContext) {
         .unwrap();
     }
 }
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn app_system_switch_and_password_fallback(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable;
+    if !shadow_notes::DeviceSecurity::current().supports_bound() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::open(dir.path()).unwrap());
+    let _key = vault.create_bound("fixture", Tier::Low).unwrap();
+    if let Some(warning) = vault.compatibility_warning().unwrap() {
+        warning.acknowledge().unwrap();
+    }
+    vault.set_app_unlock(false).unwrap();
+    let files = || {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = files();
+    vault.set_app_unlock(true).unwrap();
+    let added = files();
+    let paths = added.difference(&before).collect::<Vec<_>>();
+    assert_eq!(paths.len(), 1);
+    // Force a failure before the interactive key can be opened.
+    std::fs::write(paths[0], b"missing handle").unwrap();
+    vault.lock().unwrap();
+    cx.update(init_ui);
+    let mut desktop = None;
+    let handle = cx.open_window(size(px(900.), px(580.)), |window, cx| {
+        let view = cx.new(|cx| Desktop::new(vault.clone(), "auto".into(), window, cx));
+        desktop = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = desktop.unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert!(v.failure.is_some() && !v.busy && !v.unlocked);
+        assert!(
+            v.fields
+                .password
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        assert!(window.find("app-system-open").visible());
+        window.input("fixture", cx);
+        window.click("unlock", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(view.read(cx).unlocked);
+        window.click("settings", cx);
+        assert!(window.find("app-system-enable").visible());
+        window.click("app-system-enable", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!vault.app_unlock_enabled());
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.lock(window, cx));
+        window.render_frame(cx);
+        assert!(window.find("unlock").visible());
+        assert!(window.try_find("app-system-open").is_none());
+    })
+    .unwrap();
+}

@@ -20,6 +20,7 @@ use std::{
 };
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
+mod app_unlock;
 mod bound;
 #[path = "codec/mod.rs"]
 mod codec;
@@ -928,12 +929,21 @@ impl Vault {
     fn activate(&self, guard: &mut State, secret: Unlock<'_>, full: bool) -> Result<()> {
         ensure!(!matches!(guard, State::Paused(_)), "conflict");
         let bytes = fs::read(self.head_path()?)?;
-        let mut room = match secret {
+        let room = match secret {
             Unlock::Password(password) if !Binding::legacy(&self.dir, &bytes)? => {
-                Binding::unlock(&self.dir, &device::System, &bytes, password)?
+                self.password_room(&bytes, password, &device::Silent, &device::System)?
             }
             _ => Room::decrypt(&bytes, secret)?,
         };
+        self.activate_room(guard, room, bytes, full)
+    }
+    fn activate_room(
+        &self,
+        guard: &mut State,
+        mut room: Room,
+        bytes: Vec<u8>,
+        full: bool,
+    ) -> Result<()> {
         room.targets = self.load_targets(&room.root);
         if full {
             room.preload(&self.storage_path())?;
@@ -1046,7 +1056,7 @@ impl Vault {
         let id = room.header.id.to_string();
         let root = room.header.master.unlock(&id, old)?;
         let master = Master::new(&id, new, tier, &root)?;
-        room.commit(self, room.catalog.clone(), Some(master))
+        self.commit_password(room, master, &device::System)
     }
     pub fn list_preferences(&self) -> ListPreferences {
         fs::read(self.dir.join("list-preferences"))

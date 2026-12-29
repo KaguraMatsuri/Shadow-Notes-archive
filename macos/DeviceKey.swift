@@ -16,11 +16,11 @@ public func capability() -> Int32 {
 // Apple's device-bound representation. It never enters the backup snapshot.
 @_cdecl("shadow_mlkem1024_enroll")
 public func enroll(_ record: UnsafeMutablePointer<UInt8>, _ capacity: Int,
-                   _ secret: UnsafeMutablePointer<UInt8>) -> Int {
+                   _ secret: UnsafeMutablePointer<UInt8>, _ silent: Int32) -> Int {
     guard #available(macOS 26, *), SecureEnclave.isAvailable,
           let access = SecAccessControlCreateWithFlags(nil,
             kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            [.privateKeyUsage, .userPresence], nil) else { return 0 }
+            silent != 0 ? [.privateKeyUsage] : [.privateKeyUsage, .userPresence], nil) else { return 0 }
     do {
         let context = LAContext()
         context.interactionNotAllowed = true
@@ -54,9 +54,10 @@ private func openFailure(_ error: Error) -> Int32 {
 
 @_cdecl("shadow_mlkem1024_open")
 public func openKey(_ record: UnsafePointer<UInt8>, _ length: Int,
-                    _ secret: UnsafeMutablePointer<UInt8>) -> Int32 {
+                    _ secret: UnsafeMutablePointer<UInt8>, _ silent: Int32) -> Int32 {
     guard #available(macOS 26, *), SecureEnclave.isAvailable, length > 1568 else { return 0 }
     let context = LAContext()
+    context.interactionNotAllowed = silent != 0
     defer { context.invalidate() }
     do {
         let handle = Data(bytes: record.advanced(by: 1568), count: length - 1568)
@@ -75,8 +76,8 @@ private let seedInfo = Data("shadow/3/device/mlkem1024/seed".utf8)
 
 @_cdecl("shadow_protect_seed")
 public func protectSeed(_ seed: UnsafePointer<UInt8>, _ output: UnsafeMutablePointer<UInt8>,
-                        _ capacity: Int) -> Int {
-    protect(seed, output, capacity, folder: false)
+                        _ capacity: Int, _ silent: Int32) -> Int {
+    protect(seed, output, capacity, folder: false, silent: silent != 0)
 }
 
 @_cdecl("shadow_folder_available")
@@ -99,11 +100,11 @@ public func protectFolder(_ seed: UnsafePointer<UInt8>, _ output: UnsafeMutableP
 private let folderInfo = Data("shadow/folder/touch-id/1".utf8)
 
 private func protect(_ seed: UnsafePointer<UInt8>, _ output: UnsafeMutablePointer<UInt8>,
-                     _ capacity: Int, folder: Bool) -> Int {
+                     _ capacity: Int, folder: Bool, silent: Bool = false) -> Int {
     guard SecureEnclave.isAvailable,
           let access = SecAccessControlCreateWithFlags(nil,
             kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-            folder ? [.privateKeyUsage, .biometryCurrentSet] : [.privateKeyUsage, .userPresence], nil) else { return 0 }
+            folder ? [.privateKeyUsage, .biometryCurrentSet] : (silent ? [.privateKeyUsage] : [.privateKeyUsage, .userPresence]), nil) else { return 0 }
     let context = LAContext()
     context.interactionNotAllowed = true
     defer { context.invalidate() }
@@ -127,8 +128,8 @@ private func protect(_ seed: UnsafePointer<UInt8>, _ output: UnsafeMutablePointe
 
 @_cdecl("shadow_release_seed")
 public func releaseSeed(_ record: UnsafePointer<UInt8>, _ length: Int,
-                        _ seed: UnsafeMutablePointer<UInt8>) -> Int32 {
-    release(record, length, seed, folder: false)
+                        _ seed: UnsafeMutablePointer<UInt8>, _ silent: Int32) -> Int32 {
+    release(record, length, seed, folder: false, silent: silent != 0)
 }
 
 @_cdecl("shadow_folder_release")
@@ -138,9 +139,10 @@ public func releaseFolder(_ record: UnsafePointer<UInt8>, _ length: Int,
 }
 
 private func release(_ record: UnsafePointer<UInt8>, _ length: Int,
-                     _ seed: UnsafeMutablePointer<UInt8>, folder: Bool) -> Int32 {
+                     _ seed: UnsafeMutablePointer<UInt8>, folder: Bool, silent: Bool = false) -> Int32 {
     guard SecureEnclave.isAvailable, length > 145 else { return 0 }
     let context = LAContext()
+    context.interactionNotAllowed = silent
     defer { context.invalidate() }
     do {
         let handle = Data(bytes: record.advanced(by: 145), count: length - 145)

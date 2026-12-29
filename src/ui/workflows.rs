@@ -193,6 +193,38 @@ impl Desktop {
         self.folder = Folder::All;
         self.go(Page::Library, window, cx);
         self.refresh(cx);
+        self.app_system = self.vault.app_unlock_enabled();
+        if !self.app_system && matches!(self.vault.is_bound(), Ok(true)) {
+            self.work(
+                window,
+                cx,
+                "unlock_failed",
+                |v| {
+                    v.prepare_app_unlock()?;
+                    Ok(v.app_unlock_enabled())
+                },
+                |this, enabled, _, _| this.app_system = enabled,
+            );
+        }
+    }
+
+    pub(super) fn prompt_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || self.unlocked
+            || !self.app_system
+            || self.page != Page::Auth
+            || self.paused.is_some()
+        {
+            return;
+        }
+        self.system_pending = true;
+        self.work(
+            window,
+            cx,
+            "unlock_failed",
+            |v| v.unlock_app_system(),
+            |this, (), window, cx| this.enter(window, cx),
+        );
     }
 
     pub(super) fn lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -234,7 +266,9 @@ impl Desktop {
         // Replace the search editor too: merely setting an empty value can leave undo history.
         (self.tag_query, self._tag_listener) = Self::make_tag_query(window, cx);
         (self.search, self._search_listener) = Self::make_search(window, cx);
+        self.app_system = saved && self.vault.app_unlock_enabled();
         self.go(Page::Auth, window, cx);
+        self.prompt_app(window, cx);
     }
 
     pub(super) fn quick_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {

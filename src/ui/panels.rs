@@ -197,6 +197,7 @@ impl Desktop {
         let auth = self.page == Page::Auth;
         let theme = cx.theme();
         let body = match &self.page {
+            Page::Auth if self.system_pending => v_flex().child(hint(tr("locked"), cx)),
             _ if self.system_pending => v_flex().child(hint(tr("system_hint"), cx)),
             Page::Created => v_flex()
                 .gap_3()
@@ -660,6 +661,14 @@ impl Desktop {
                 ))
                 .child(self.field("app_password", &self.fields.password, true, cx))
                 .child(self.confirm("unlock", cx));
+            if self.app_system {
+                content = content.child(
+                    Button::new("app-system-open")
+                        .label(tr("system_open"))
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, window, cx| this.prompt_app(window, cx))),
+                );
+            }
             if self.quick {
                 content = content.child(
                     Button::new("quick")
@@ -709,6 +718,28 @@ impl Desktop {
                 .h(px(42.))
                 .label(tr(key))
                 .justify_start(),
+            );
+        }
+        if matches!(self.vault.is_bound(), Ok(true)) {
+            list = list.child(hint(tr("security"), cx)).child(
+                Checkbox::new("app-system-enable")
+                    .label(tr("system_enable"))
+                    .checked(self.app_system)
+                    .disabled(
+                        self.busy
+                            || self.page != Page::Settings
+                            || (!self.app_system && !self.recovery.device.supports_bound()),
+                    )
+                    .on_change(cx.listener(|this, enabled, window, cx| {
+                        let enabled = *enabled;
+                        this.work(
+                            window,
+                            cx,
+                            "password_error",
+                            move |v| v.set_app_unlock(enabled),
+                            move |this, (), _, _| this.app_system = enabled,
+                        );
+                    })),
             );
         }
         list

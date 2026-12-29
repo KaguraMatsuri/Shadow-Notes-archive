@@ -1,15 +1,15 @@
 //! V3 has two independent gates. A device or the offline recovery secret
-//! authenticates the outer envelope. The password is still required to
-//! unwrap the vault root inside. A local binding is never backed up.
+//! authenticates the outer envelope. The inner root requires the password
+//! or an enrolled local system authorization. Neither device handle is backed up.
 use super::*;
 use auth::device::{self, Device, DeviceSecurity};
 
 const RECOVERY: &str = "shadow/3/recovery";
-const PREFIX: usize = 60;
+pub(super) const PREFIX: usize = 60;
 
 pub(super) struct Binding {
     pub(super) privacy: Option<backup::Privacy>,
-    key: Key,
+    pub(super) key: Key,
     recovery: [u8; PREFIX],
 }
 
@@ -68,7 +68,7 @@ impl Binding {
             }),
         )
     }
-    fn decode(bytes: &[u8], password: &str, key: Key) -> Result<Room> {
+    pub(super) fn decode_head(bytes: &[u8], key: Key) -> Result<(Head, Self)> {
         let mut binding = Self {
             privacy: None,
             key,
@@ -88,6 +88,10 @@ impl Binding {
             privacy.folder()?;
             binding.privacy = Some(privacy);
         }
+        Ok((head, binding))
+    }
+    fn decode(bytes: &[u8], password: &str, key: Key) -> Result<Room> {
+        let (head, binding) = Self::decode_head(bytes, key)?;
         Room::from_head(head, Unlock::Password(password), Some(binding))
     }
     pub(super) fn unlock(

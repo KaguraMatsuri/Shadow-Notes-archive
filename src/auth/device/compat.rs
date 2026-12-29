@@ -52,22 +52,36 @@ pub(super) fn open(record: &[u8], release: impl FnOnce(&[u8]) -> Result<Seed>) -
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn protect_seed(seed: &[u8; 64]) -> Result<Vec<u8>> {
+pub(super) fn protect_seed(seed: &[u8; 64], silent: bool) -> Result<Vec<u8>> {
     let mut handle = vec![0; MAX_HANDLE];
     // SAFETY: synchronous; the bridge reads 64 bytes and bounds all writes by capacity.
-    let n = unsafe { shadow_protect_seed(seed.as_ptr(), handle.as_mut_ptr(), handle.len()) };
+    let n = unsafe {
+        shadow_protect_seed(
+            seed.as_ptr(),
+            handle.as_mut_ptr(),
+            handle.len(),
+            silent.into(),
+        )
+    };
     ensure!((146..=MAX_HANDLE).contains(&n), "authentication_failed");
     handle.truncate(n);
     Ok(handle)
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn release_seed(handle: &[u8]) -> Result<Seed> {
+pub(super) fn release_seed(handle: &[u8], silent: bool) -> Result<Seed> {
     ensure!((146..=MAX_HANDLE).contains(&handle.len()), "invalid_data");
     let mut seed = Seed::new([0; 64]);
     // SAFETY: bridge receives a bounded slice and a 64-byte output buffer.
     // It writes only on successful user authorization and authenticated open.
-    let result = unsafe { shadow_release_seed(handle.as_ptr(), handle.len(), seed.as_mut_ptr()) };
+    let result = unsafe {
+        shadow_release_seed(
+            handle.as_ptr(),
+            handle.len(),
+            seed.as_mut_ptr(),
+            silent.into(),
+        )
+    };
     ensure!(result != -1, "system_cancelled");
     ensure!(result == 1, "authentication_failed");
     Ok(seed)
@@ -133,9 +147,12 @@ mod tests {
         if System.security() == DeviceSecurity::Unavailable {
             return Ok(());
         }
-        let (record, secret) = enroll(protect_seed)?;
+        let (record, secret) = enroll(|seed| protect_seed(seed, false))?;
         assert_eq!(record.len(), COMPAT_RECORD);
         assert!(secret.as_slice() != [0; 32]);
+        let (record, secret) = enroll(|seed| protect_seed(seed, true))?;
+        let opened = open(&record, |handle| release_seed(handle, true))?;
+        assert!(opened == secret);
         Ok(())
     }
 }

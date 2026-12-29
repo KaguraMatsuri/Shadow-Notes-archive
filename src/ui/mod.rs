@@ -216,6 +216,7 @@ struct Desktop {
     unlocked: bool,
     exists: bool,
     quick: bool,
+    app_system: bool,
     page: Page,
     trash_plan: Option<shadow_notes::TrashPlan>,
     copy_permit: Option<shadow_notes::CopyPermit>,
@@ -291,7 +292,7 @@ impl Desktop {
             }
         })
         .detach();
-        let this = Self {
+        let mut this = Self {
             palette: None,
             paste_focus: None,
             task_target: None,
@@ -301,6 +302,7 @@ impl Desktop {
             selected: Default::default(),
             exists: vault.exists(),
             quick: false,
+            app_system: vault.app_unlock_enabled(),
             vault,
             #[cfg(target_os = "macos")]
             _titlebar: titlebar::Monitor::install(),
@@ -349,9 +351,13 @@ impl Desktop {
             _search_listener: search_listener,
         };
         this.refresh_menu(cx);
-        this.fields
-            .password
-            .update(cx, |field, cx| field.focus(window, cx));
+        if this.app_system {
+            this.prompt_app(window, cx);
+        } else {
+            this.fields
+                .password
+                .update(cx, |field, cx| field.focus(window, cx));
+        }
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |this, cx| this.prepare_exit(cx))
@@ -719,7 +725,7 @@ impl Desktop {
                 this.busy = false;
                 this.moving_storage = false;
                 let system = std::mem::take(&mut this.system_pending);
-                if system && outcome.is_err() && this.unlocked {
+                if system && outcome.is_err() && (this.unlocked || this.page == Page::Auth) {
                     this.fields
                         .password
                         .update(cx, |input, cx| input.focus(window, cx));
