@@ -48,10 +48,21 @@ fn unlock_edit_search_and_lock(cx: &mut TestAppContext) {
         })
         .unwrap();
     cx.run_until_parked();
+    let snapshot = cx
+        .update_window(handle.into(), |_, _, cx| {
+            let draft = desktop.read(cx).draft.as_ref().unwrap();
+            let sealed = draft.snapshot.as_ref().unwrap();
+            let mut note = zeroize::Zeroizing::new(shadow_notes::Note::default());
+            sealed.restore(&mut note, &|| false).unwrap();
+            assert_eq!(note.body, BODY);
+            Arc::downgrade(sealed)
+        })
+        .unwrap();
     assert!(vault.read(&id, None).unwrap().body.is_empty());
     cx.executor().advance_clock(Duration::from_millis(705));
     cx.run_until_parked();
     assert_eq!(vault.read(&id, None).unwrap().body, BODY);
+    assert!(snapshot.upgrade().is_none());
 
     cx.update_window(handle.into(), |_, window, cx| {
         // Apply the same live language update as the picker without persisting a preference.

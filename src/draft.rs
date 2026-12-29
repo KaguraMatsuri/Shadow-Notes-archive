@@ -1,0 +1,256 @@
+//! Volatile editor snapshots only. The vault codec never serializes these.
+use crate::{
+    Note,
+    crypto::{self, LockedKey},
+};
+use anyhow::{Result, anyhow, ensure};
+use chacha20poly1305::{
+    KeyInit, XChaCha20Poly1305, XNonce,
+    aead::{Aead, AeadInPlace, Payload},
+};
+use sha2::{Digest, Sha256};
+use std::sync::Arc;
+use zeroize::Zeroizing;
+
+struct Chunk {
+    nonce: [u8; 24],
+    ciphertext: Vec<u8>,
+    // Per-editor salted equality hint, never persisted or used for authentication.
+    fingerprint: Zeroizing<[u8; 32]>,
+}
+
+struct Session {
+    key: LockedKey,
+    salt: LockedKey,
+}
+
+/// Immutable snapshots share unchanged chunks across consecutive edits.
+/// Each editor starts with fresh keys, independent of vault credentials.
+pub struct SealedDraft {
+    session: Arc<Session>,
+    fields: [Vec<Arc<Chunk>>; 3],
+    manifest_nonce: [u8; 24],
+    manifest_tag: chacha20poly1305::Tag,
+}
+
+impl SealedDraft {
+    pub fn capture<'a>(
+        previous: Option<&Self>,
+        title: impl Iterator<Item = &'a str>,
+        remarks: impl Iterator<Item = &'a str>,
+        body: impl Iterator<Item = &'a str>,
+    ) -> Result<Self> {
+        let session = previous.map(|s| s.session.clone()).unwrap_or_else(|| {
+            Arc::new(Session {
+                key: crypto::new_key().into(),
+                salt: crypto::new_key().into(),
+            })
+        });
+        let cipher = XChaCha20Poly1305::new((&**session.key).into());
+        let field =
+            |slot: usize, parts: &mut dyn Iterator<Item = &'a str>| -> Result<Vec<Arc<Chunk>>> {
+                let mut digest = Sha256::new();
+                digest.update(session.salt.as_slice());
+                parts
+                    .enumerate()
+                    .map(|(index, part)| {
+                        let fingerprint = Zeroizing::new(
+                            digest
+                                .clone()
+                                .chain_update(part.as_bytes())
+                                .finalize()
+                                .into(),
+                        );
+                        if let Some(old) = previous.and_then(|s| s.fields[slot].get(index))
+                            && old.fingerprint == fingerprint
+                        {
+                            return Ok(old.clone());
+                        }
+                        let nonce = crypto::random();
+                        let ciphertext = cipher
+                            .encrypt(
+                                XNonce::from_slice(&nonce),
+                                Payload {
+                                    msg: part.as_bytes(),
+                                    aad: &position(slot, index),
+                                },
+                            )
+                            .map_err(|_| anyhow!("save_failed"))?;
+                        Ok(Arc::new(Chunk {
+                            nonce,
+                            ciphertext,
+                            fingerprint,
+                        }))
+                    })
+                    .collect()
+            };
+        let fields = [
+            field(0, &mut { title })?,
+            field(1, &mut { remarks })?,
+            field(2, &mut { body })?,
+        ];
+        let manifest_nonce = crypto::random();
+        let manifest_tag = cipher
+            .encrypt_in_place_detached(
+                XNonce::from_slice(&manifest_nonce),
+                &manifest(&fields),
+                &mut [],
+            )
+            .map_err(|_| anyhow!("save_failed"))?;
+        Ok(Self {
+            session,
+            fields,
+            manifest_nonce,
+            manifest_tag,
+        })
+    }
+
+    /// Decrypt at the consumer, never into a queued task or a UI event.
+    pub fn restore(&self, note: &mut Note, cancelled: &impl Fn() -> bool) -> Result<()> {
+        let cipher = XChaCha20Poly1305::new((&**self.session.key).into());
+        ensure!(!cancelled(), "conflict");
+        cipher
+            .decrypt_in_place_detached(
+                XNonce::from_slice(&self.manifest_nonce),
+                &manifest(&self.fields),
+                &mut [],
+                &self.manifest_tag,
+            )
+            .map_err(|_| anyhow!("invalid_data"))?;
+        let mut fields = [
+            Zeroizing::new(String::new()),
+            Zeroizing::new(String::new()),
+            Zeroizing::new(String::new()),
+        ];
+        for (slot, chunks) in self.fields.iter().enumerate() {
+            fields[slot].reserve(
+                chunks
+                    .iter()
+                    .map(|c| c.ciphertext.len().saturating_sub(16))
+                    .sum(),
+            );
+            for (index, chunk) in chunks.iter().enumerate() {
+                ensure!(!cancelled(), "conflict");
+                let mut buf = Zeroizing::new(chunk.ciphertext.clone());
+                cipher
+                    .decrypt_in_place(
+                        XNonce::from_slice(&chunk.nonce),
+                        &position(slot, index),
+                        &mut *buf,
+                    )
+                    .map_err(|_| anyhow!("invalid_data"))?;
+                fields[slot].push_str(std::str::from_utf8(&buf)?);
+            }
+        }
+        ensure!(!cancelled(), "conflict");
+        for (dest, mut src) in [&mut note.entry.title, &mut note.remarks, &mut note.body]
+            .into_iter()
+            .zip(fields)
+        {
+            std::mem::swap(dest, &mut *src);
+        }
+        Ok(())
+    }
+}
+
+// Bind the ordered chunk identities and counts to this edit. Per-chunk
+// authentication alone cannot detect removing a tail or restoring an old chunk.
+fn manifest(fields: &[Vec<Arc<Chunk>>; 3]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"shadow/draft/v1");
+    for field in fields {
+        digest.update((field.len() as u64).to_le_bytes());
+        for part in field {
+            digest.update(part.nonce);
+        }
+    }
+    digest.finalize().into()
+}
+
+fn position(slot: usize, index: usize) -> [u8; 9] {
+    let mut aad = [0; 9];
+    aad[0] = slot as u8;
+    aad[1..].copy_from_slice(&(index as u64).to_le_bytes());
+    aad
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn draft_edits_and_authentication() -> Result<()> {
+        let capture = |prev: Option<&SealedDraft>, tail: &'static str| {
+            SealedDraft::capture(
+                prev,
+                ["标题"].into_iter(),
+                ["备注"].into_iter(),
+                ["秘密🔐", tail].into_iter(),
+            )
+        };
+        let first = capture(None, "a")?;
+        let mut next = capture(Some(&first), "b")?;
+        assert!(Arc::ptr_eq(&first.fields[2][0], &next.fields[2][0]));
+        assert_ne!(first.fields[2][1].nonce, next.fields[2][1].nonce);
+        let mut n = Note::default();
+        next.restore(&mut n, &|| false)?;
+        assert_eq!(
+            (&*n.entry.title, &*n.remarks, &*n.body),
+            ("标题", "备注", "秘密🔐b")
+        );
+        assert!(first.restore(&mut n, &|| true).is_err());
+        next.fields[2].swap(0, 1);
+        assert!(next.restore(&mut n, &|| false).is_err());
+        next.fields[2].swap(0, 1);
+        let last = next.fields[2].pop().unwrap();
+        assert!(next.restore(&mut n, &|| false).is_err());
+        next.fields[2].push(first.fields[2][1].clone());
+        assert!(next.restore(&mut n, &|| false).is_err());
+        next.fields[2][1] = last;
+        Arc::get_mut(&mut next.fields[2][1]).unwrap().ciphertext[0] ^= 1;
+        assert!(next.restore(&mut n, &|| false).is_err());
+        assert_eq!(n.body, "秘密🔐b");
+        Ok(())
+    }
+    #[test]
+    fn independent_edit_batches_release_their_keys() -> Result<()> {
+        let fresh = || {
+            SealedDraft::capture(
+                None,
+                std::iter::empty(),
+                std::iter::empty(),
+                ["example"].into_iter(),
+            )
+        };
+        let a = fresh()?;
+        let b = fresh()?;
+        assert!(**a.session.key != **b.session.key);
+        let weak = Arc::downgrade(&a.session);
+        drop(a);
+        assert!(weak.upgrade().is_none());
+        Ok(())
+    }
+    #[test]
+    fn draft_round_trips_across_chunk_boundaries() -> Result<()> {
+        let s = "日記\n한글\0🔐e\u{301}  ".repeat(256);
+        let mut prev = None;
+        for size in [1, 2, 3, 7, 16, 127, 1024, 4096] {
+            let chars: Vec<_> = s
+                .char_indices()
+                .map(|(offset, _)| offset)
+                .step_by(size)
+                .chain([s.len()])
+                .collect();
+            let next = SealedDraft::capture(
+                prev.as_ref(),
+                [""].into_iter(),
+                std::iter::empty(),
+                chars.windows(2).map(|pair| &s[pair[0]..pair[1]]),
+            )?;
+            let mut n = Note::default();
+            next.restore(&mut n, &|| false)?;
+            assert_eq!(n.body, s);
+            prev = Some(next);
+        }
+        Ok(())
+    }
+}

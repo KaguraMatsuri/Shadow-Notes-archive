@@ -1230,11 +1230,11 @@ impl Vault {
                 let cached = room.cache.get(id);
                 let entry = &row.entry;
                 if query.is_empty()
-                    || entry.title.to_lowercase().contains(query.as_str())
+                    || Zeroizing::new(entry.title.to_lowercase()).contains(query.as_str())
                     || entry
                         .tags
                         .iter()
-                        .any(|t| t.to_lowercase().contains(query.as_str()))
+                        .any(|t| Zeroizing::new(t.to_lowercase()).contains(query.as_str()))
                     || cached.is_some_and(|v| v.text.matches(&query))
                 {
                     found(row, cached);

@@ -3,6 +3,8 @@ rust_i18n::i18n!("locales", fallback = "en_US");
 mod auth;
 mod backup;
 mod crypto;
+mod draft;
+pub use draft::SealedDraft;
 pub mod i18n;
 pub mod import;
 mod store;

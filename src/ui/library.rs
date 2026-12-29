@@ -1,8 +1,8 @@
 use super::*;
 use gpui_component::menu::PopupMenuItem;
 use gpui_component::menu::{ContextMenuExt, PopupMenu};
-use shadow_notes::NoteAction;
 use shadow_notes::{ListPreferences, NoteOrder};
+use shadow_notes::{NoteAction, SealedDraft};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
@@ -507,8 +507,31 @@ pub(super) struct Draft {
     pub(super) body: Entity<TextareaState>,
     pub(super) remarks: Entity<TextareaState>,
     pub(super) dirty_since: Option<Instant>,
+    pub(super) snapshot: Option<Arc<SealedDraft>>,
     pending: Option<Pending>,
     _events: [Subscription; 3],
+}
+
+impl Draft {
+    fn seal(&self, cx: &App) -> Result<Arc<SealedDraft>> {
+        SealedDraft::capture(
+            self.snapshot.as_deref(),
+            self.title.read(cx).text().chunks(),
+            self.remarks.read(cx).text().chunks(),
+            self.body.read(cx).text().chunks(),
+        )
+        .map(Arc::new)
+    }
+
+    fn metadata(&self) -> Zeroizing<Note> {
+        let mut entry = self.note.entry.clone();
+        entry.title.zeroize();
+        Zeroizing::new(Note {
+            entry,
+            attachments: self.note.attachments.clone(),
+            ..Default::default()
+        })
+    }
 }
 
 impl Drop for Draft {
@@ -567,11 +590,11 @@ impl Desktop {
             return;
         }
         if self.filters.titles {
-            let q = query.to_lowercase();
+            let q = Zeroizing::new(query.to_lowercase());
             let ids = self
                 .entries
                 .iter()
-                .filter(|e| e.title.to_lowercase().contains(&q))
+                .filter(|e| Zeroizing::new(e.title.to_lowercase()).contains(q.as_str()))
                 .map(|e| e.id.clone())
                 .collect();
             self.filter_ids(Some(&ids), before, cx);
@@ -913,6 +936,7 @@ impl Desktop {
             title,
             body,
             dirty_since: None,
+            snapshot: None,
             pending: None,
             _events,
         });
@@ -927,6 +951,17 @@ impl Desktop {
             return;
         };
         let elapsed = draft.dirty_since.get_or_insert_with(Instant::now).elapsed();
+        let snapshot = draft.seal(cx);
+        // Cancel the previous writer even when sealing this edit fails.
+        draft.pending = None;
+        draft.snapshot = None;
+        let snapshot = match snapshot {
+            Ok(value) => value,
+            Err(error) => {
+                self.fail(error, "save_failed", cx);
+                return;
+            }
+        };
         let timer = cx.background_executor().timer(debounce(elapsed));
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
@@ -934,31 +969,39 @@ impl Desktop {
         let vault = self.vault.clone();
         let task = cx.spawn(async move |weak, cx| {
             timer.await;
-            let Ok(Some(note)) = weak.update(cx, |this, cx| {
+            let Ok(Some((mut note, sealed))) = weak.update(cx, |this, _| {
                 let draft = this.draft.as_ref()?;
-                let mut entry = draft.note.entry.clone();
-                entry.title.zeroize();
-                entry.title = draft.title.read(cx).text().to_string();
-                Some(Zeroizing::new(Note {
-                    entry,
-                    body: draft.body.read(cx).text().to_string(),
-                    remarks: draft.remarks.read(cx).text().to_string(),
-                    attachments: draft.note.attachments.clone(),
-                }))
+                let pending = draft.pending.as_ref()?;
+                if !Arc::ptr_eq(&pending.cancel, &stop) {
+                    return None;
+                }
+                Some((draft.metadata(), Arc::downgrade(draft.snapshot.as_ref()?)))
             }) else {
                 return;
             };
+            let token = stop.clone();
             let result = executor
                 .spawn(async move {
-                    vault
-                        .save_while(&note, &|| stop.load(Ordering::Acquire))
-                        .map(Zeroizing::new)
+                    let cancelled = || stop.load(Ordering::Acquire);
+                    sealed
+                        .upgrade()
+                        .ok_or_else(|| anyhow::anyhow!("conflict"))?
+                        .restore(&mut note, &cancelled)?;
+                    vault.save_while(&note, &cancelled).map(Zeroizing::new)
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 let Some(draft) = this.draft.as_mut() else {
                     return;
                 };
+                if draft
+                    .pending
+                    .as_ref()
+                    .is_none_or(|p| !Arc::ptr_eq(&p.cancel, &token))
+                {
+                    return;
+                };
+                draft.snapshot = None;
                 match result {
                     Ok(mut note) if note.entry.id == draft.note.entry.id => {
                         draft.note.zeroize();
@@ -972,6 +1015,7 @@ impl Desktop {
                 }
             });
         });
+        draft.snapshot = Some(snapshot);
         draft.pending = Some(Pending {
             cancel,
             _task: task,
@@ -993,7 +1037,10 @@ impl Desktop {
         {
             return true;
         }
+        // Synchronous flush has no waiting period. Read the live fields so
+        // offline lock also preserves any IME commit not yet delivered.
         draft.pending = None;
+        draft.snapshot = None;
         draft.note.entry.title.zeroize();
         draft.note.body.zeroize();
         draft.note.remarks.zeroize();
