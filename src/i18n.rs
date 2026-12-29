@@ -1,8 +1,8 @@
 //! The saved preference is a choice, not the last language detected on this device.
 use anyhow::{Result, ensure};
-use chrono::{DateTime, Local};
 use icu_locale_core::Locale;
 use icu_plurals::{PluralCategory, PluralRules};
+use jiff::{Timestamp, tz::TimeZone};
 use rust_i18n::t;
 use std::{fs, path::Path, sync::LazyLock};
 
@@ -157,18 +157,18 @@ pub fn tr_count(key: &str, count: usize) -> String {
 }
 
 pub fn format_date(unix_seconds: i64) -> String {
-    let Some(date) = DateTime::from_timestamp(unix_seconds, 0) else {
+    let Ok(date) = Timestamp::from_second(unix_seconds) else {
         return String::new();
     };
-    date.with_timezone(&Local)
-        .format(&tr("date_format"))
+    TimeZone::system()
+        .to_datetime(date)
+        .strftime(&tr("date_format"))
         .to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
     use std::collections::BTreeSet;
 
     const COUNTS: [&str; 4] = [
@@ -245,9 +245,8 @@ mod tests {
             assert_eq!(tr("unlock"), backend.translate(code, "unlock").unwrap());
             assert_eq!(common_keys(code), expected, "{code}");
             let style = backend.translate(code, "date_format").unwrap();
-            let date = NaiveDate::from_ymd_opt(2024, 2, 29)
-                .unwrap()
-                .format(&style)
+            let date = jiff::civil::date(2024, 2, 29)
+                .strftime(style.as_ref())
                 .to_string();
             assert!(
                 date.contains("2024") && date.contains("29"),

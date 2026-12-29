@@ -61,12 +61,14 @@ gpui_kit::actions!(
 );
 
 fn created_label(timestamp: i64) -> String {
-    chrono::DateTime::from_timestamp(timestamp, 0)
+    jiff::Timestamp::from_second(timestamp)
         .map(|t| {
             format!(
                 "{} {}",
                 format_date(timestamp),
-                t.with_timezone(&chrono::Local).format("%H:%M")
+                jiff::tz::TimeZone::system()
+                    .to_datetime(t)
+                    .strftime("%H:%M")
             )
         })
         .unwrap_or_default()
@@ -536,12 +538,14 @@ impl Desktop {
                         gpui_component::date_picker::DatePickerState::new(window, cx)
                             .time_precision(gpui_component::time_field::TimePrecision::Minute)
                     });
-                    let value = chrono::DateTime::from_timestamp(draft.note.entry.created, 0)
+                    let value = jiff::Timestamp::from_second(draft.note.entry.created)
+                        .ok()
                         .and_then(|t| {
-                            t.with_timezone(&chrono::Local)
-                                .format("%Y-%m-%dT%H:%M:00")
-                                .to_string()
-                                .parse()
+                            jiff::tz::TimeZone::system()
+                                .to_datetime(t)
+                                .with()
+                                .second(0)
+                                .build()
                                 .ok()
                         });
                     picker.update(cx, |p, cx| {

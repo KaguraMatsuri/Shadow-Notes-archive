@@ -2,6 +2,15 @@ use super::*;
 use gpui_component::WindowExt as _;
 use zeroize::Zeroize;
 
+fn created_minute(value: jiff::civil::DateTime, zone: &jiff::tz::TimeZone) -> Option<i64> {
+    let local = value.with().second(0).subsec_nanosecond(0).build().ok()?;
+    // A skipped or doubled wall-clock minute must remain an input error.
+    zone.to_ambiguous_timestamp(local)
+        .unambiguous()
+        .ok()
+        .map(|t| t.as_second())
+}
+
 // GPUI can rebuild the dialog multiple times. Only a deliberate OK consumes
 // the pending action; Escape, Cancel and dismissal drop it without resuming.
 pub(super) fn warn_compatible(
@@ -316,7 +325,6 @@ impl Desktop {
         let tier = self.tier;
         match self.page.clone() {
             Page::Created => {
-                use chrono::TimeZone;
                 let Some(draft) = self.draft.as_ref() else {
                     return;
                 };
@@ -325,23 +333,12 @@ impl Desktop {
                     .created
                     .as_ref()
                     .and_then(|p| p.read(cx).date_time().start())
-                    .and_then(|v| {
-                        chrono::Local
-                            .with_ymd_and_hms(
-                                v.year() as i32,
-                                v.month() as u32,
-                                v.day() as u32,
-                                v.hour() as u32,
-                                v.minute() as u32,
-                                0,
-                            )
-                            .single()
-                    });
+                    .and_then(|v| created_minute(v, &jiff::tz::TimeZone::system()));
                 let Some(date) = date else {
                     self.problem("invalid_data", cx);
                     return;
                 };
-                if draft.note.entry.created.div_euclid(60) == date.timestamp().div_euclid(60) {
+                if draft.note.entry.created.div_euclid(60) == date.div_euclid(60) {
                     self.back(window, cx);
                     return;
                 }
@@ -350,7 +347,7 @@ impl Desktop {
                     window,
                     cx,
                     "save_failed",
-                    move |vault| vault.set_created(&id, date.timestamp()),
+                    move |vault| vault.set_created(&id, date),
                     |this, note, window, cx| {
                         if let Some(draft) = this.draft.as_mut() {
                             draft.note = note;
@@ -1095,5 +1092,28 @@ impl Desktop {
             }
         }));
         cx.notify();
+    }
+}
+
+#[cfg(all(test, feature = "desktop-tests"))]
+mod tests {
+    use super::created_minute;
+    #[test]
+    fn created_minute_rejects_dst_gaps_and_folds() {
+        let ny = jiff::tz::TimeZone::get("America/New_York").unwrap();
+        for value in ["2024-03-10T02:30", "2024-11-03T01:30"] {
+            assert_eq!(created_minute(value.parse().unwrap(), &ny), None);
+        }
+        let shanghai = jiff::tz::TimeZone::get("Asia/Shanghai").unwrap();
+        let minute = created_minute("2024-02-29T13:42:59.99".parse().unwrap(), &shanghai);
+        assert_eq!(
+            minute,
+            Some(
+                "2024-02-29T05:42:00Z"
+                    .parse::<jiff::Timestamp>()
+                    .unwrap()
+                    .as_second()
+            )
+        );
     }
 }

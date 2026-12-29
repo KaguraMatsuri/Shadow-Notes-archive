@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -530,7 +531,7 @@ impl Room {
         transfer: Option<&store::AttachmentTransfer>,
     ) -> Result<Note> {
         let id = row.entry.id.clone();
-        row.entry.updated = chrono::Utc::now().timestamp();
+        row.entry.updated = Timestamp::now().as_second();
         row.entry.protected = row.key.protected();
         row.entry.preview.clear();
         self.store_note(vault, &mut row, &loaded, inputs)?;
@@ -645,7 +646,7 @@ impl Vault {
         row.entry.protected = true;
         row.entry.preview.zeroize();
         row.snippet.zeroize();
-        row.created = chrono::Utc::now().timestamp();
+        row.created = Timestamp::now().as_second();
         row.entry.created = row.created;
         row.entry.updated = row.created;
         row.index = None;
@@ -733,7 +734,7 @@ impl Vault {
                 if *e == room.catalog.rows[id].entry {
                     continue;
                 }
-                e.updated = chrono::Utc::now().timestamp();
+                e.updated = Timestamp::now().as_second();
                 if room.v2() {
                     let loaded;
                     let current = if let Some(v) = room.cache.get(id) {
@@ -1269,10 +1270,7 @@ impl Vault {
     }
 
     pub fn set_created(&self, id: &str, created: i64) -> Result<Note> {
-        ensure!(
-            chrono::DateTime::from_timestamp(created, 0).is_some(),
-            "invalid_data"
-        );
+        ensure!(Timestamp::from_second(created).is_ok(), "invalid_data");
         let mut guard = self.state()?;
         let room = guard.room()?;
         let mut row = room.catalog.rows.get(id).context("not_found")?.clone();
@@ -1324,7 +1322,7 @@ impl Vault {
                 opaque: room.header.version == 3,
                 tag_ids: vec![],
                 entry,
-                created: chrono::Utc::now().timestamp(),
+                created: Timestamp::now().as_second(),
                 key: envelope,
                 body: String::new(),
                 files: vec![],
@@ -1667,10 +1665,11 @@ impl Vault {
         }
         let mut catalog = room.catalog.clone();
         let mut cache = HashMap::new();
-        let now = chrono::Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let date = |raw: Option<&str>| {
-            raw.and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-                .map(|d| d.timestamp())
+            raw.and_then(|v| v.parse::<Timestamp>().ok())
+                // Preserve the preceding second for fractional pre-epoch imports.
+                .map(|d| d.as_nanosecond().div_euclid(1_000_000_000) as i64)
                 .unwrap_or(now)
         };
         for note in &preview.notes {
@@ -2473,7 +2472,12 @@ mod tests {
         let tmp = tempdir().unwrap();
         let src = tmp.path().join("export.txt");
         let id = fresh_id();
-        let doc = serde_json::json!({"version":"004","items":[{"uuid":id,"content_type":"Note","content":{"title":"新笔记","text":"first import"}}]});
+        let doc = serde_json::json!({"version":"004","items":[{
+            "uuid":id,"content_type":"Note",
+            "created_at":"1969-12-31T23:59:59.999Z",
+            "updated_at":"2024-02-29T08:00:00+08:00",
+            "content":{"title":"新笔记","text":"first import"}
+        }]});
         fs::write(&src, doc.to_string()).unwrap();
         let orig = fs::read(&src).unwrap();
         let preview = crate::import::preview(&src, "", None).unwrap();
@@ -2484,6 +2488,8 @@ mod tests {
         v.unlock("temporary test passphrase").unwrap();
         let entry = v.list().unwrap().pop().unwrap();
         assert_eq!(entry.title, "新笔记");
+        assert_eq!(entry.created, -1);
+        assert_eq!(entry.updated, 1_709_164_800);
         assert_eq!(v.read(&entry.id, None).unwrap().body, "first import");
         assert_eq!(fs::read(src).unwrap(), orig);
         drop(v);

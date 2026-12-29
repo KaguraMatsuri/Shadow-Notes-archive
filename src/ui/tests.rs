@@ -734,13 +734,11 @@ fn diary_dates_and_folder_navigation(cx: &mut TestAppContext) {
     })
     .unwrap();
     cx.run_until_parked();
-    use chrono::TimeZone;
     assert_eq!(
-        vault.read(&id, None).unwrap().entry.created,
-        chrono::Local
-            .with_ymd_and_hms(2024, 2, 29, 13, 42, 0)
-            .unwrap()
-            .timestamp()
+        jiff::tz::TimeZone::system().to_datetime(
+            jiff::Timestamp::from_second(vault.read(&id, None).unwrap().entry.created).unwrap()
+        ),
+        jiff::civil::date(2024, 2, 29).at(13, 42, 0, 0)
     );
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);

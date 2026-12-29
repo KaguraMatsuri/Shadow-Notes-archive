@@ -1180,19 +1180,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chrono"
-version = "0.4.46"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
-dependencies = [
- "iana-time-zone",
- "js-sys",
- "num-traits",
- "wasm-bindgen",
- "windows-link 0.2.1",
-]
-
-[[package]]
 name = "ciborium"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3890,30 +3877,6 @@ dependencies = [
  "tower-service",
  "tracing",
  "windows-registry 0.101.0",
-]
-
-[[package]]
-name = "iana-time-zone"
-version = "0.1.65"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e31bc9ad994ba00e440a8aa5c9ef0ec67d5cb5e5cb0cc7f8b744a35b389cc470"
-dependencies = [
- "android_system_properties",
- "core-foundation-sys",
- "iana-time-zone-haiku",
- "js-sys",
- "log",
- "wasm-bindgen",
- "windows-core 0.62.2",
-]
-
-[[package]]
-name = "iana-time-zone-haiku"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
-dependencies = [
- "cc",
 ]
 
 [[package]]
@@ -7280,7 +7243,6 @@ dependencies = [
  "base64 0.22.1",
  "block2 0.6.2",
  "chacha20poly1305",
- "chrono",
  "crypto_secretstream",
  "directories",
  "gpui-kit",
@@ -7288,6 +7250,7 @@ dependencies = [
  "icu_locale_core",
  "icu_normalizer",
  "icu_plurals",
+ "jiff 1.1.1",
  "libcrux-ml-kem",
  "lz4_flex",
  "mime_guess",
