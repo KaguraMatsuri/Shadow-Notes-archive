@@ -1,4 +1,5 @@
 //! Volatile editor snapshots only. The vault codec never serializes these.
+mod history;
 use crate::{
     Note,
     crypto::{self, LockedKey},
@@ -8,6 +9,7 @@ use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
     aead::{Aead, AeadInPlace, Payload},
 };
+pub use history::BlockHistory;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use zeroize::Zeroizing;

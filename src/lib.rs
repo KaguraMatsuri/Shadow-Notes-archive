@@ -4,7 +4,7 @@ mod auth;
 mod backup;
 mod crypto;
 mod draft;
-pub use draft::SealedDraft;
+pub use draft::{BlockHistory, SealedDraft};
 pub mod i18n;
 pub mod import;
 mod store;
