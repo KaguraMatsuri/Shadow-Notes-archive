@@ -72,13 +72,14 @@ fn manifest(path: &Path) -> Result<Value> {
         // ArchiveManager localizes the manifest's name. Items/ holds duplicate exports.
         let mut zip = ZipArchive::new(file).context("import_invalid")?;
         let mut root = None;
-        for name in zip.file_names() {
+        for (index, name) in zip.file_names().enumerate() {
+            let name = name.context("import_invalid")?;
             if !name.contains(['/', '\\']) && (name.ends_with(".txt") || name.ends_with(".json")) {
-                ensure!(root.replace(name.to_owned()).is_none(), "import_invalid");
+                ensure!(root.replace(index).is_none(), "import_invalid");
             }
         }
         let entry = zip
-            .by_name(&root.context("import_invalid")?)
+            .by_index(root.context("import_invalid")?)
             .context("import_invalid")?;
         ensure!(entry.size() <= MANIFEST_LIMIT, "import_limit");
         read_bounded(entry, MANIFEST_LIMIT)?

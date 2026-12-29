@@ -12,14 +12,30 @@ mkdir -p dist
 binary=${CARGO_TARGET_DIR:-target}/release/shadow-notes
 case "$os" in
     Darwin)
-        app="dist/Shadow Notes.app"
+        stage=$(mktemp -d dist/.shadow-package.XXXXXXXX)
+        trap 'rm -r "$stage"' EXIT
+        app="$stage/Shadow Notes.app"
+        archive="Shadow-Notes-macOS-$arch.zip"
         mkdir -p "$app/Contents/MacOS"
         install -m 755 "$binary" "$app/Contents/MacOS/shadow-notes"
         install -m 644 macos/Info.plist "$app/Contents/Info.plist"
         plutil -lint "$app/Contents/Info.plist"
+        minimum=$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")
+        test "$minimum" = "$MACOSX_DEPLOYMENT_TARGET"
+        lipo -verify_arch "$arch" "$app/Contents/MacOS/shadow-notes"
+        test "$(xcrun vtool -show-build "$binary" | awk '$1 == "minos" { print $2 }')" = "$minimum"
         codesign --force --sign - "$app"
         codesign --verify --strict "$app"
-        ditto -c -k --keepParent "$app" "dist/Shadow-Notes-macOS-$arch.zip"
+        ditto -c -k --keepParent "$app" "$stage/$archive"
+        ditto -x -k "$stage/$archive" "$stage/check"
+        check="$stage/check/Shadow Notes.app"
+        codesign --verify --strict "$check"
+        cmp "$app/Contents/Info.plist" "$check/Contents/Info.plist"
+        cmp "$app/Contents/MacOS/shadow-notes" "$check/Contents/MacOS/shadow-notes"
+        ditto "$app" "dist/Shadow Notes.app"
+        codesign --verify --strict "dist/Shadow Notes.app"
+        cmp "$check/Contents/MacOS/shadow-notes" "dist/Shadow Notes.app/Contents/MacOS/shadow-notes"
+        mv -f "$stage/$archive" "dist/$archive"
         ;;
     Linux)
         root=dist/Shadow-Notes

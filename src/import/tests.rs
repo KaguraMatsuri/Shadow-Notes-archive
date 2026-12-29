@@ -17,6 +17,20 @@ fn backup(items: Vec<Value>) -> Value {
 }
 
 #[test]
+fn zip_rejects_ambiguous_root_manifests() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("notes.zip");
+    let mut archive = ZipWriter::new(File::create(&path)?);
+    for name in ["export.json", "原始导出.txt"] {
+        archive.start_file(name, SimpleFileOptions::default())?;
+        serde_json::to_writer(&mut archive, &backup(vec![]))?;
+    }
+    archive.finish()?;
+    assert_eq!(manifest(&path).unwrap_err().to_string(), "import_invalid");
+    Ok(())
+}
+
+#[test]
 fn zip_uses_only_the_localized_root_manifest() -> Result<()> {
     let root = tempdir()?;
     let path = root.path().join("notes.zip");
