@@ -35,9 +35,32 @@ public func freeKeyPage(_ page: UnsafeMutableRawPointer) {
 // requested operation are never interpreted as a change in hardware support.
 @_cdecl("shadow_device_capability")
 public func capability() -> Int32 {
-    guard SecureEnclave.isAvailable else { return 0 }
-    if #available(macOS 26, *) { return 1 }
-    return 2
+    guard #available(macOS 26, *), SecureEnclave.isAvailable else { return 0 }
+    var brand = [UInt8](repeating: 0, count: 128)
+    var length = brand.count
+    guard sysctlbyname("machdep.cpu.brand_string", &brand, &length, nil, 0) == 0,
+          length > 0, length <= brand.count else { return 0 }
+    let name = String(decoding: brand.prefix(while: { $0 != 0 }), as: UTF8.self)
+    guard name.hasPrefix("Apple M"), let model = name.dropFirst(7).split(separator: " ").first,
+          let generation = UInt(model), generation > 0 else { return 0 }
+    return 1
+}
+
+// Exercise the native provider without touching a saved binding or prompting.
+@_cdecl("shadow_native_ready")
+public func nativeReady() -> Int32 {
+    guard #available(macOS 26, *), capability() == 1,
+          let access = SecAccessControlCreateWithFlags(nil,
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly, [.privateKeyUsage], nil) else { return 0 }
+    let context = LAContext()
+    context.interactionNotAllowed = true
+    defer { context.invalidate() }
+    do {
+        let key = try SecureEnclave.MLKEM1024.PrivateKey(accessControl: access, authenticationContext: context)
+        let pair = try key.publicKey.encapsulate()
+        let recovered = try key.decapsulate(pair.encapsulated)
+        return recovered.bitCount == 256 && recovered == pair.sharedSecret ? 1 : 0
+    } catch { return 0 }
 }
 
 // Layout of the local device record: 1568 bytes of KEM ciphertext followed by

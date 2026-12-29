@@ -220,6 +220,7 @@ struct Desktop {
     page: Page,
     trash_plan: Option<shadow_notes::TrashPlan>,
     copy_permit: Option<shadow_notes::CopyPermit>,
+    lock_pending: bool,
     busy: bool,
     attachment_job: Option<Arc<shadow_notes::AttachmentTransfer>>,
     moving_storage: bool,
@@ -311,6 +312,7 @@ impl Desktop {
             page: Page::Auth,
             trash_plan: None,
             copy_permit: None,
+            lock_pending: false,
             busy: false,
             attachment_job: None,
             moving_storage: false,
@@ -778,6 +780,7 @@ impl Desktop {
                         this.fail(error, failure, cx);
                     }
                 }
+                this.finish_pending_lock(window, cx);
                 cx.notify();
             });
         })
@@ -826,6 +829,9 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.lock_pending {
+            return v_flex().size_full().bg(cx.theme().background);
+        }
         let page = if self.unlocked {
             motion::PageMotion::sample(&self.page, window, cx)
         } else {
@@ -926,6 +932,16 @@ impl Render for Desktop {
                     this.go(Page::Settings, window, cx);
                 }
             }));
+        #[cfg(target_os = "macos")]
+        if self.unlocked {
+            frame = frame
+                .capture_action(
+                    cx.listener(|this, _: &input::Copy, window, cx| this.watch_copy(window, cx)),
+                )
+                .capture_action(
+                    cx.listener(|this, _: &input::Cut, window, cx| this.watch_copy(window, cx)),
+                );
+        }
         if !cfg!(target_os = "macos") {
             frame = frame.child(
                 div()

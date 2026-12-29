@@ -16,19 +16,28 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+fn valid_new_password(password: &str) -> bool {
+    (6..=256).contains(&password.chars().count())
+}
+
 fn secret(key: &str) -> Result<Zeroizing<String>> {
     let password = Zeroizing::new(rpassword::prompt_password(format!("{}  ", tr(key)))?);
     ensure!(!password.is_empty(), "password_required");
     Ok(password)
 }
 fn run() -> Result<()> {
+    // Other providers must pass a hardware check before their ports can ship.
+    ensure!(cfg!(target_os = "macos"), "unsupported");
     #[cfg(target_os = "macos")]
     {
         unsafe extern "C" {
             fn shadow_disable_core() -> i32;
+            fn shadow_native_ready() -> i32;
         }
         // SAFETY: no arguments, callbacks or retained pointers.
         ensure!(unsafe { shadow_disable_core() } == 0, "storage_error");
+        // SAFETY: the synchronous probe owns its ephemeral test key.
+        ensure!(unsafe { shadow_native_ready() } == 1, "unsupported");
     }
     let mut args = std::env::args_os().skip(1).peekable();
     #[cfg(feature = "desktop")]
@@ -78,6 +87,7 @@ fn run() -> Result<()> {
             ensure!(!vault.exists(), "already_exists");
             let pw = secret("new_password")?;
             ensure!(pw == secret("confirm_password")?, "password_mismatch");
+            ensure!(valid_new_password(&pw), "invalid_password");
             vault.create(&pw, Tier::default())?;
         }
         "restore" => {

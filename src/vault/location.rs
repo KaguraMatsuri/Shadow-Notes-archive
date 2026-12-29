@@ -27,6 +27,16 @@ impl Location {
         })
     }
 
+    pub(super) fn check_known_head(&self, head: &[u8]) -> Result<()> {
+        ensure!(
+            self.expected
+                .as_ref()
+                .is_none_or(|last| *last == store::digest(head)),
+            "conflict"
+        );
+        Ok(())
+    }
+
     pub(super) fn remember(&mut self, head: &[u8]) {
         self.expected = Some(store::digest(head));
     }

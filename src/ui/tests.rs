@@ -418,12 +418,12 @@ fn duplicate_with_password_and_manage_tags(cx: &mut TestAppContext) {
         let pw = d.fields.password.entity_id();
         let confirm = d.fields.confirm.entity_id();
         window.click(("input", pw), cx);
-        window.input("copy", cx);
+        window.input("copy-pass", cx);
         window.click("duplicate", cx);
         assert!(desktop.read(cx).failure.is_some());
         assert_eq!(v.list().unwrap().len(), 1);
         window.click(("input", confirm), cx);
-        window.input("copy", cx);
+        window.input("copy-pass", cx);
         window.click("duplicate", cx);
     })
     .unwrap();
@@ -2791,4 +2791,57 @@ fn switching_between_notes_relocks_nested_folders_and_replays_the_target(cx: &mu
         assert!(view.read(cx).route.is_none());
         assert!(view.read(cx).draft.is_none());
     });
+}
+
+#[gpui_kit::test]
+fn lock_while_busy_finishes_after_work(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.work(window, cx, "storage_error", |_| Ok(()), |_, (), _, _| {});
+            v.lock(window, cx);
+            assert!(v.lock_pending);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    recovery_wait(&view, cx);
+    cx.update(|cx| {
+        let v = view.read(cx);
+        assert!(!v.lock_pending && !v.unlocked && v.draft.is_none());
+        assert!(v.vault.list().is_err());
+    });
+}
+
+#[test]
+fn new_password_character_limits() {
+    for n in [0, 5, 6, 256, 257] {
+        assert_eq!(
+            crate::valid_new_password(&"語".repeat(n)),
+            (6..=256).contains(&n)
+        );
+    }
+    assert!(crate::valid_new_password("aB1%字🙂"));
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn note_copy_timeout_respects_newer_contents(cx: &mut TestAppContext) {
+    use super::recovery::clipboard;
+    let (_dir, handle, view) = motion_window(cx);
+    for replace in [false, true] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| v.watch_copy(window, cx));
+            clipboard::write("sample").unwrap();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(clipboard::text().as_deref(), Some("sample"));
+        if replace {
+            clipboard::write("later").unwrap();
+        }
+        cx.executor().advance_clock(Duration::from_secs(31));
+        cx.run_until_parked();
+        assert_eq!(clipboard::text().as_deref(), replace.then_some("later"));
+    }
 }

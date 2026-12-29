@@ -1012,7 +1012,17 @@ impl Vault {
     // Device configuration never accompanies a vault into a backup.
     fn load_targets(&self, root: &Key) -> Option<Targets> {
         match fs::read(self.dir.join("destinations.snc")) {
-            Ok(bytes) => store::decode(root, "shadow/1/destinations", &bytes).ok(),
+            Ok(bytes) => store::decode(root, "shadow/1/destinations", &bytes)
+                .ok()
+                .or_else(|| {
+                    // A crash after publishing the rotated head can leave the new
+                    // settings staged. Only accept them under the active root.
+                    let staged = self.dir.join("destinations.snc.next");
+                    let bytes = fs::read(&staged).ok()?;
+                    let targets = store::decode(root, "shadow/1/destinations", &bytes).ok()?;
+                    let _ = fs::rename(staged, self.dir.join("destinations.snc"));
+                    Some(targets)
+                }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Targets::default()),
             Err(_) => None,
         }
@@ -1035,6 +1045,9 @@ impl Vault {
         bytes: Vec<u8>,
         full: bool,
     ) -> Result<()> {
+        if room.binding.is_some() {
+            self.location().check_known_head(&bytes)?;
+        }
         room.targets = self.load_targets(&room.root);
         if full {
             room.preload(&self.storage_path())?;
@@ -1125,6 +1138,11 @@ impl Vault {
         let room = guard.room()?;
         let id = room.header.id.to_string();
         let root = room.header.master.unlock(&id, old)?;
+        ensure!(root == *room.root, "invalid_password");
+        if room.binding.is_some() {
+            return self.rotate_password(room, new, tier, &device::System);
+        }
+        // Legacy recovery envelopes directly wrap the root.
         let master = Master::new(&id, new, tier, &root)?;
         self.commit_password(room, master, &device::System)
     }

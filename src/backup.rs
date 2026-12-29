@@ -42,6 +42,8 @@ pub struct WebDav {
 }
 impl Drop for WebDav {
     fn drop(&mut self) {
+        self.url.zeroize();
+        self.username.zeroize();
         self.password.zeroize()
     }
 }

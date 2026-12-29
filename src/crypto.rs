@@ -44,9 +44,9 @@ impl From<Key> for LockedKey {
     fn from(key: Key) -> Self {
         #[cfg(target_os = "macos")]
         // SAFETY: a successful allocation returns a distinct, page-aligned,
-        // writable mapping larger than Key. Copy then drop the zeroizing source.
+        // writable mapping larger than Key. Copy directly so the source still zeroizes.
         if let Some(page) = std::ptr::NonNull::new(unsafe { shadow_key_page() }.cast::<Key>()) {
-            unsafe { page.as_ptr().write(key.clone()) };
+            unsafe { std::ptr::copy_nonoverlapping(&key, page.as_ptr(), 1) };
             return Self(KeyStorage::Wired(page));
         }
         Self(KeyStorage::Active(key))

@@ -26,7 +26,7 @@ fn main() {
             "-emit-library",
             "-static",
             "-target",
-            &format!("{arch}-apple-macos15.0"),
+            &format!("{arch}-apple-macos26.0"),
             "-sdk",
             sdk.trim(),
             "-module-name",

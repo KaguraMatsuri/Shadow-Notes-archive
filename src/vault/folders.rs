@@ -53,13 +53,22 @@ impl Catalog {
     // Reparent only the outer layer. Independent note and child-folder
     // passwords remain intact, including when the child has never been opened.
     pub(super) fn rebind(&mut self, previous: &Self, root: &Key) -> Result<Vec<String>> {
+        self.rebind_roots(previous, root, root)
+    }
+
+    pub(super) fn rebind_roots(
+        &mut self,
+        previous: &Self,
+        old_root: &Key,
+        root: &Key,
+    ) -> Result<Vec<String>> {
         let mut changed = Vec::new();
         for id in self.rows.keys().cloned().collect::<Vec<_>>() {
             let Some(old) = previous.rows.get(&id) else {
                 continue;
             };
             let row = &self.rows[&id];
-            let from = previous.parent_key(root, old.entry.folder_id.as_deref())?;
+            let from = previous.parent_key(old_root, old.entry.folder_id.as_deref())?;
             let to = self.parent_key(root, row.entry.folder_id.as_deref())?;
             if from != to {
                 let envelope = row.key.reparent(from, to, &note_context(&id))?;
@@ -68,7 +77,7 @@ impl Catalog {
         }
         for id in self.locks.keys().cloned().collect::<Vec<_>>() {
             if previous.locks.contains_key(&id) {
-                let from = previous.outer_key(root, &id)?;
+                let from = previous.outer_key(old_root, &id)?;
                 let to = self.outer_key(root, &id)?;
                 if from != to {
                     let envelope = self.locks[&id].envelope.reparent(from, to, &context(&id))?;

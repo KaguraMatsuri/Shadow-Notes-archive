@@ -139,12 +139,13 @@ impl Vault {
             }
             return Ok(());
         }
-        let preference = if enabled.is_none() && initialized {
-            if !local.quick.try_exists()? {
+        let preference = if enabled.is_none() && (initialized || room.sealed.password_login) {
+            let Ok(bytes) = local.read() else {
+                return Ok(());
+            };
+            if !local.enabled(room, &bytes) {
                 return Ok(());
             }
-            let bytes = local.read()?;
-            ensure!(local.enabled(room, &bytes), "authentication_failed");
             bytes
         } else {
             local.preference(room)?
@@ -177,11 +178,14 @@ impl Vault {
         silent: &dyn Device,
         presence: &dyn Device,
     ) -> Result<Room> {
+        // Check before repairing or migrating device-local preferences.
+        self.location().check_known_head(bytes)?;
         let id = store::digest(bytes.get(..bound::PREFIX).context("invalid_data")?);
         let local = Local::new(&self.dir, &id);
         if !self.dir.join(&local.outer).try_exists()? {
-            let room = Binding::unlock(&self.dir, presence, bytes, password)?;
-            local.migrate(&room)?;
+            let mut room = Binding::unlock(&self.dir, presence, bytes, password)?;
+            room.sealed.password_login = true;
+            let _ = local.migrate(&room);
             return Ok(room);
         }
         let (key, record) = match device::release_record(&self.dir, silent, &local.outer) {
@@ -196,14 +200,16 @@ impl Vault {
                     // A read-only device must still be able to open its notes.
                     room.sealed.device = self.write_silent(&local, binding, silent).ok();
                 }
-                local.migrate(&room)?;
+                room.sealed.password_login = true;
+                let _ = local.migrate(&room);
                 return Ok(room);
             }
         };
         let (head, binding) = Binding::decode_head(bytes, key)?;
         let mut room = Room::from_head(head, Unlock::Password(password), Some(binding))?;
         room.sealed.device = Some(record);
-        local.migrate(&room)?;
+        room.sealed.password_login = true;
+        let _ = local.migrate(&room);
         Ok(room)
     }
     pub fn unlock_app_system(&self) -> Result<()> {
@@ -238,6 +244,61 @@ impl Vault {
         room.sealed.app = Some(session.clone());
         self.activate_room(&mut state, room, bytes, true)
     }
+    pub(super) fn rotate_password(
+        &self,
+        room: &mut Room,
+        password: &str,
+        tier: Tier,
+        device: &dyn Device,
+    ) -> Result<()> {
+        let binding = room.binding.as_ref().context("unsupported")?;
+        let local = Local::new(&self.dir, &binding.id());
+        let root = LockedKey::from(crypto::new_key());
+        let master = Master::new(&room.header.id.to_string(), password, tier, &root)?;
+        let mut catalog = room.catalog.clone();
+        catalog.rebind_roots(&room.catalog, &room.root, &root)?;
+        let settings = self.dir.join("destinations.snc");
+        let staged = self.dir.join("destinations.snc.next");
+        let migrate = settings.try_exists()?;
+        if migrate {
+            let targets = room.targets.as_ref().context("invalid_data")?;
+            store::atomic(
+                &staged,
+                &store::encode(&root, "shadow/1/destinations", targets)?,
+            )?;
+        }
+        // Hold the state mutex across publication. No observer sees a new
+        // root together with the previous catalog.
+        let prior = std::mem::replace(&mut room.root, root);
+        let commit = (|| -> Result<_> {
+            let next = room
+                .sealed
+                .app
+                .as_ref()
+                .map(|_| Session::new(room, &master, local.preference(room)?, device))
+                .transpose()?;
+            room.commit(self, catalog, Some(master))?;
+            Ok(next)
+        })();
+        let next = match commit {
+            Err(error) => {
+                room.root = prior;
+                if migrate {
+                    let _ = fs::remove_file(staged);
+                }
+                return Err(error);
+            }
+            Ok(next) => next,
+        };
+        if migrate {
+            let _ = fs::rename(staged, settings);
+        }
+        // Never report a failed password change after the head is durable.
+        // An unavailable optional preference leaves password-only access.
+        room.sealed.app = next.filter(|s| store::atomic(&local.quick, &s.preference).is_ok());
+        Ok(())
+    }
+
     pub(super) fn commit_password(
         &self,
         room: &mut Room,
@@ -266,7 +327,7 @@ mod tests {
             device::DeviceSecurity::Native
         }
         fn enroll(&self) -> Result<(Vec<u8>, Key)> {
-            unreachable!()
+            anyhow::bail!("system_cancelled")
         }
         fn open(&self, _: &[u8]) -> Result<Key> {
             anyhow::bail!("system_cancelled")
@@ -321,6 +382,96 @@ mod tests {
             .output()?;
         assert!(output.status.success(), "{output:?}");
         assert!(String::from_utf8(output.stdout)?.contains("1 passed"));
+        Ok(())
+    }
+
+    #[test]
+    fn app_unlock_lost_record_and_oversized_preference_stay_disabled() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let v = Vault::open(d.path())?;
+        let silent = Fixture(crypto::new_key());
+        let presence = Fixture(crypto::new_key());
+        let binding = Binding::new(&crypto::new_key())?;
+        let local = Local::new(d.path(), &binding.id());
+        v.initialize("fixture", Tier::Low, 3, None, Some((binding, &presence)))?;
+        v.configure_app(Some(false), &silent, &presence)?;
+        v.lock()?;
+        let bytes = fs::read(v.head_path()?)?;
+        fs::remove_file(d.path().join(&local.outer))?;
+        for n in [0, 16384, 16385] {
+            if n > 0 {
+                fs::write(&local.quick, vec![0; n])?;
+            }
+            let room = v.password_room(&bytes, "fixture", &silent, &presence)?;
+            v.activate_room(&mut *v.state()?, room, bytes.clone(), true)?;
+            v.configure_app(None, &silent, &presence)?;
+            assert!(!v.app_unlock_enabled());
+            v.lock()?;
+            assert!(v.unlock_app_on(&silent, &presence).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn app_unlock_rotation_preserves_nested_factors_and_rejects_stale_head() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let v = Vault::open(dir.path())?;
+        let silent = Fixture(crypto::new_key());
+        let presence = Fixture(crypto::new_key());
+        let recovery = crypto::new_key();
+        let binding = Binding::new(&recovery)?;
+        v.initialize("before", Tier::Low, 3, None, Some((binding, &presence)))?;
+        v.configure_app(Some(true), &silent, &presence)?;
+        v.change_folder(TagChange::Create {
+            name: "folder".into(),
+            parent: None,
+        })?;
+        let folder = v.folders()?[0].id.clone();
+        let mut note = Note::default();
+        note.entry.folder_id = Some(folder.clone());
+        note.body = "fixture".into();
+        let id = v.save(&note)?.entry.id;
+        v.protect(&id, None, None, Some("private"), Tier::Low)?;
+        v.protect_folder(&folder, None, Some("inside"), Tier::Low)?;
+        let path = v.head_path()?;
+        let old_head = fs::read(&path)?;
+        let old = Binding::recover(&old_head, "before", &recovery)?;
+        let settings = dir.path().join("destinations.snc");
+        let original = store::encode(&old.root, "shadow/1/destinations", &Targets::default())?;
+        store::atomic(&settings, &original)?;
+        {
+            let mut state = v.state()?;
+            let room = state.room()?;
+            assert!(
+                v.rotate_password(room, "after!", Tier::Low, &Cancel)
+                    .is_err()
+            );
+            assert_eq!(fs::read(&path)?, old_head);
+            assert!(*old.root == *room.root);
+            v.rotate_password(room, "after!", Tier::Low, &presence)?;
+            assert!(*old.root != *room.root);
+            assert!(v.load_targets(&room.root).is_some());
+            assert!(v.load_targets(&old.root).is_none());
+        }
+        let new_head = fs::read(&path)?;
+        v.lock()?;
+        v.unlock_app_on(&silent, &presence)?;
+        v.unlock_folder(&folder, "inside")?;
+        assert!(v.read(&id, None).is_err());
+        assert_eq!(v.read(&id, Some("private"))?.body, "fixture");
+        v.lock()?;
+        store::atomic(&path, &old_head)?;
+        assert!(
+            v.password_room(&old_head, "before", &silent, &presence)
+                .is_err()
+        );
+        assert!(
+            v.activate_room(&mut *v.state()?, old, old_head, true)
+                .is_err()
+        );
+        assert!(v.list().is_err());
+        store::atomic(&path, &new_head)?;
+        v.unlock_app_on(&silent, &presence)?;
         Ok(())
     }
 

@@ -293,6 +293,7 @@ impl Desktop {
                 self.problem("upgrade_failed", cx);
             }
         }
+        self.finish_pending_lock(window, cx);
         cx.notify();
     }
 }
@@ -365,6 +366,11 @@ pub(super) mod clipboard {
         }
     }
 
+    pub fn change() -> isize {
+        let board = board();
+        unsafe { msg_send![&*board, changeCount] }
+    }
+
     pub fn clear(change: isize) {
         let board = board();
         // Compare the ownership counter without reading anyone else's data.
@@ -387,6 +393,24 @@ pub(super) mod clipboard {
 }
 
 impl Desktop {
+    #[cfg(target_os = "macos")]
+    pub(super) fn watch_copy(&self, window: &Window, cx: &mut Context<Self>) {
+        let before = clipboard::change();
+        cx.defer_in(window, move |_, _, cx| {
+            let change = clipboard::change();
+            if before.checked_add(1) != Some(change) {
+                return;
+            }
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+                clipboard::clear(change);
+            })
+            .detach();
+        });
+    }
+
     #[cfg(target_os = "macos")]
     pub(super) fn copy_recovery(&mut self, cx: &mut Context<Self>) {
         let Some(key) = self.recovery.display.as_ref().filter(|_| !self.busy) else {

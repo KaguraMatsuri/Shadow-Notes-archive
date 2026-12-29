@@ -132,7 +132,7 @@ impl Fields {
     fn connection(&self, cx: &App) -> WebDav {
         WebDav {
             url: self.url.read(cx).value().trim().to_owned(),
-            username: self.username.read(cx).value().to_string(),
+            username: self.username.read(cx).text().to_string(),
             password: self.credential.read(cx).text().to_string(),
         }
     }
@@ -172,6 +172,10 @@ impl Desktop {
         let password = self.fields.value(cx);
         if !allow_empty && password.is_empty() {
             self.problem("password_required", cx);
+            return None;
+        }
+        if !password.is_empty() && !crate::valid_new_password(&password) {
+            self.problem("invalid_password", cx);
             return None;
         }
         if self.fields.confirm.read(cx).text() != password.as_str() {
@@ -238,8 +242,21 @@ impl Desktop {
         );
     }
 
+    pub(super) fn finish_pending_lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.busy && std::mem::take(&mut self.lock_pending) {
+            self.lock(window, cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.unlocked || self.busy {
+        if !self.unlocked {
+            return;
+        }
+        if self.busy {
+            self.lock_pending = true;
+            self.focus.focus(window, cx);
+            cx.notify();
             return;
         }
         let saved = self.flush(cx);
@@ -955,6 +972,7 @@ impl Desktop {
                     this.folder = parent.map_or(Folder::All, Folder::Directory);
                     this.go(Page::Library, window, cx);
                     this.refresh(cx);
+                    this.app_system = this.vault.app_unlock_enabled();
                     this.notice = Some(tr("password_saved"));
                 },
             );
@@ -972,6 +990,7 @@ impl Desktop {
                 move |v| v.change_password(&old, &new, tier),
                 |this, _, window, cx| {
                     this.go(Page::Settings, window, cx);
+                    this.app_system = this.vault.app_unlock_enabled();
                     this.notice = Some(tr("password_saved"));
                 },
             );
@@ -1177,6 +1196,10 @@ impl Desktop {
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 cx.notify();
+                if this.lock_pending {
+                    this.finish_pending_lock(window, cx);
+                    return;
+                }
                 let Some(file) = file else {
                     return;
                 };

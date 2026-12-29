@@ -6,7 +6,7 @@ os=$(uname -s)
 arch=$(uname -m)
 if [ "$os" = Darwin ]; then
     test "$arch" = arm64
-    export MACOSX_DEPLOYMENT_TARGET=15.0
+    export MACOSX_DEPLOYMENT_TARGET=26.0
 fi
 cargo build --release --locked --bin shadow-notes
 mkdir -p dist
