@@ -83,6 +83,7 @@
   "settings": "设置",
   "language": "语言",
   "backup": "备份",
+  "export_file": "导出文件",
   "export": "导出",
   "import": "导入",
   "password": "密码",

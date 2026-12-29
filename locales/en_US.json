@@ -83,6 +83,7 @@
   "settings": "Settings",
   "language": "App language",
   "backup": "Backups",
+  "export_file": "Export file",
   "export": "Export",
   "import": "Import",
   "password": "Password",

@@ -83,6 +83,7 @@
   "settings": "Einstellungen",
   "language": "Sprache der App",
   "backup": "Sicherungen",
+  "export_file": "Datei exportieren",
   "export": "Exportieren",
   "import": "Importieren",
   "password": "Passwort",

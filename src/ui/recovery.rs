@@ -25,6 +25,10 @@ enum Event {
 }
 
 pub(super) struct Recovery {
+    #[cfg(target_os = "macos")]
+    pub copied: bool,
+    #[cfg(target_os = "macos")]
+    clip: Option<isize>,
     pub device: DeviceSecurity,
     pub bound: bool,
     pub display: Option<Key>,
@@ -37,6 +41,10 @@ impl Recovery {
     pub fn new() -> Self {
         let device = DeviceSecurity::current();
         Self {
+            #[cfg(target_os = "macos")]
+            copied: false,
+            #[cfg(target_os = "macos")]
+            clip: None,
             device,
             bound: device.supports_bound(),
             display: None,
@@ -49,6 +57,10 @@ impl Recovery {
     pub fn transition(&mut self, page: &Page) {
         if *page != Page::SaveRecovery {
             self.display = None;
+            #[cfg(target_os = "macos")]
+            {
+                self.copied = false;
+            }
         }
         if !matches!(page, Page::SaveRecovery | Page::ConfirmRecovery) {
             self.pending = None;
@@ -282,5 +294,134 @@ impl Desktop {
             }
         }
         cx.notify();
+    }
+}
+
+fn grouped(key: &[u8; 32]) -> Zeroizing<String> {
+    use std::fmt::Write;
+    let mut text = Zeroizing::new(String::with_capacity(71));
+    for (i, byte) in key.iter().enumerate() {
+        if i != 0 && i % 4 == 0 {
+            text.push(' ');
+        }
+        write!(text, "{byte:02x}").expect("string write");
+    }
+    text
+}
+
+pub(super) fn export_key(path: &std::path::Path, key: &[u8; 32]) -> Result<()> {
+    use anyhow::{Context as _, ensure};
+    use std::io::Write;
+    ensure!(
+        path.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("txt")),
+        "invalid_target"
+    );
+    let parent = path.parent().context("invalid_target")?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(grouped(key).as_bytes())?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path).map_err(|e| {
+        if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+            anyhow::anyhow!("already_exists")
+        } else {
+            anyhow::anyhow!("storage_error")
+        }
+    })?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) mod clipboard {
+    use objc2::{
+        class, msg_send,
+        rc::Retained,
+        runtime::{AnyObject, Bool},
+    };
+    use objc2_foundation::NSString;
+
+    // All calls originate on the AppKit thread. Tests never use the general board.
+    fn board() -> Retained<AnyObject> {
+        #[cfg(test)]
+        unsafe {
+            let name = NSString::from_str(&format!("shadow-test-{}", std::process::id()));
+            msg_send![class!(NSPasteboard), pasteboardWithName: &*name]
+        }
+        #[cfg(not(test))]
+        unsafe {
+            msg_send![class!(NSPasteboard), generalPasteboard]
+        }
+    }
+
+    pub fn write(text: &str) -> Option<isize> {
+        let board = board();
+        let value = NSString::from_str(text);
+        let kind = NSString::from_str("public.utf8-plain-text");
+        // NSPasteboardContentsCurrentHostOnly. Record ownership before supplying data.
+        unsafe {
+            let change: isize = msg_send![&*board, prepareForNewContentsWithOptions: 1usize];
+            let ok: Bool = msg_send![&*board, setString: &*value, forType: &*kind];
+            ok.as_bool().then_some(change)
+        }
+    }
+
+    pub fn clear(change: isize) {
+        let board = board();
+        // Compare the ownership counter without reading anyone else's data.
+        unsafe {
+            let current: isize = msg_send![&*board, changeCount];
+            if current == change {
+                let _: isize = msg_send![&*board, clearContents];
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn text() -> Option<String> {
+        let board = board();
+        let kind = NSString::from_str("public.utf8-plain-text");
+        let value: Option<Retained<NSString>> =
+            unsafe { msg_send![&*board, stringForType: &*kind] };
+        value.map(|s| s.to_string())
+    }
+}
+
+impl Desktop {
+    #[cfg(target_os = "macos")]
+    pub(super) fn copy_recovery(&mut self, cx: &mut Context<Self>) {
+        let Some(key) = self.recovery.display.as_ref().filter(|_| !self.busy) else {
+            return;
+        };
+        let Some(change) = clipboard::write(&grouped(key)) else {
+            self.problem("storage_error", cx);
+            return;
+        };
+        self.failure = None;
+        self.recovery.copied = true;
+        self.recovery.clip = Some(change);
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.recovery.clip == Some(change) {
+                    this.recovery.copied = false;
+                    cx.notify();
+                }
+            });
+            cx.background_executor()
+                .timer(Duration::from_secs(28))
+                .await;
+            clipboard::clear(change);
+        })
+        .detach();
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Recovery {
+    fn drop(&mut self) {
+        if let Some(change) = self.clip.take() {
+            clipboard::clear(change);
+        }
     }
 }

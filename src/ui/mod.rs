@@ -815,6 +815,18 @@ impl Render for Desktop {
             .text_color(colors.foreground)
             .text_sm()
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                use gpui_component::WindowExt as _;
+                if event.keystroke.key == "escape"
+                    && event.keystroke.modifiers == Modifiers::default()
+                    && matches!(this.page, Page::SaveRecovery | Page::ConfirmRecovery)
+                    && !this.busy
+                    && !window.has_active_dialog(cx)
+                {
+                    this.back(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(|this, _: &input::Paste, window, cx| {
                 if this.page != Page::Library
                     || !this.preview

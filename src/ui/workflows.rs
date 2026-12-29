@@ -132,6 +132,7 @@ impl Fields {
 }
 
 pub(super) enum Picker {
+    RecoveryKey,
     AddFile,
     BackupFolder,
     ImportFile,
@@ -987,6 +988,23 @@ impl Desktop {
         );
     }
 
+    pub(super) fn request_key_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        confirm_action(
+            window,
+            cx,
+            tr("export_file"),
+            tr("export_warning"),
+            move |window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.page == Page::SaveRecovery && this.recovery.display.is_some() {
+                        this.pick(Picker::RecoveryKey, window, cx);
+                    }
+                });
+            },
+        );
+    }
+
     pub(super) fn pick(&mut self, task: Picker, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -996,6 +1014,13 @@ impl Desktop {
         cx.spawn_in(window, async move |weak, cx| {
             let picker = rfd::AsyncFileDialog::new();
             let file = match &task {
+                Picker::RecoveryKey => {
+                    picker
+                        .add_filter("TXT", &["txt"])
+                        .set_file_name(format!("{}.txt", tr("recovery_key")))
+                        .save_file()
+                        .await
+                }
                 Picker::ImportDirectory | Picker::BackupFolder | Picker::Restore => {
                     picker.pick_folder().await
                 }
@@ -1016,6 +1041,18 @@ impl Desktop {
                 };
                 let path = file.path().to_owned();
                 match task {
+                    Picker::RecoveryKey => {
+                        let Some(key) = this.recovery.display.clone() else {
+                            return;
+                        };
+                        this.work(
+                            window,
+                            cx,
+                            "storage_error",
+                            move |_| recovery::export_key(&path, &key),
+                            |this, (), _, _| this.notice = Some(tr("export_success")),
+                        );
+                    }
                     Picker::AddFile => this.go(Page::AddAttachment(path), window, cx),
                     Picker::ImportFile => this.transfer.source = Some(path),
                     Picker::Restore if this.page.bound_restore() => {

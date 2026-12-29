@@ -83,6 +83,7 @@
   "settings": "設定",
   "language": "アプリ言語",
   "backup": "バックアップ",
+  "export_file": "ファイルをエクスポート",
   "export": "エクスポート",
   "import": "インポート",
   "password": "パスワード",

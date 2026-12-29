@@ -83,6 +83,7 @@
   "settings": "Paramètres",
   "language": "Langue de l’application",
   "backup": "Sauvegardes",
+  "export_file": "Exporter le fichier",
   "export": "Exporter",
   "import": "Importer",
   "password": "Mot de passe",

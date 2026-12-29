@@ -602,6 +602,34 @@ impl Desktop {
             .child(tr("recovery_once"))
             .child(key)
             .child(
+                h_flex()
+                    .gap_2()
+                    .children({
+                        #[cfg(target_os = "macos")]
+                        let button = Some(
+                            Button::new("copy-recovery")
+                                .label(tr("copy"))
+                                .flex_1()
+                                .disabled(self.busy)
+                                .when(self.recovery.copied, |b| b.icon(Glyph::Check))
+                                .on_click(cx.listener(|this, _, _, cx| this.copy_recovery(cx))),
+                        );
+                        #[cfg(not(target_os = "macos"))]
+                        let button = None::<Button>;
+                        button
+                    })
+                    .child(
+                        Button::new("export_file")
+                            .label(tr("export_file"))
+                            .icon(Glyph::Download)
+                            .flex_1()
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.request_key_export(window, cx)
+                            })),
+                    ),
+            )
+            .child(
                 div()
                     .text_color(cx.theme().danger)
                     .child(tr("recovery_loss")),

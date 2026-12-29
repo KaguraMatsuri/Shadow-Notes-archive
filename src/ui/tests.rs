@@ -883,6 +883,72 @@ fn recovery_key_only_accepts_exact_hex_bytes() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn recovery_copy_export_and_escape(cx: &mut TestAppContext) {
+    use super::gpui_component::WindowExt as _;
+    use super::recovery::{clipboard, decode, export_key};
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::open_active(dir.path()).unwrap());
+    let (handle, view) = recovery_window(vault.clone(), cx);
+    let path = dir.path().join("test.txt");
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.start_recovery(zeroize::Zeroizing::new("fixture".to_owned()), window, cx)
+        });
+        window.render_frame(cx);
+        window.click("copy-recovery", cx);
+        let key = view.read(cx).recovery.display.clone().unwrap();
+        let text = clipboard::text().unwrap();
+        assert!(text.len() == 71 && decode(&text) == Some(key.clone()));
+        export_key(&path, &key).unwrap();
+        assert!(export_key(&path, &[0; 32]).is_err());
+        assert!(std::fs::read_to_string(&path).unwrap() == text);
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(31));
+    cx.run_until_parked();
+    assert!(clipboard::text().is_none());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("copy-recovery", cx);
+        clipboard::write("other").unwrap();
+        window.click("export_file", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(31));
+    cx.run_until_parked();
+    assert!(clipboard::text().as_deref() == Some("other"));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(400));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert!(view.read(cx).page == Page::SaveRecovery);
+        window.press("escape", cx);
+        assert!(view.read(cx).page == Page::Auth);
+        assert!(view.read(cx).recovery.display.is_none());
+        view.update(cx, |v, cx| {
+            v.start_recovery(zeroize::Zeroizing::new("fixture".to_owned()), window, cx)
+        });
+        window.render_frame(cx);
+        window.click("recovery_saved", cx);
+        window.press("escape", cx);
+        assert!(view.read(cx).page == Page::Auth);
+        assert!(!vault.exists());
+    })
+    .unwrap();
+}
+
 fn recovery_window(
     vault: Arc<Vault>,
     cx: &mut TestAppContext,

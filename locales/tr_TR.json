@@ -83,6 +83,7 @@
   "settings": "Ayarlar",
   "language": "Uygulama dili",
   "backup": "Yedekler",
+  "export_file": "Dosyayı dışa aktar",
   "export": "Dışa aktar",
   "import": "İçe aktar",
   "password": "Parola",

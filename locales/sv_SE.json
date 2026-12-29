@@ -83,6 +83,7 @@
   "settings": "Inställningar",
   "language": "Appspråk",
   "backup": "Säkerhetskopior",
+  "export_file": "Exportera fil",
   "export": "Exportera",
   "import": "Importera",
   "password": "Lösenord",
