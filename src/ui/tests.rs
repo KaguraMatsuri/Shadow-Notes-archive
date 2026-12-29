@@ -2405,6 +2405,40 @@ fn drag_folder_sidebar(cx: &mut TestAppContext) {
             })
             .unwrap();
     }
+    use gpui_kit::{MouseButton::Left, test::TestEventExt};
+    // A stationary pointer just inside the bottom insertion zone must never
+    // turn into a request to nest B inside A as the indicator animates.
+    cx.update_window(handle.into(), |_, w, cx| {
+        view.update(cx, |v, cx| v.refresh(cx));
+        w.render_frame(cx);
+        let target = w.find(("folder-node", 0usize)).bounds();
+        let source = w.find(("folder-node", 1usize)).bounds();
+        let from = source.center();
+        let mut to = target.center();
+        to.y = target.origin.y + px(25.);
+        w.pointer_move(from, None, cx);
+        w.pointer_down(from, Left, cx);
+        w.pointer_move(target.center(), Some(Left), cx);
+        for _ in 0..4 {
+            w.pointer_move(to, Some(Left), cx);
+            assert_eq!(
+                view.read(cx).folder_hover.as_ref().map(|(_, z)| *z),
+                Some(1)
+            );
+            assert_eq!(w.find(("folder-node", 0usize)).bounds(), target);
+            assert_eq!(w.find(("folder-node", 1usize)).bounds(), source);
+        }
+        w.pointer_up(to, Left, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        vault
+            .folders()
+            .unwrap()
+            .iter()
+            .all(|node| node.parent.is_none())
+    );
     for offset in [13., 0., -78.] {
         cx.update_window(handle.into(), |_, window, cx| {
             view.update(cx, |v, cx| v.refresh(cx));

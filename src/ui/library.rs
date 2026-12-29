@@ -1248,8 +1248,8 @@ impl Desktop {
                     .as_ref()
                     .filter(|(id, _)| cx.has_active_drag() && *id == node.id)
                     .map(|(_, z)| *z);
-                let gap = gpui_kit::base::transition(
-                    (format!("folder-gap:{}", node.id), "space"),
+                let indicator = gpui_kit::base::transition(
+                    (format!("folder-insert:{}", node.id), "opacity"),
                     zone.unwrap_or_default() as f32,
                     gpui_kit::base::Transition::new(motion::HOVER),
                     window,
@@ -1260,10 +1260,20 @@ impl Desktop {
                     div()
                         .id(("folder-node", index))
                         .test_support()
-                        .pt(px((-gap).max(0.) * 5.))
-                        .pb(px(gap.max(0.) * 5.))
-                        .when(zone == Some(-1), |r| r.border_t_2().border_color(blue))
-                        .when(zone == Some(1), |r| r.border_b_2().border_color(blue))
+                        // Keep the hit area stable while the insertion line fades.
+                        .relative()
+                        .when(indicator != 0., |row| {
+                            row.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(2.))
+                                    .when(indicator < 0., |line| line.top_0())
+                                    .when(indicator > 0., |line| line.bottom_0())
+                                    .bg(blue.opacity(indicator.abs())),
+                            )
+                        })
                         .when(zone == Some(0), |r| r.bg(blue.opacity(0.12)))
                         .on_drag(FolderDrag(source, node.name.clone()), |item, _, _, cx| {
                             cx.new(|_| item.clone())
@@ -2527,7 +2537,13 @@ impl Render for NoteDrag {
 struct FolderDrag(String, String);
 impl Render for FolderDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().bg(cx.theme().background).px_2().child(self.1.clone())
+        div()
+            .rounded_md()
+            .bg(cx.theme().sidebar_accent)
+            .text_color(cx.theme().sidebar_accent_foreground)
+            .text_sm()
+            .px_2()
+            .child(self.1.clone())
     }
 }
 impl Desktop {
