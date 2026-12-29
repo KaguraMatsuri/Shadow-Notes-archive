@@ -135,6 +135,11 @@ impl Desktop {
     fn title(&self) -> String {
         let key = match &self.page {
             Page::Auth => return NAME.to_string(),
+            Page::SaveRecovery => "save_recovery_key",
+            Page::ConfirmRecovery => "reenter_recovery_key",
+            Page::Upgrade | Page::UpgradePassword | Page::Upgrading | Page::Verifying => {
+                "upgrade_vault"
+            }
             Page::Migration(p) => {
                 if p.attachment.is_some() {
                     "unlock_attachment"
@@ -170,7 +175,8 @@ impl Desktop {
             Page::Import if self.transfer.preview.is_some() => "import_preview",
             Page::Import => "import",
             Page::Restore => "restore_backup",
-            Page::RestoreWebDav => "webdav",
+            Page::RestoreBound => "restore_bound",
+            Page::RestoreWebDav | Page::RestoreBoundWebDav => "webdav",
             Page::Library => "general",
             Page::UnlockFolder(_) => "unlock",
             Page::FolderPassword(id) => {
@@ -211,6 +217,45 @@ impl Desktop {
                         .child(self.confirm("save", cx)),
                 ),
             Page::Auth => self.login(cx),
+            Page::SaveRecovery => self.save_recovery(cx),
+            Page::ConfirmRecovery => v_flex()
+                .gap_4()
+                .child(self.field("recovery_key", &self.fields.password, true, cx))
+                .child(self.confirm(
+                    if self.unlocked {
+                        "upgrade_vault"
+                    } else {
+                        "confirm_create"
+                    },
+                    cx,
+                )),
+            Page::Upgrade => v_flex()
+                .gap_3()
+                .child(tr("upgrade_hint"))
+                .child(hint(tr("upgrade_space"), cx))
+                .child(hint(tr("upgrade_passwords"), cx))
+                .when(!self.recovery.device.supports_bound(), |v| {
+                    v.child(tr("device_unavailable"))
+                })
+                .child(self.field("app_password", &self.fields.password, true, cx))
+                .child(
+                    self.confirm("upgrade_vault", cx)
+                        .disabled(self.busy || !self.recovery.device.supports_bound()),
+                ),
+            Page::UpgradePassword => v_flex()
+                .gap_4()
+                .when_some(self.recovery.prompt.as_ref(), |v, p| {
+                    v.child(div().truncate().child(p.name.to_string()))
+                        .child(self.field(p.label, &self.fields.password, true, cx))
+                })
+                .child(self.confirm("unlock", cx)),
+            Page::Upgrading | Page::Verifying => {
+                v_flex().child(tr(if self.page == Page::Verifying {
+                    "verifying_upgrade"
+                } else {
+                    "upgrading"
+                }))
+            }
             Page::Migration(p) => v_flex()
                 .gap_4()
                 .child(div().truncate().child(p.title.clone()))
@@ -361,9 +406,9 @@ impl Desktop {
                 })
                 .child(self.confirm("delete_forever", cx).danger()),
             Page::Backups => self.backup_panel(cx),
-            Page::WebDav | Page::RestoreWebDav => self.connection(cx),
+            Page::WebDav | Page::RestoreWebDav | Page::RestoreBoundWebDav => self.connection(cx),
             Page::Import => self.import_panel(cx),
-            Page::Restore => self.restore_panel(cx),
+            Page::Restore | Page::RestoreBound => self.restore_panel(cx),
             Page::Library => unreachable!(),
         };
         let width = match self.page {
@@ -497,6 +542,74 @@ impl Desktop {
             .into_any_element()
     }
 
+    fn protection(&self, cx: &Context<Self>) -> Div {
+        let available = self.recovery.device.supports_bound();
+        let mut choices = v_flex().gap_2().w_full().child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .child(tr("protection_method")),
+        );
+        for (bound, key, detail) in [
+            (
+                true,
+                "device_bound",
+                if available {
+                    "device_bound_hint"
+                } else {
+                    "device_unavailable"
+                },
+            ),
+            (false, "password_only", "password_only_hint"),
+        ] {
+            choices = choices
+                .child(
+                    gpui_component::radio::Radio::new(key)
+                        .label(tr(key))
+                        .checked(self.recovery.bound == bound)
+                        .disabled(self.busy || (bound && !available))
+                        .on_change(cx.listener(move |this, _, _, cx| {
+                            this.recovery.bound = bound;
+                            cx.notify();
+                        })),
+                )
+                .child(hint(tr(detail), cx));
+        }
+        choices
+    }
+
+    fn save_recovery(&self, cx: &Context<Self>) -> Div {
+        let mut key = v_flex()
+            .gap_1()
+            .p_3()
+            .items_center()
+            .rounded(cx.theme().radius)
+            .bg(cx.theme().muted)
+            .font_family(cx.theme().mono_font_family.clone());
+        if let Some(bytes) = &self.recovery.display {
+            for row in bytes.as_chunks::<16>().0 {
+                key = key.child(
+                    h_flex().gap_3().children(
+                        row.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|group| div().child(hex::encode(group))),
+                    ),
+                );
+            }
+        }
+        v_flex()
+            .gap_4()
+            .child(tr("recovery_once"))
+            .child(key)
+            .child(
+                div()
+                    .text_color(cx.theme().danger)
+                    .child(tr("recovery_loss")),
+            )
+            .child(hint(tr("recovery_password"), cx))
+            .child(self.confirm("recovery_saved", cx))
+    }
+
     fn login(&self, cx: &Context<Self>) -> Div {
         let mut content = v_flex().w_full().gap_4();
         if self.exists {
@@ -522,6 +635,7 @@ impl Desktop {
             }
         } else {
             content = content
+                .child(self.protection(cx))
                 .child(self.new_password("app_password", cx))
                 .child(hint(tr("password_no_recovery"), cx))
                 .child(self.confirm("create_vault", cx))
@@ -542,9 +656,13 @@ impl Desktop {
             ("appearance", Glyph::SlidersHorizontal, Page::Appearance),
             ("language", Glyph::Languages, Page::Language),
             ("app_password", Glyph::KeyRound, Page::MasterPassword),
+            ("upgrade_vault", Glyph::ShieldCheck, Page::Upgrade),
             ("backup", Glyph::CloudUpload, Page::Backups),
             ("import", Glyph::FileInput, Page::Import),
         ] {
+            if page == Page::Upgrade && !matches!(self.vault.is_bound(), Ok(false)) {
+                continue;
+            }
             list = list.child(
                 (if self.page == Page::Settings {
                     self.goto(key, icon, page, cx)
@@ -795,16 +913,18 @@ impl Desktop {
     }
 
     fn connection(&self, cx: &Context<Self>) -> Div {
-        let restore = self.page == Page::RestoreWebDav;
-        v_flex()
+        let mut form = v_flex()
             .gap_3()
             .child(self.field("server_url", &self.fields.url, false, cx))
             .child(self.field("username", &self.fields.username, false, cx))
-            .child(self.field("webdav_password", &self.fields.credential, true, cx))
-            .when(restore, |form| {
-                form.child(self.field("app_password", &self.fields.password, true, cx))
-            })
-            .child(self.confirm(if restore { "restore_backup" } else { "save" }, cx))
+            .child(self.field("webdav_password", &self.fields.credential, true, cx));
+        if self.page == Page::WebDav {
+            return form.child(self.confirm("save", cx));
+        }
+        if self.page.bound_restore() {
+            form = form.child(hint(tr("restore_bound_hint"), cx));
+        }
+        self.restore_fields(form, true, cx)
     }
 
     fn backup_panel(&self, cx: &Context<Self>) -> Div {
@@ -948,9 +1068,29 @@ impl Desktop {
             })
     }
 
+    fn restore_fields(&self, form: Div, ready: bool, cx: &Context<Self>) -> Div {
+        let form = form.child(self.field("app_password", &self.fields.password, true, cx));
+        if !self.page.bound_restore() {
+            return form.child(
+                self.confirm("restore_backup", cx)
+                    .disabled(self.busy || !ready),
+            );
+        }
+        let available = self.recovery.device.supports_bound();
+        form.child(self.field("recovery_key", &self.fields.confirm, true, cx))
+            .child(hint(tr("restore_bind_hint"), cx))
+            .when(!available, |v| v.child(tr("device_unavailable")))
+            .child(
+                self.confirm("restore_and_bind", cx)
+                    .disabled(self.busy || !ready || !available),
+            )
+    }
+
     fn restore_panel(&self, cx: &Context<Self>) -> Div {
-        v_flex()
+        let bound = self.page.bound_restore();
+        let form = v_flex()
             .gap_3()
+            .when(bound, |v| v.child(hint(tr("restore_bound_hint"), cx)))
             .child(self.source(true, cx))
             .children(
                 self.transfer
@@ -970,16 +1110,23 @@ impl Desktop {
                                 cx.notify();
                             }))
                     }),
-            )
-            .child(self.field("app_password", &self.fields.password, true, cx))
+            );
+        let webdav = if bound {
+            Page::RestoreBoundWebDav
+        } else {
+            Page::RestoreWebDav
+        };
+        self.restore_fields(form, self.transfer.source.is_some(), cx)
             .child(
-                self.confirm("restore_backup", cx)
-                    .disabled(self.busy || self.transfer.source.is_none()),
-            )
-            .child(
-                self.goto("webdav", Glyph::CloudDownload, Page::RestoreWebDav, cx)
+                self.goto("webdav", Glyph::CloudDownload, webdav, cx)
                     .label(tr("webdav")),
             )
+            .when(!bound, |v| {
+                v.child(
+                    self.goto("restore_bound", Glyph::ShieldCheck, Page::RestoreBound, cx)
+                        .label(tr("restore_bound")),
+                )
+            })
     }
 
     fn import_panel(&self, cx: &Context<Self>) -> Div {

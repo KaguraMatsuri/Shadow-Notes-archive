@@ -6,6 +6,7 @@ mod library;
 mod media;
 mod motion;
 mod panels;
+mod recovery;
 #[cfg(all(test, feature = "desktop-tests"))]
 mod tests;
 #[cfg(target_os = "macos")]
@@ -107,7 +108,7 @@ fn init_ui(cx: &mut App) {
 }
 
 pub fn run() -> Result<()> {
-    let vault = Arc::new(Vault::open(data_dir()?.join("vault"))?);
+    let vault = Arc::new(Vault::open_active(data_dir()?)?);
     let preference = i18n::load_preference();
     i18n::set_language(&preference);
     gpui_kit::application()
@@ -146,6 +147,12 @@ pub fn run() -> Result<()> {
 #[derive(Clone, PartialEq, Eq)]
 enum Page {
     Auth,
+    SaveRecovery,
+    ConfirmRecovery,
+    Upgrade,
+    UpgradePassword,
+    Upgrading,
+    Verifying,
     Migration(shadow_notes::MigrationPrompt),
     Library,
     Settings,
@@ -181,6 +188,8 @@ enum Page {
     Import,
     Restore,
     RestoreWebDav,
+    RestoreBound,
+    RestoreBoundWebDav,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -226,6 +235,7 @@ struct Desktop {
     menu: Entity<AppMenuBar>,
     focus: FocusHandle,
     fields: Fields,
+    recovery: recovery::Recovery,
     tier: Tier,
     transfer: Transfer,
     timer: Option<Task<()>>,
@@ -307,6 +317,7 @@ impl Desktop {
             menu,
             focus: cx.focus_handle(),
             fields,
+            recovery: recovery::Recovery::new(),
             tier: Tier::Medium,
             transfer: Transfer::default(),
             timer: None,
@@ -478,6 +489,7 @@ impl Desktop {
         self.failure = None;
         self.notice = None;
         self.fields = Fields::new(window, cx);
+        self.recovery.transition(&page);
         self.transfer = Transfer::default();
         self.tier = if self.unlocked {
             self.vault.tier().unwrap_or_default()
@@ -513,6 +525,9 @@ impl Desktop {
                     .update(cx, |input, cx| input.focus(window, cx));
             }
             Page::Auth
+            | Page::Upgrade
+            | Page::UpgradePassword
+            | Page::ConfirmRecovery
             | Page::Migration(_)
             | Page::Duplicate(_)
             | Page::UnlockCopy(_)
@@ -588,6 +603,9 @@ impl Desktop {
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let page = match self.page {
+            Page::SaveRecovery | Page::ConfirmRecovery if !self.unlocked => Page::Auth,
+            Page::SaveRecovery | Page::ConfirmRecovery => Page::Upgrade,
+            Page::Upgrade | Page::UpgradePassword => Page::Settings,
             Page::Media(_) => Page::Library,
             Page::Migration(_) => {
                 if self.busy {
@@ -604,6 +622,8 @@ impl Desktop {
             | Page::Import => Page::Settings,
             Page::Restore => Page::Auth,
             Page::RestoreWebDav => Page::Restore,
+            Page::RestoreBound => Page::Restore,
+            Page::RestoreBoundWebDav => Page::RestoreBound,
             Page::WebDav => Page::Backups,
             Page::RemoveAttachment(_)
             | Page::AttachmentPassword(_)
@@ -691,6 +711,10 @@ impl Desktop {
                     Ok(value) => done(this, value, window, cx),
                     Err(_) if cancelled => (),
                     Err(error) => {
+                        if this.page == Page::ConfirmRecovery {
+                            this.exists = this.vault.exists();
+                            this.go(Page::Auth, window, cx);
+                        }
                         if matches!(this.page, Page::Migration(_))
                             && !matches!(
                                 error.to_string().as_str(),

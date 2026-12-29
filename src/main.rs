@@ -61,10 +61,10 @@ fn run() -> Result<()> {
     } else {
         i18n::set_language("auto");
     }
-    let vault = Vault::open(match dir {
-        Some(path) => path,
-        None => data_dir()?.join("vault"),
-    })?;
+    let vault = match dir {
+        Some(path) => Vault::open(path)?,
+        None => Vault::open_active(data_dir()?)?,
+    };
     match command {
         "init" => {
             ensure!(!vault.exists(), "already_exists");

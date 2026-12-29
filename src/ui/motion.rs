@@ -41,6 +41,7 @@ impl PageMotion {
         let depth = match page {
             Page::Library => 0.,
             Page::Appearance
+            | Page::Upgrade
             | Page::Language
             | Page::MasterPassword
             | Page::Backups
@@ -48,7 +49,12 @@ impl PageMotion {
             | Page::AddAttachment(_)
             | Page::AttachmentPassword(_)
             | Page::Export(_) => 2.,
-            Page::WebDav => 3.,
+            Page::WebDav
+            | Page::SaveRecovery
+            | Page::ConfirmRecovery
+            | Page::UpgradePassword
+            | Page::Upgrading
+            | Page::Verifying => 3.,
             _ if confirmation => 0.,
             _ => 1.,
         };

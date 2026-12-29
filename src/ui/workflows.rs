@@ -95,7 +95,9 @@ impl Fields {
                         this.add_task(window, cx);
                     } else if field == &this.fields.password && this.confirm_required() {
                         this.fields.confirm.update(cx, |f, cx| f.focus(window, cx));
-                    } else if field == &this.fields.credential && this.page == Page::RestoreWebDav {
+                    } else if field == &this.fields.credential
+                        && matches!(this.page, Page::RestoreWebDav | Page::RestoreBoundWebDav)
+                    {
                         this.fields.password.update(cx, |f, cx| f.focus(window, cx));
                     } else {
                         this.submit(window, cx);
@@ -116,7 +118,7 @@ impl Fields {
         }
     }
 
-    fn value(&self, cx: &App) -> Zeroizing<String> {
+    pub(super) fn value(&self, cx: &App) -> Zeroizing<String> {
         Zeroizing::new(self.password.read(cx).value().to_string())
     }
 
@@ -142,6 +144,7 @@ impl Desktop {
     fn confirm_required(&self) -> bool {
         match self.page {
             Page::Auth => !self.exists,
+            Page::RestoreBound | Page::RestoreBoundWebDav => true,
             Page::MasterPassword
             | Page::Duplicate(_)
             | Page::NotePassword
@@ -182,7 +185,7 @@ impl Desktop {
         }
     }
 
-    fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.exists = true;
         self.unlocked = true;
         self.quick = false;
@@ -322,8 +325,19 @@ impl Desktop {
         if self.busy {
             return;
         }
+        if self.device_confirmation(window, cx) {
+            return;
+        }
+        self.submit_approved(window, cx);
+    }
+
+    pub(super) fn submit_approved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tier = self.tier;
         match self.page.clone() {
+            Page::Upgrade => self.start_recovery(self.fields.value(cx), window, cx),
+            Page::SaveRecovery => self.go(Page::ConfirmRecovery, window, cx),
+            Page::ConfirmRecovery => self.confirm_recovery(window, cx),
+            Page::UpgradePassword => self.answer_upgrade(window, cx),
             Page::Created => {
                 let Some(draft) = self.draft.as_ref() else {
                     return;
@@ -392,7 +406,9 @@ impl Desktop {
                     );
                     return;
                 }
-                if create {
+                if create && self.recovery.bound {
+                    self.start_recovery(password, window, cx);
+                } else if create {
                     self.work(
                         window,
                         cx,
@@ -615,26 +631,54 @@ impl Desktop {
                     Err(err) => self.fail(err, "save_failed", cx),
                 }
             }
-            Page::Restore | Page::RestoreWebDav => {
+            Page::Restore | Page::RestoreWebDav | Page::RestoreBound | Page::RestoreBoundWebDav => {
                 let password = self.fields.value(cx);
                 if password.is_empty() {
                     self.problem("password_required", cx);
                     return;
                 }
                 let source = self.transfer.source.clone();
-                let webdav = (self.page == Page::RestoreWebDav).then(|| self.fields.connection(cx));
+                let webdav = matches!(self.page, Page::RestoreWebDav | Page::RestoreBoundWebDav)
+                    .then(|| self.fields.connection(cx));
                 if webdav.is_none() && source.is_none() {
                     self.problem("choose_folder", cx);
                     return;
                 }
+                let key = if self.page.bound_restore() {
+                    let Some(key) = recovery::decode(self.fields.confirm.read(cx).value().as_ref())
+                    else {
+                        self.problem("bound_restore_failed", cx);
+                        return;
+                    };
+                    Some(key)
+                } else {
+                    None
+                };
                 self.work(
                     window,
                     cx,
-                    "restore_failed",
-                    move |v| match (source, webdav) {
-                        (_, Some(dav)) => v.restore_webdav(&dav, &password),
-                        (Some(folder), None) => v.restore(&folder, &password),
-                        _ => anyhow::bail!("invalid_target"),
+                    if key.is_some() {
+                        "bound_restore_failed"
+                    } else {
+                        "restore_failed"
+                    },
+                    move |v| {
+                        let result = match (source, webdav, key.as_ref()) {
+                            (_, Some(dav), Some(key)) => {
+                                v.restore_webdav_bound(&dav, &password, key)
+                            }
+                            (Some(folder), None, Some(key)) => {
+                                v.restore_bound(&folder, &password, key)
+                            }
+                            (_, Some(dav), None) => v.restore_webdav(&dav, &password),
+                            (Some(folder), None, None) => v.restore(&folder, &password),
+                            _ => anyhow::bail!("invalid_target"),
+                        };
+                        if key.is_some() {
+                            result.map_err(|_| anyhow::anyhow!("bound_restore_failed"))
+                        } else {
+                            result
+                        }
                     },
                     |this, missing, window, cx| {
                         this.enter(window, cx);
@@ -974,6 +1018,9 @@ impl Desktop {
                 match task {
                     Picker::AddFile => this.go(Page::AddAttachment(path), window, cx),
                     Picker::ImportFile => this.transfer.source = Some(path),
+                    Picker::Restore if this.page.bound_restore() => {
+                        this.transfer.source = Some(path)
+                    }
                     Picker::Restore => {
                         this.transfer.source = None;
                         this.transfer.candidates.clear();

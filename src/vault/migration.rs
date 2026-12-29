@@ -2,7 +2,7 @@
 //! until the new catalog and all of its objects have been checked.
 use super::*;
 use sha2::{Digest, Sha256};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 
 #[derive(Clone, PartialEq, Eq, Zeroize)]
 #[zeroize(drop)]
@@ -19,6 +19,71 @@ pub enum UpgradePassword<'a> {
 }
 
 impl RecoverySetup {
+    /// Activate the independent copy only after validation, device enrollment
+    /// and, if applicable, relocation to the user's selected storage parent.
+    pub fn upgrade_active(
+        &mut self,
+        source: &Vault,
+        password: &str,
+        entered: &[u8; 32],
+        ask: impl FnMut(UpgradePassword<'_>) -> Result<Zeroizing<String>>,
+        verifying: impl FnOnce(),
+    ) -> Result<Vault> {
+        let parent = source.dir.parent().context("invalid_target")?;
+        ensure!(source.dir == parent.join("vault"), "invalid_target");
+        let marker = parent.join(ACTIVE);
+        ensure!(!marker.try_exists()?, "conflict");
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let staged = builder.prefix("").rand_bytes(32).tempdir_in(parent)?;
+        let target = Vault::open(staged.path())?;
+        let revision = source.state()?.room()?.header.revision;
+        let storage = source.storage_path();
+        self.convert(
+            (source, &target),
+            password,
+            entered,
+            &device::System,
+            ask,
+            verifying,
+        )?;
+        target.save_list_preferences(&source.list_preferences())?;
+        let mut pointer = tempfile::NamedTempFile::new_in(parent)?;
+        pointer.write_all(
+            staged
+                .path()
+                .file_name()
+                .context("invalid_target")?
+                .as_encoded_bytes(),
+        )?;
+        pointer.as_file().sync_all()?;
+        if storage != source.dir {
+            target.relocate(storage.parent().context("invalid_target")?)?;
+        }
+        // The old directory is untouched. A partial or competing upgrade
+        // must never replace an existing selection.
+        #[cfg(unix)]
+        let directory = File::open(parent)?;
+        #[cfg(unix)]
+        directory.sync_all()?;
+        let mut guard = source.state()?;
+        ensure!(
+            guard.room()?.header.revision == revision && source.storage_path() == storage,
+            "conflict"
+        );
+        source.active_head()?;
+        pointer.persist_noclobber(marker)?;
+        let _ = staged.keep();
+        // Publication is final. Do not discard the selected vault on a late sync error.
+        #[cfg(unix)]
+        let _ = directory.sync_all();
+        Ok(target)
+    }
+
     /// Copy into an independent, empty vault. The application chooses whether
     /// to switch to that vault after success. The source is never modified.
     pub fn upgrade(
@@ -34,11 +99,23 @@ impl RecoverySetup {
 
     pub(super) fn upgrade_on(
         &mut self,
+        vaults: (&Vault, &Vault),
+        password: &str,
+        entered: &[u8; 32],
+        device: &dyn device::Device,
+        ask: impl FnMut(UpgradePassword<'_>) -> Result<Zeroizing<String>>,
+    ) -> Result<()> {
+        self.convert(vaults, password, entered, device, ask, || {})
+    }
+
+    fn convert(
+        &mut self,
         (source, target): (&Vault, &Vault),
         password: &str,
         entered: &[u8; 32],
         device: &dyn device::Device,
         mut ask: impl FnMut(UpgradePassword<'_>) -> Result<Zeroizing<String>>,
+        verifying: impl FnOnce(),
     ) -> Result<()> {
         ensure!(device.security().supports_bound(), "unsupported");
         ensure!(!target.exists(), "already_exists");
@@ -98,6 +175,7 @@ impl RecoverySetup {
         room.root = new_root;
         room.binding = Some(binding);
         let bytes = room.bytes(&room.catalog, &room.header)?;
+        verifying();
         let checked = Binding::recover(&bytes, password, &Zeroizing::new(*entered))?;
         ensure!(checked.bytes_match(&room)?, "invalid_data");
         let mut names = checked.catalog.objects();
@@ -144,6 +222,48 @@ impl RecoverySetup {
         }
         *state = State::Active(Box::new(checked));
         Ok(())
+    }
+}
+
+const ACTIVE: &str = "vault-active";
+
+impl Vault {
+    /// Both desktop and CLI use this selector only for the application default.
+    /// Missing, malformed or offline selected copies must never open as a new vault.
+    pub fn open_active(parent: impl AsRef<Path>) -> Result<Self> {
+        let parent = parent.as_ref();
+        let path = parent.join(ACTIVE);
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let original = Self::open(parent.join("vault"))?;
+                // Another process may have switched before we took the lease.
+                ensure!(!path.try_exists()?, "conflict");
+                return Ok(original);
+            }
+            Err(e) => return Err(e.into()),
+            Ok(meta) => ensure!(meta.is_file() && meta.len() == 32, "invalid_data"),
+        }
+        let name = fs::read_to_string(path)?;
+        ensure!(
+            name.len() == 32 && name.bytes().all(|b| b.is_ascii_alphanumeric()),
+            "invalid_data"
+        );
+        let selected = parent.join(name);
+        ensure!(
+            selected.symlink_metadata().is_ok_and(|m| m.is_dir())
+                && ["current", "location"].iter().any(|name| selected
+                    .join(name)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file())),
+            "storage_offline"
+        );
+        let vault = Self::open(selected)?;
+        ensure!(vault.exists(), "storage_offline");
+        Ok(vault)
+    }
+
+    pub fn is_bound(&self) -> Result<bool> {
+        Ok(self.state()?.room()?.binding.is_some())
     }
 }
 
@@ -548,6 +668,103 @@ mod tests {
         let v = Vault::open(path)?;
         v.create_version("master", Tier::Low, 1)?;
         Ok(v)
+    }
+
+    #[test]
+    fn active_copy_reopens_at_selected_storage_and_keeps_original_intact() -> Result<()> {
+        if device::DeviceSecurity::current() != device::DeviceSecurity::Native {
+            return Ok(());
+        }
+        let base = tempdir()?;
+        let external = tempdir()?;
+        let source = Vault::open_active(base.path())?;
+        source.create("fixture", Tier::Low)?;
+        let saved = source.save(&Note {
+            body: "content\n  ".into(),
+            ..Default::default()
+        })?;
+        source.save_list_preferences(&ListPreferences {
+            reverse: true,
+            ..Default::default()
+        })?;
+        source.relocate(external.path())?;
+        let old = source.storage_path();
+        let original = source.active_head()?;
+        let (mut setup, key) = RecoverySetup::generate()?;
+        let mut checked = false;
+        let copy = setup.upgrade_active(
+            &source,
+            "fixture",
+            &key,
+            |_| unreachable!(),
+            || {
+                assert!(!base.path().join(ACTIVE).exists());
+                checked = true;
+            },
+        )?;
+        assert!(checked && copy.is_bound()? && copy.list_preferences().reverse);
+        let new = copy.storage_path();
+        assert_ne!(new, old);
+        assert_eq!(new.parent(), old.parent());
+        assert_eq!(copy.read(&saved.entry.id, None)?.body, saved.body);
+        assert_eq!(source.active_head()?, original);
+        assert!(Vault::open_active(base.path()).is_err());
+        let marker = fs::read(base.path().join(ACTIVE))?;
+        assert_eq!(marker.len(), 32);
+        let (mut again, another) = RecoverySetup::generate()?;
+        assert!(
+            again
+                .upgrade_active(
+                    &source,
+                    "fixture",
+                    &another,
+                    |_| unreachable!(),
+                    || unreachable!()
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(base.path().join(ACTIVE))?, marker);
+        drop(copy);
+        drop(source);
+        let reopened = Vault::open_active(base.path())?;
+        assert!(reopened.exists() && reopened.list_preferences().reverse);
+        assert_eq!(reopened.storage_path(), new);
+        let bytes = fs::read(reopened.head_path()?)?;
+        let mut room = Binding::recover(&bytes, "fixture", &key)?;
+        room.preload(&new)?;
+        assert_eq!(room.catalog.rows.len(), 1);
+        drop(reopened);
+        let offline = external.path().join("unmounted");
+        fs::rename(&new, &offline)?;
+        let offline_vault = Vault::open_active(base.path())?;
+        assert!(offline_vault.exists() && offline_vault.head_path().is_err());
+        assert!(!new.exists());
+        let retained = Vault::open(base.path().join("vault"))?;
+        retained.unlock("fixture")?;
+        assert!(!retained.is_bound()?);
+        assert_eq!(retained.active_head()?, original);
+        assert_eq!(retained.read(&saved.entry.id, None)?.body, saved.body);
+        Ok(())
+    }
+
+    #[test]
+    fn active_selector_rejects_malformed_missing_and_linked_directories() -> Result<()> {
+        let base = tempdir()?;
+        let source = Vault::open_active(base.path())?;
+        source.create("fixture", Tier::Low)?;
+        drop(source);
+        let name = "a".repeat(32);
+        for invalid in ["", "../vault", &".".repeat(32), &name] {
+            fs::write(base.path().join(ACTIVE), invalid)?;
+            assert!(Vault::open_active(base.path()).is_err());
+        }
+        assert!(!base.path().join(&name).exists());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.path().join("vault"), base.path().join(name))?;
+            assert!(Vault::open_active(base.path()).is_err());
+        }
+        Ok(())
     }
 
     #[test]

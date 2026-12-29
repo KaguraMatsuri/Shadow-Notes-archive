@@ -118,12 +118,18 @@ impl RecoverySetup {
         Ok((Self(Some(binding)), secret))
     }
 
-    pub(super) fn take_confirmed(&mut self, entered: &[u8; 32]) -> Result<Binding> {
+    /// Check a transcription without consuming the pending enrollment.
+    pub fn verify(&self, entered: &[u8; 32]) -> Result<()> {
         let pending = self.0.as_ref().context("conflict")?;
         // Exercise the same recovery envelope that will be needed on a new device.
         let opened = crypto::open(&Zeroizing::new(*entered), RECOVERY, &pending.recovery)
             .map_err(|_| anyhow!("password_mismatch"))?;
         ensure!(opened.as_slice() == pending.key.as_slice(), "invalid_data");
+        Ok(())
+    }
+
+    pub(super) fn take_confirmed(&mut self, entered: &[u8; 32]) -> Result<Binding> {
+        self.verify(entered)?;
         self.0.take().context("conflict")
     }
 

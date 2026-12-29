@@ -859,6 +859,408 @@ fn desktop_upgrade_prompts_before_opening_library(cx: &mut TestAppContext) {
     assert!(dir.path().join("current").is_file());
 }
 
+#[test]
+fn recovery_key_only_accepts_exact_hex_bytes() {
+    use super::recovery::decode;
+    for len in 0..=130 {
+        assert_eq!(decode(&"a".repeat(len)).is_some(), len == 64);
+    }
+    for invalid in ['g', '中', 'Ｘ', '\0'] {
+        assert!(decode(&format!("{}{invalid}", "1".repeat(63))).is_none());
+    }
+    for c in 0..=255u8 {
+        let key = [c; 32];
+        for sep in [" ", "\n", "-", ""] {
+            let grouped = key
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(hex::encode_upper)
+                .collect::<Vec<_>>()
+                .join(sep);
+            assert_eq!(decode(&grouped).as_deref(), Some(&key));
+        }
+    }
+}
+
+fn recovery_window(
+    vault: Arc<Vault>,
+    cx: &mut TestAppContext,
+) -> (gpui_kit::WindowHandle<Root>, gpui_kit::Entity<Desktop>) {
+    i18n::set_language("zh_CN");
+    cx.update(init_ui);
+    let mut view = None;
+    let handle = cx.open_window(size(px(1180.), px(900.)), |window, cx| {
+        let desktop = cx.new(|cx| Desktop::new(vault, "zh_CN".into(), window, cx));
+        view = Some(desktop.clone());
+        Root::new(desktop, window, cx)
+    });
+    (handle, view.unwrap())
+}
+
+fn recovery_password(
+    view: &gpui_kit::Entity<Desktop>,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+    value: &str,
+) {
+    let password = view.read(cx).fields.password.clone();
+    password.update(cx, |input, cx| {
+        input.set_value(value.to_owned(), window, cx)
+    });
+    window.render_frame(cx);
+}
+
+#[gpui_kit::test]
+fn recovery_actions_remain_reachable_at_minimum_size_in_every_locale(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, point};
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::open_active(dir.path()).unwrap());
+    cx.update(init_ui);
+    let mut view = None;
+    let handle = cx.open_window(size(px(900.), px(580.)), |window, cx| {
+        let desktop = cx.new(|cx| Desktop::new(vault, "auto".into(), window, cx));
+        view = Some(desktop.clone());
+        Root::new(desktop, window, cx)
+    });
+    let view = view.unwrap();
+    for &(code, _) in &i18n::languages()[1..] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_language(code, window, cx);
+                v.go(Page::Auth, window, cx);
+            });
+            window.render_frame(cx);
+            let scroll = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App, amount| {
+                let target = [
+                    "device_bound",
+                    "password_only",
+                    "low",
+                    "create_vault",
+                    "restore_backup",
+                ]
+                .into_iter()
+                .find(|id| {
+                    let y = window.find(*id).bounds().center().y;
+                    y > px(20.) && y < px(560.)
+                })
+                .unwrap();
+                window.scroll(target, ScrollDelta::Pixels(point(px(0.), px(amount))), cx);
+            };
+            scroll(window, cx, 1200.);
+            assert!(
+                window.find("device_bound").bounds().origin.y >= px(0.),
+                "{code}"
+            );
+            scroll(window, cx, -1200.);
+            assert!(
+                window.find("restore_backup").bounds().bottom() <= px(580.),
+                "{code}"
+            );
+            window.click("restore_backup", cx);
+            window.click("restore_bound", cx);
+            assert!(view.read(cx).page == Page::RestoreBound, "{code}");
+            assert_eq!(
+                window.find("restore_and_bind").label(),
+                Some(i18n::tr("restore_and_bind").as_str())
+            );
+            assert_eq!(window.find("restore_and_bind").disabled(), Some(true));
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn recovery_create_requires_matching_key_and_drops_the_display(cx: &mut TestAppContext) {
+    use shadow_notes::DeviceSecurity;
+    if DeviceSecurity::current() != DeviceSecurity::Native {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::open_active(dir.path()).unwrap());
+    let (handle, view) = recovery_window(vault.clone(), cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(view.read(cx).recovery.bound);
+        window.click("low", cx);
+        for field in [
+            &view.read(cx).fields.password,
+            &view.read(cx).fields.confirm,
+        ]
+        .map(|f| f.entity_id())
+        {
+            window.click(("input", field), cx);
+            window.input("fixture", cx);
+        }
+        window.click("create_vault", cx);
+        assert!(view.read(cx).page == Page::SaveRecovery);
+        let key = view.read(cx).recovery.display.clone().unwrap();
+        assert!(!vault.exists());
+        window.click("recovery_saved", cx);
+        assert!(view.read(cx).recovery.display.is_none());
+        assert!(view.read(cx).page == Page::ConfirmRecovery);
+        let mut wrong = key.clone();
+        wrong[0] ^= 1;
+        recovery_password(&view, window, cx, &hex::encode(wrong.as_slice()));
+        window.click("confirm_create", cx);
+        assert_eq!(view.read(cx).failure, Some(i18n::tr("recovery_mismatch")));
+        assert!(!vault.exists());
+        let text = key
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(hex::encode_upper)
+            .collect::<Vec<_>>()
+            .join(" ");
+        recovery_password(&view, window, cx, &text);
+        window.click("confirm_create", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(vault.is_bound().unwrap());
+    assert_eq!(vault.tier().unwrap().mib(), Tier::Low.mib());
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(view.read(cx).page == Page::Library);
+        window.render_frame(cx);
+        window.click("settings", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("upgrade_vault").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn recovery_compatibility_consent_and_explicit_password_only(cx: &mut TestAppContext) {
+    use super::gpui_component::WindowExt as _;
+    use shadow_notes::DeviceSecurity;
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::open_active(dir.path()).unwrap());
+    let (handle, view) = recovery_window(vault.clone(), cx);
+    let fill = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        window.render_frame(cx);
+        window.click("low", cx);
+        recovery_password(&view, window, cx, "fixture");
+        view.read(cx)
+            .fields
+            .confirm
+            .clone()
+            .update(cx, |f, cx| f.set_value("fixture", window, cx));
+        window.render_frame(cx);
+        window.click("create_vault", cx);
+    };
+    for action in ["cancel", "ok"] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, _| {
+                v.recovery.device = DeviceSecurity::Compatible;
+                v.recovery.bound = true;
+            });
+            fill(window, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            window.click(action, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(400));
+        assert!(!vault.exists());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            if action == "ok" {
+                assert!(view.read(cx).page == Page::SaveRecovery);
+                window.click("back", cx);
+            }
+            assert!(view.read(cx).page == Page::Auth && view.read(cx).recovery.display.is_none());
+        })
+        .unwrap();
+    }
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("password_only", cx);
+        assert!(!view.read(cx).recovery.bound);
+        view.update(cx, |v, _| v.recovery.device = DeviceSecurity::Unavailable);
+        window.render_frame(cx);
+        window.click("device_bound", cx);
+        assert!(!view.read(cx).recovery.bound);
+        fill(window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!vault.is_bound().unwrap());
+}
+
+fn recovery_wait(view: &gpui_kit::Entity<Desktop>, cx: &mut TestAppContext) {
+    let start = std::time::Instant::now();
+    loop {
+        cx.run_until_parked();
+        if !cx.update(|cx| view.read(cx).busy) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[gpui_kit::test]
+fn recovery_upgrade_can_cancel_retry_and_switch_with_protected_notes(cx: &mut TestAppContext) {
+    use shadow_notes::{DeviceSecurity, Note};
+    if DeviceSecurity::current() != DeviceSecurity::Native {
+        return;
+    }
+    // This test waits for actual I/O and messages from the conversion thread.
+    cx.executor().allow_parking();
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::open_active(dir.path()).unwrap());
+    vault.create("fixture", Tier::Low).unwrap();
+    let note = vault
+        .save(&Note {
+            body: "note body\n  副本".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    vault
+        .protect(&note.entry.id, None, None, Some("private"), Tier::Low)
+        .unwrap();
+    let original = std::fs::read(vault.storage_path().join("current")).unwrap();
+    let (handle, view) = recovery_window(vault.clone(), cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        cx.set_reduce_motion(true);
+        view.update(cx, |v, cx| v.enter(window, cx));
+        window.render_frame(cx);
+        window.click("settings", cx);
+    })
+    .unwrap();
+    for action in ["cancel", "incorrect", "private"] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert!(!dir.path().join("vault-active").exists());
+            window.render_frame(cx);
+            if view.read(cx).page == Page::Settings {
+                window.click("upgrade_vault", cx);
+            }
+            assert!(view.read(cx).page == Page::Upgrade);
+            recovery_password(&view, window, cx, "fixture");
+            window.click("upgrade_vault", cx);
+            let key = view.read(cx).recovery.display.clone().unwrap();
+            window.click("recovery_saved", cx);
+            recovery_password(&view, window, cx, &hex::encode(key.as_slice()));
+            window.click("upgrade_vault", cx);
+            assert!(view.read(cx).busy);
+        })
+        .unwrap();
+        recovery_wait(&view, cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(view.read(cx).page == Page::UpgradePassword);
+            assert_eq!(
+                view.read(cx).recovery.prompt.as_ref().unwrap().label,
+                "note_password"
+            );
+            if action == "cancel" {
+                window.click("back", cx);
+                assert!(view.read(cx).recovery.prompt.is_none());
+                assert!(view.read(cx).page == Page::Settings);
+            } else {
+                recovery_password(&view, window, cx, action);
+                window.click("unlock", cx);
+            }
+        })
+        .unwrap();
+        recovery_wait(&view, cx);
+        assert_eq!(
+            std::fs::read(vault.storage_path().join("current")).unwrap(),
+            original
+        );
+        cx.update(|cx| {
+            let v = view.read(cx);
+            if action == "incorrect" {
+                assert!(v.page == Page::Upgrade && Arc::ptr_eq(&v.vault, &vault));
+                assert_eq!(v.failure, Some(i18n::tr("upgrade_failed")));
+            } else if action == "private" {
+                assert!(v.page == Page::Library && v.vault.is_bound().unwrap());
+                assert_eq!(v.notice, Some(i18n::tr("upgrade_success")));
+                assert!(v.vault.read(&note.entry.id, None).is_err());
+                assert_eq!(
+                    v.vault.read(&note.entry.id, Some(action)).unwrap().body,
+                    note.body
+                );
+                assert!(dir.path().join("vault-active").is_file());
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn recovery_restore_requires_both_factors_and_binds_a_new_copy(cx: &mut TestAppContext) {
+    use shadow_notes::{BackupState, DeviceSecurity, Targets};
+    if DeviceSecurity::current() != DeviceSecurity::Native {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let backup = tempfile::tempdir().unwrap();
+    let source = Vault::open(dir.path().join("old")).unwrap();
+    let key = source.create_bound("master", Tier::Low).unwrap();
+    let note = source
+        .save(&shadow_notes::Note {
+            body: "中文\n  restored ".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    source
+        .set_targets(Targets {
+            folders: vec![backup.path().to_owned()],
+            webdav: None,
+        })
+        .unwrap();
+    let start = std::time::Instant::now();
+    while source.backup_status()[0].state != BackupState::Saved {
+        assert_ne!(source.backup_status()[0].state, BackupState::Failed);
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let target = Arc::new(Vault::open_active(dir.path()).unwrap());
+    let (handle, view) = recovery_window(target.clone(), cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("restore_backup", cx);
+        window.click("restore_bound", cx);
+        window.click("webdav", cx);
+        assert!(view.read(cx).page == Page::RestoreBoundWebDav);
+        assert!(window.try_find("restore_and_bind").is_some());
+        window.click("back", cx);
+        assert!(view.read(cx).page == Page::RestoreBound);
+        view.update(cx, |v, _| {
+            v.transfer.source = Some(backup.path().to_owned())
+        });
+    })
+    .unwrap();
+    for secret in ["bad", "master"] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            recovery_password(&view, window, cx, secret);
+            view.read(cx).fields.confirm.clone().update(cx, |f, cx| {
+                f.set_value(hex::encode(key.as_slice()), window, cx)
+            });
+            window.render_frame(cx);
+            window.click("restore_and_bind", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        if secret == "bad" {
+            assert!(!target.exists());
+            cx.update(|cx| {
+                assert_eq!(
+                    view.read(cx).failure,
+                    Some(i18n::tr("bound_restore_failed"))
+                )
+            });
+        }
+    }
+    assert!(target.is_bound().unwrap());
+    assert_eq!(target.read(&note.entry.id, None).unwrap().body, note.body);
+    cx.update(|cx| assert!(view.read(cx).page == Page::Library));
+}
+
 fn motion_window(
     cx: &mut TestAppContext,
 ) -> (
