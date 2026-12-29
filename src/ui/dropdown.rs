@@ -1,9 +1,9 @@
 use super::*;
 use gpui_component::{menu::PopupMenu, popover::Popover};
-use gpui_kit::base::{Presence, Transition};
+use gpui_kit::base::transition;
 
 // The stock dropdown unmounts immediately on dismissal. Keep the native
-// PopupMenu alive until Presence finishes its exit, including on Escape.
+// PopupMenu alive until the fade finishes, including on Escape.
 #[derive(Default)]
 struct State {
     open: bool,
@@ -38,26 +38,28 @@ impl RenderOnce for Dropdown {
             |_, _| State::default(),
         );
         let open = state.read(cx).open;
-        let motion = Presence::new(self.key, open)
-            .transition(Transition::new(if open {
-                motion::FORMAT
-            } else {
-                motion::SELECT
-            }))
-            .sample(window, cx);
-        if !motion.should_render() && state.read(cx).menu.is_some() {
+        // Sample the outgoing curve before retargeting on a reversal.
+        let progress = transition(
+            (self.key, "dropdown-fade"),
+            f32::from(open),
+            motion::fade(open, 180, 110),
+            window,
+            cx,
+        );
+        let mounted = open || progress > 0.;
+        if !mounted && state.read(cx).menu.is_some() {
             state.update(cx, |s, _| s.menu = None);
         }
         // During exit the popover is mounted for painting, so another trigger
         // press reports "close" even though the user's target is open again.
-        let exiting = !open && motion.should_render();
+        let exiting = !open && mounted;
         let toggle = state.clone();
         let build = self.build;
         Popover::new(SharedString::from(format!("dropdown:{}", self.key)))
             .trigger(self.trigger)
             .appearance(false)
             .overlay_closable(false)
-            .open(motion.should_render())
+            .open(mounted)
             .on_open_change(move |open, window, cx| {
                 toggle.update(cx, |s, _| {
                     s.open = *open || (exiting && !window.last_input_was_keyboard());
@@ -88,9 +90,9 @@ impl RenderOnce for Dropdown {
                 div()
                     .id("menu-surface")
                     .test_support()
-                    .opacity(motion.progress)
+                    .opacity(progress)
                     .relative()
-                    .top(px(-8. * (1. - motion.progress)))
+                    .top(px(-8. * (1. - progress)))
                     .child(menu)
                     .when(!open, |view| {
                         view.child(div().absolute().inset_0().occlude())

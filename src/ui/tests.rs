@@ -1470,7 +1470,7 @@ fn motion_list_reorders_clips_and_drops_exiting_rows_on_lock(cx: &mut TestAppCon
             window.find(key.clone()).bounds().origin.y
         })
         .unwrap();
-    cx.executor().advance_clock(Duration::from_millis(180));
+    cx.executor().advance_clock(Duration::from_millis(185));
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let end = window.find(key.clone()).bounds().origin.y;
@@ -1515,13 +1515,13 @@ fn motion_format_and_palette_keep_their_layout_on_reversal(cx: &mut TestAppConte
             window.find("palette-surface").bounds()
         })
         .unwrap();
-    cx.executor().advance_clock(Duration::from_millis(110));
+    cx.executor().advance_clock(Duration::from_millis(140));
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(last, window.find("format-highlight").bounds());
         let middle = window.find("palette-surface").bounds();
         assert_eq!(start.size, middle.size);
-        assert!(start.origin.y < middle.origin.y);
+        assert!(start.origin.y > middle.origin.y);
         window.press("escape", cx);
         window.render_frame(cx);
         assert!(view.read(cx).palette_closing);
@@ -1598,7 +1598,7 @@ fn motion_settings_enters_and_returns_from_opposite_sides(cx: &mut TestAppContex
             window.find("appearance").bounds()
         })
         .unwrap();
-    cx.executor().advance_clock(Duration::from_millis(225));
+    cx.executor().advance_clock(Duration::from_millis(260));
     let settled = cx
         .update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -1610,7 +1610,7 @@ fn motion_settings_enters_and_returns_from_opposite_sides(cx: &mut TestAppContex
             settled
         })
         .unwrap();
-    cx.executor().advance_clock(Duration::from_millis(225));
+    cx.executor().advance_clock(Duration::from_millis(260));
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(!view.read(cx).leaving_settings);
@@ -1618,6 +1618,23 @@ fn motion_settings_enters_and_returns_from_opposite_sides(cx: &mut TestAppContex
         window.render_frame(cx);
         let back = window.find("appearance").bounds();
         assert_eq!(settled.origin.x - back.origin.x, px(20.));
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(90));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let remaining = settled.origin.x - window.find("appearance").bounds().origin.x;
+        assert!(remaining > px(0.) && remaining < px(10.));
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(90));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("appearance").bounds(), settled);
+        window.click("appearance", cx);
+        window.render_frame(cx);
+        window.click("back", cx);
+        window.render_frame(cx);
         cx.set_reduce_motion(true);
         window.render_frame(cx);
         assert_eq!(window.find("appearance").bounds(), settled);
@@ -1676,9 +1693,10 @@ fn motion_virtual_search_and_batch_trash(cx: &mut TestAppContext) {
         assert_eq!(v.list_motion.as_ref().unwrap().origins[0], Some(3.));
     })
     .unwrap();
-    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.executor().advance_clock(super::motion::REORDER);
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        assert!(view.read(cx).list_motion.is_none());
         view.update(cx, |v, cx| {
             v.selected = v.visible[..2]
                 .iter()

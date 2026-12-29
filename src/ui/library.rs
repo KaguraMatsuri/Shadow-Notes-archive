@@ -1251,7 +1251,7 @@ impl Desktop {
                 let indicator = gpui_kit::base::transition(
                     (format!("folder-insert:{}", node.id), "opacity"),
                     zone.unwrap_or_default() as f32,
-                    gpui_kit::base::Transition::new(motion::HOVER),
+                    motion::fade(matches!(zone, Some(-1 | 1)), 90, 130),
                     window,
                     cx,
                 );
@@ -1961,7 +1961,7 @@ impl Desktop {
         let position = gpui_kit::base::transition(
             (entry.id.clone(), "format"),
             selected as f32,
-            gpui_kit::base::Transition::new(motion::FORMAT),
+            motion::movement(200),
             window,
             cx,
         );
@@ -2203,7 +2203,7 @@ impl Desktop {
                         }),
                     )
                 })
-                .opacity(0.65 + 0.35 * Self::progress(self.note_entered, motion::SELECT, cx))
+                .opacity(0.65 + 0.35 * Self::progress(self.note_entered, motion::NOTE, cx))
                 .child(body),
         )
         .child(

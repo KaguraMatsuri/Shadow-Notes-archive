@@ -242,7 +242,7 @@ impl Desktop {
                     .test_support()
                     .opacity(progress)
                     .relative()
-                    .top(px(-12. * (1. - progress)))
+                    .top(px(12. * (1. - progress)))
                     .w(px(480.))
                     .h(px(360.))
                     .bg(cx.theme().background)

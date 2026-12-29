@@ -1,24 +1,53 @@
 //! Animation state belongs to the window. Never retain a previous editor or password field.
 use super::*;
-use gpui_kit::base::{Spring, Transition, spring, transition};
+use gpui_kit::base::{Easing, Transition, transition};
 use std::collections::HashMap;
 
-pub(super) const HOVER: Duration = Duration::from_millis(100);
 pub(super) const SELECT: Duration = Duration::from_millis(120);
-pub(super) const FORMAT: Duration = Duration::from_millis(160);
+pub(super) const NOTE: Duration = Duration::from_millis(160);
 pub(super) const REVEAL: Duration = Duration::from_millis(180);
-pub(super) const NAVIGATE: Duration = Duration::from_millis(220);
-pub(super) const REORDER: Duration = Duration::from_millis(240);
+pub(super) const REORDER: Duration = Duration::from_millis(260);
+
+pub(super) const ENTER: Easing = Easing::CubicBezier {
+    x1: 0.16,
+    y1: 1.,
+    x2: 0.3,
+    y2: 1.,
+};
+const EXIT: Easing = Easing::CubicBezier {
+    x1: 0.4,
+    y1: 0.,
+    x2: 1.,
+    y2: 1.,
+};
+const MOVE: Easing = Easing::CubicBezier {
+    x1: 0.22,
+    y1: 0.61,
+    x2: 0.36,
+    y2: 1.,
+};
+
+pub(super) fn fade(entering: bool, enter_ms: u64, exit_ms: u64) -> Transition {
+    let (ms, curve) = if entering {
+        (enter_ms, ENTER)
+    } else {
+        (exit_ms, EXIT)
+    };
+    Transition::new(Duration::from_millis(ms)).easing(curve)
+}
+
+pub(super) fn movement(ms: u64) -> Transition {
+    Transition::new(Duration::from_millis(ms)).easing(MOVE)
+}
 
 pub(super) fn branch(id: &str, open: bool, window: &mut Window, cx: &mut App) -> f32 {
-    spring(
+    transition(
         (id.to_owned(), "expand"),
         f32::from(open),
-        Spring::new(if open { NAVIGATE } else { REVEAL }),
+        fade(open, 240, 160),
         window,
         cx,
     )
-    .clamp(0., 1.)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -58,11 +87,22 @@ impl PageMotion {
             _ if confirmation => 0.,
             _ => 1.,
         };
-        let offset = depth - transition("page-depth", depth, Transition::new(NAVIGATE), window, cx);
+        // GPUI keeps the active transition's timing until the next target change.
+        let previous =
+            window.use_keyed_state("previous-depth", cx, |_, _| std::cell::Cell::new(depth));
+        let returning = previous.read(cx).replace(depth) > depth;
+        let offset = depth
+            - transition(
+                "page-depth",
+                depth,
+                movement(if returning { 180 } else { 260 }),
+                window,
+                cx,
+            );
         let dim = transition(
             "confirm-backdrop",
             f32::from(confirmation),
-            Transition::new(REVEAL),
+            fade(confirmation, 200, 130),
             window,
             cx,
         );
@@ -73,7 +113,12 @@ impl PageMotion {
         };
         Self {
             x: offset * 20.,
-            opacity: if confirmation { dim } else { 1. - offset.abs() },
+            // The backdrop leads the card. Closing only retains its opacity.
+            opacity: if confirmation {
+                dim * dim
+            } else {
+                1. - offset.abs()
+            },
             dim,
         }
     }
@@ -83,6 +128,7 @@ impl PageMotion {
 // to GPUI's managed tooltip, including keyboard dismissal and anchor tracking.
 fn hover(
     key: &str,
+    timing: (u64, u64),
     window: &mut Window,
     cx: &mut App,
 ) -> (f32, impl Fn(&bool, &mut Window, &mut App) + 'static) {
@@ -91,7 +137,7 @@ fn hover(
     let p = transition(
         (key.to_owned(), "hover"),
         f32::from(*state.read(cx)),
-        Transition::new(HOVER),
+        fade(*state.read(cx), timing.0, timing.1),
         window,
         cx,
     );
@@ -113,11 +159,11 @@ pub(super) struct Highlight {
 
 impl RenderOnce for Highlight {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (hovered, on_hover) = hover(&self.key, window, cx);
+        let (hovered, on_hover) = hover(&self.key, (90, 160), window, cx);
         let active = transition(
             (self.key.clone(), "active"),
             f32::from(self.active),
-            Transition::new(cx.theme().motion.duration_fast),
+            fade(self.active, 150, 100),
             window,
             cx,
         );
@@ -137,7 +183,7 @@ pub(super) struct Tool(pub &'static str, pub Glyph, pub Button);
 
 impl RenderOnce for Tool {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (p, on_hover) = hover(self.0, window, cx);
+        let (p, on_hover) = hover(self.0, (80, 140), window, cx);
         let theme = cx.theme();
         let color = appearance::function_color(&self.1, cx);
         let fg = color.unwrap_or(theme.foreground);
@@ -200,7 +246,11 @@ pub(super) struct ListMotion {
 
 impl ListMotion {
     pub fn progress(&self, cx: &Context<Desktop>) -> f32 {
-        Desktop::progress(Some(self.start), self.duration, cx)
+        MOVE.sample(Desktop::elapsed_fraction(
+            Some(self.start),
+            self.duration,
+            cx,
+        ))
     }
 
     pub fn position(&self, index: usize, p: f32) -> f32 {
@@ -259,5 +309,26 @@ impl ListMotion {
             origins,
             exiting,
         })
+    }
+}
+
+#[cfg(all(test, feature = "desktop-tests"))]
+mod tests {
+    use super::{ENTER, EXIT, MOVE};
+    #[test]
+    fn motion_curves_are_bounded_distinct_and_settle_without_overshoot() {
+        for curve in [ENTER, MOVE, EXIT] {
+            assert_eq!(curve.sample(0.), 0.);
+            let mut previous = 0.;
+            for frame in 1..=120 {
+                let sample = curve.sample(frame as f32 / 120.);
+                assert!((previous..=1.).contains(&sample));
+                previous = sample;
+            }
+            assert_eq!(previous, 1.);
+        }
+        assert!(ENTER.sample(0.5) > MOVE.sample(0.5));
+        assert!(MOVE.sample(0.5) > 0.5);
+        assert!(EXIT.sample(0.5) < 0.5);
     }
 }

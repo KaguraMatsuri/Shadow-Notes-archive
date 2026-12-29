@@ -467,6 +467,10 @@ impl Desktop {
     }
 
     fn progress(start: Option<Instant>, duration: Duration, cx: &Context<Self>) -> f32 {
+        motion::ENTER.sample(Self::elapsed_fraction(start, duration, cx))
+    }
+
+    fn elapsed_fraction(start: Option<Instant>, duration: Duration, cx: &Context<Self>) -> f32 {
         let Some(start) = start.filter(|_| !cx.reduce_motion() && !duration.is_zero()) else {
             return 1.;
         };
@@ -474,9 +478,7 @@ impl Desktop {
             .background_executor()
             .now()
             .saturating_duration_since(start);
-        let t = (elapsed.as_secs_f32() / duration.as_secs_f32()).min(1.);
-
-        1. - (1. - t).powi(3)
+        (elapsed.as_secs_f32() / duration.as_secs_f32()).min(1.)
     }
 
     fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -839,18 +841,22 @@ impl Render for Desktop {
         if page.opacity == 1. {
             self.leaving_settings = false;
         }
-        let mut palette_progress = 0.;
-        if self.palette.is_some() {
-            let palette = gpui_kit::base::Presence::new("command-palette", !self.palette_closing)
-                .transition(gpui_kit::base::Transition::new(
-                    cx.theme().motion.duration_normal,
-                ))
-                .sample(window, cx);
-            palette_progress = palette.progress;
-            if !palette.should_render() {
-                self.palette = None;
-                self.palette_closing = false;
-            }
+        let show_palette = self.palette.is_some() && !self.palette_closing;
+        // Seed the closed value before first use and discard it immediately on lock.
+        let palette_progress = gpui_kit::base::transition(
+            "command-palette",
+            f32::from(show_palette),
+            motion::fade(
+                show_palette,
+                220,
+                if self.palette.is_some() { 140 } else { 0 },
+            ),
+            window,
+            cx,
+        );
+        if self.palette_closing && palette_progress == 0. {
+            self.palette = None;
+            self.palette_closing = false;
         }
         if let Some(list) = &self.list_motion {
             if list.progress(cx) < 1. {
@@ -859,7 +865,7 @@ impl Render for Desktop {
                 self.list_motion = None;
             }
         }
-        if Self::progress(self.note_entered, motion::SELECT, cx) < 1. {
+        if Self::progress(self.note_entered, motion::NOTE, cx) < 1. {
             window.request_animation_frame();
         } else {
             self.note_entered = None;
@@ -979,6 +985,14 @@ impl Render for Desktop {
                         .opacity(page.opacity)
                         .child(library),
                 )
+                .when(page.dim > 0., |frame| {
+                    frame.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(black().opacity(page.dim * 0.12)),
+                    )
+                })
                 .when_some(self.palette.as_ref(), |frame, state| {
                     frame.child(self.command_palette(state, palette_progress, cx))
                 })
