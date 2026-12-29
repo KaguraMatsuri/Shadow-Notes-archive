@@ -457,6 +457,15 @@ impl PrepaintCaretGeometry {
     }
 }
 
+// Opt-in presentation only. Never change selection, hit testing, scrolling
+// or the platform composition anchor to match the interpolated position.
+struct CaretMotion {
+    policy: fn(u64) -> crate::Transition,
+    transition: crate::TransitionState<Bounds<Pixels>>,
+    action: Option<(usize, u64, u64)>,
+    viewport: Cell<Option<Point<Pixels>>>,
+}
+
 /// The shared text-editing engine behind [`crate::input::InputState`],
 /// [`crate::input::TextareaState`] and [`crate::input::EditorState`].
 ///
@@ -472,6 +481,7 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(crate) extras: M::Extras,
     pub(super) focus_handle: FocusHandle,
     selection_focus: Option<WeakFocusHandle>,
+    caret_motion: Option<Box<CaretMotion>>,
     pub(super) mode: LayoutMode,
     pub(super) text: Rope,
     pub(super) display_map: DisplayMap,
@@ -1095,6 +1105,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             extras: M::Extras::default(),
             focus_handle: focus_handle.clone(),
             selection_focus: None,
+            caret_motion: None,
             text: "".into(),
             display_map: DisplayMap::new(text_style.font(), window.rem_size(), None),
             spacers_asked: None,
@@ -1228,6 +1239,67 @@ impl<M: InputModeKind> InputBaseState<M> {
     #[cfg(feature = "test-support")]
     pub fn sealed_history_count(&self) -> Option<usize> {
         self.undo_manager.sealed_history_count()
+    }
+
+    /// Animate only the drawn caret after local typing and arrow movement.
+    pub fn smooth_caret(mut self, policy: fn(u64) -> crate::Transition) -> Self {
+        self.caret_motion = Some(Box::new(CaretMotion {
+            policy,
+            transition: Default::default(),
+            action: None,
+            viewport: Cell::new(None),
+        }));
+        self
+    }
+
+    fn caret_edit(&mut self, range: &Range<usize>, new_text: &str, ends_composition: bool) {
+        if self.caret_motion.is_some() {
+            let ms = if !self.emit_events || self.replaying_history || ends_composition {
+                0
+            } else if new_text == "\n" {
+                85
+            } else if new_text.is_empty() && range.len() <= 4 && !range.is_empty() {
+                50
+            } else if range.is_empty() && new_text.chars().nth(1).is_none() {
+                65
+            } else {
+                0
+            };
+            self.caret_step(ms);
+        }
+    }
+
+    pub(super) fn caret_step(&mut self, ms: u64) {
+        if let Some(motion) = &mut self.caret_motion {
+            motion.action = (ms != 0).then(|| {
+                (
+                    self.selections.active().cursor_offset(),
+                    self.document_revision,
+                    ms,
+                )
+            });
+        }
+    }
+
+    pub(super) fn caret_transition(
+        &self,
+        viewport: Point<Pixels>,
+    ) -> Option<(crate::TransitionState<Bounds<Pixels>>, crate::Transition)> {
+        let motion = self.caret_motion.as_ref()?;
+        let stable = motion.viewport.replace(Some(viewport)) == Some(viewport);
+        let ms = motion
+            .action
+            .filter(|&(offset, revision, _)| {
+                stable
+                    && self.cursor() == offset
+                    && revision == self.document_revision
+                    && !self.masked
+                    && !self.is_composing()
+                    && self.selections.is_single()
+                    && self.active_selection().is_empty()
+            })
+            .map_or(0, |(_, _, ms)| ms);
+        Some((motion.transition.clone(), (motion.policy)(ms)))
     }
 
     /// Shadow Notes: supply protected storage before the first user edit.
@@ -3054,6 +3126,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.caret_step(0);
         // A token that consumed the press (a double click selecting it) must
         // not also place the caret.
         if window.default_prevented() {
@@ -4924,6 +4997,7 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     fn on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.caret_step(0);
         self.cancel_mouse_gesture(cx);
         // An input that is no longer drawn is blurred while the window's
         // focus stays with it: an item scrolled out of a virtual list. It
@@ -5892,6 +5966,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             if !self.silent_replace_text {
                 M::on_text_typed(self, &range, new_text, window, cx);
             }
+            self.caret_edit(&range, new_text, ends_composition);
             return;
         }
 
@@ -6022,6 +6097,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         if !self.silent_replace_text {
             M::on_text_typed(self, &range, &new_text, window, cx);
         }
+        self.caret_edit(&range, new_text, ends_composition);
         if self.emit_events {
             self.emit_change(cx);
         }

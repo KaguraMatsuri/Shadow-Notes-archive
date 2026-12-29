@@ -5360,9 +5360,21 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> Element for TextElement<M, R
 
             // Paint blinking cursors (shared blink state for all carets)
             if focused && show_cursor {
-                for cursor_info in prepaint.cursor_infos_with_scroll() {
+                let motion = self
+                    .state
+                    .read(cx)
+                    .caret_transition(bounds.origin + prepaint.cursor_scroll_offset);
+                for cursor_info in &prepaint.cursor_infos {
+                    let drawn = match &motion {
+                        Some((transition, policy)) if prepaint.cursor_infos.len() == 1 => {
+                            transition
+                                .sample(cursor_info.bounds, policy.clone(), window, cx)
+                                .value
+                        }
+                        _ => cursor_info.bounds,
+                    };
                     window.paint_quad(fill(
-                        snap_caret_to_device_pixels(cursor_info.bounds, window.scale_factor()),
+                        snap_caret_to_device_pixels(drawn, window.scale_factor()),
                         editor_style.caret,
                     ));
                 }

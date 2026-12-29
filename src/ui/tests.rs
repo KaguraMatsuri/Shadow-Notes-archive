@@ -3062,3 +3062,82 @@ fn incremental_snapshots_follow_silent_replacements_and_undo(cx: &mut TestAppCon
         .unwrap();
     }
 }
+
+#[gpui_kit::test]
+fn caret_draws_between_positions_without_delaying_text(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let sample = |cx: &mut TestAppContext, action: &str| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            let body = view.read(cx).draft.as_ref().unwrap().body.clone();
+            match action {
+                "focus" => window.click(("input", body.entity_id()), cx),
+                "type" => window.input("W", cx),
+                "left" | "right" | "backspace" => window.press(action, cx),
+                "reduce" => {
+                    cx.set_reduce_motion(true);
+                    window.input("W", cx);
+                }
+                _ => {}
+            }
+            window.render_frame(cx);
+            let state = body.read(cx);
+            let target = state
+                .prepaint_caret_geometry()
+                .unwrap()
+                .cursor_bounds()
+                .scale(window.scale_factor());
+            let drawn = window
+                .painted_quads()
+                .into_iter()
+                .find(|q| {
+                    (q.bounds.origin.y.0 - target.origin.y.0).abs() <= 1.0
+                        && (q.bounds.size.width.0 - target.size.width.0).abs() <= 1.0
+                        && (q.bounds.size.height.0 - target.size.height.0).abs() <= 1.0
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing caret at {action}, target={target:?}, active={}",
+                        window.is_window_active()
+                    )
+                })
+                .bounds;
+            (state.value(), target.origin.x.0, drawn.origin.x.0)
+        })
+        .unwrap()
+    };
+    cx.executor().advance_clock(Duration::from_millis(200));
+    let (_, start, _) = sample(cx, "focus");
+    let (text, end, initial) = sample(cx, "type");
+    assert_eq!(text, "W");
+    assert!(
+        end > start && (initial - start).abs() <= 1.0,
+        "{start} {end} {initial}"
+    );
+    cx.executor().advance_clock(Duration::from_millis(16));
+    let (_, _, middle) = sample(cx, "frame");
+    assert!(middle > initial && middle < end, "{initial} {middle} {end}");
+    cx.executor().advance_clock(Duration::from_millis(60));
+    let (_, _, settled) = sample(cx, "frame");
+    assert!((settled - end).abs() <= 1.0);
+    for (action, from, to, ms) in [
+        ("left", end, start, 75),
+        ("right", start, end, 75),
+        ("backspace", end, start, 50),
+    ] {
+        let (_, target, initial) = sample(cx, action);
+        assert!(
+            (initial - from).abs() <= 1.0 && (target - to).abs() <= 1.0,
+            "{action}: {initial} -> {target}"
+        );
+        cx.executor().advance_clock(Duration::from_millis(ms + 1));
+        let (_, _, settled) = sample(cx, "frame");
+        assert!((settled - to).abs() <= 1.0);
+    }
+    let (text, target, immediate) = sample(cx, "reduce");
+    assert_eq!(text, "W");
+    assert!((target - immediate).abs() <= 1.0);
+}

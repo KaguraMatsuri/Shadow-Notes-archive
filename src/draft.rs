@@ -80,68 +80,76 @@ impl SealedDraft {
             })
         });
         let cipher = XChaCha20Poly1305::new((&**session.key).into());
-        let field =
-            |slot: usize, parts: &mut dyn Iterator<Item = &'a str>| -> Result<Vec<Arc<Chunk>>> {
-                let mut digest = Sha256::new();
-                digest.update(session.salt.as_slice());
-                let mut old_offset = 0;
-                let mut new_offset = 0;
-                parts
-                    .enumerate()
-                    .map(|(index, part)| {
-                        let prior = previous.and_then(|s| s.fields[slot].get(index));
-                        if slot == 2
-                            && let (Some((range, new_end)), Some(old)) = (&change, prior)
-                        {
-                            let old_start = old_offset;
-                            let new_start = new_offset;
-                            old_offset += old.ciphertext.len() - 16;
-                            new_offset += part.len();
-                            // Rope rebalancing can shift boundaries even outside
-                            // the edit. Match both ends relative to the same edge.
-                            let prefix = old_start == new_start && new_offset <= range.start;
-                            let suffix = old_start >= range.end
-                                && new_start >= *new_end
-                                && old_start - range.end == new_start - *new_end;
-                            if (prefix || suffix) && old.ciphertext.len() - 16 == part.len() {
-                                return Ok(old.clone());
-                            }
-                        }
-                        let fingerprint = Zeroizing::new(
-                            digest
-                                .clone()
-                                .chain_update(part.as_bytes())
-                                .finalize()
-                                .into(),
-                        );
-                        if let Some(old) = prior
-                            && old.fingerprint == fingerprint
-                        {
+        let field = |slot: usize,
+                     first: usize,
+                     parts: &mut dyn Iterator<Item = &'a str>|
+         -> Result<Vec<Arc<Chunk>>> {
+            let mut digest = Sha256::new();
+            digest.update(session.salt.as_slice());
+            let mut old_offset = 0;
+            let mut new_offset = 0;
+            parts
+                .enumerate()
+                .map(|(index, part)| {
+                    let index = first + index;
+                    let prior = previous.and_then(|s| s.fields[slot].get(index));
+                    if slot == 2
+                        && let (Some((range, new_end)), Some(old)) = (&change, prior)
+                    {
+                        let old_start = old_offset;
+                        let new_start = new_offset;
+                        old_offset += old.ciphertext.len() - 16;
+                        new_offset += part.len();
+                        // Rope rebalancing can shift boundaries even outside
+                        // the edit. Match both ends relative to the same edge.
+                        let prefix = old_start == new_start && new_offset <= range.start;
+                        let suffix = old_start >= range.end
+                            && new_start >= *new_end
+                            && old_start - range.end == new_start - *new_end;
+                        if (prefix || suffix) && old.ciphertext.len() - 16 == part.len() {
                             return Ok(old.clone());
                         }
-                        let nonce = crypto::random();
-                        let ciphertext = cipher
-                            .encrypt(
-                                XNonce::from_slice(&nonce),
-                                Payload {
-                                    msg: part.as_bytes(),
-                                    aad: &position(slot, index),
-                                },
-                            )
-                            .map_err(|_| anyhow!("save_failed"))?;
-                        Ok(Arc::new(Chunk {
-                            nonce,
-                            ciphertext,
-                            fingerprint,
-                        }))
-                    })
-                    .collect()
-            };
-        let fields = [
-            field(0, &mut { title })?,
-            field(1, &mut { remarks })?,
-            field(2, &mut { body })?,
-        ];
+                    }
+                    let fingerprint = Zeroizing::new(
+                        digest
+                            .clone()
+                            .chain_update(part.as_bytes())
+                            .finalize()
+                            .into(),
+                    );
+                    if let Some(old) = prior
+                        && old.fingerprint == fingerprint
+                    {
+                        return Ok(old.clone());
+                    }
+                    let nonce = crypto::random();
+                    let ciphertext = cipher
+                        .encrypt(
+                            XNonce::from_slice(&nonce),
+                            Payload {
+                                msg: part.as_bytes(),
+                                aad: &position(slot, index),
+                            },
+                        )
+                        .map_err(|_| anyhow!("save_failed"))?;
+                    Ok(Arc::new(Chunk {
+                        nonce,
+                        ciphertext,
+                        fingerprint,
+                    }))
+                })
+                .collect()
+        };
+        let title = field(0, 0, &mut { title })?;
+        let remarks = field(1, 0, &mut { remarks })?;
+        let body = if previous.is_none() {
+            first_body(&body.collect::<Vec<_>>(), |offset, batch| {
+                field(2, offset, &mut batch.iter().copied())
+            })?
+        } else {
+            field(2, 0, &mut { body })?
+        };
+        let fields = [title, remarks, body];
         let manifest_nonce = crypto::random();
         let manifest_tag = cipher
             .encrypt_in_place_detached(
@@ -204,6 +212,42 @@ impl SealedDraft {
         }
         Ok(())
     }
+}
+
+// The first edit after saving has no ciphertext to reuse. Borrow the Rope
+// slices until all workers join. Keep the original indices for authentication.
+fn first_body<'a>(
+    parts: &[&'a str],
+    seal: impl Fn(usize, &[&'a str]) -> Result<Vec<Arc<Chunk>>> + Sync,
+) -> Result<Vec<Arc<Chunk>>> {
+    let bytes = parts.iter().map(|p| p.len()).sum::<usize>();
+    if parts.len() < 4 || bytes < 128 * 1024 {
+        return seal(0, parts);
+    }
+    let lanes = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .min(bytes.div_ceil(64 * 1024))
+        .min(8);
+    let width = parts.len().div_ceil(lanes);
+    std::thread::scope(|scope| {
+        let mut jobs = Vec::new();
+        for (i, batch) in parts.chunks(width).enumerate().skip(1) {
+            let seal = &seal;
+            let first = i * width;
+            let job = std::thread::Builder::new().spawn_scoped(scope, move || seal(first, batch));
+            jobs.push((first, batch, job));
+        }
+        let mut chunks = Vec::with_capacity(parts.len());
+        chunks.extend(seal(0, &parts[..width])?);
+        for (first, batch, job) in jobs {
+            chunks.extend(match job {
+                Ok(worker) => worker.join().map_err(|_| anyhow!("save_failed"))??,
+                // Resource pressure must not cause a skipped batch.
+                Err(_) => seal(first, batch)?,
+            });
+        }
+        Ok(chunks)
+    })
 }
 
 // Bind the ordered chunk identities and counts to this edit. Per-chunk
@@ -359,6 +403,25 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_capture_authenticates_each_batch_in_document_order() -> Result<()> {
+        let parts: Vec<_> = (0..257)
+            .map(|i| format!("{i} {}", "数据".repeat(128)))
+            .collect();
+        let mut sealed = SealedDraft::capture(
+            None,
+            ["title"].into_iter(),
+            ["remark"].into_iter(),
+            parts.iter().map(String::as_str),
+        )?;
+        let mut note = Note::default();
+        sealed.restore(&mut note, &|| false)?;
+        assert_eq!(note.body, parts.concat());
+        sealed.fields[2].swap(0, 256);
+        assert!(sealed.restore(&mut note, &|| false).is_err());
         Ok(())
     }
 }

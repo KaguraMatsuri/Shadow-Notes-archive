@@ -502,7 +502,33 @@ impl Drop for Pending {
     }
 }
 
+// Read the same state as the editor without retaining the editor or its text.
+struct SaveStatus(WeakEntity<Desktop>);
+
+impl Render for SaveStatus {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let key = self.0.upgrade().map(|desktop| {
+            let desktop = desktop.read(cx);
+            if desktop
+                .draft
+                .as_ref()
+                .is_some_and(|d| d.dirty_since.is_some())
+            {
+                if desktop.failure.is_some() {
+                    "save_error"
+                } else {
+                    "saving"
+                }
+            } else {
+                "saved"
+            }
+        });
+        div().id("save-status").children(key.map(tr))
+    }
+}
+
 pub(super) struct Draft {
+    status: Entity<SaveStatus>,
     pub(super) note: Note,
     pub(super) title: Entity<InputState>,
     pub(super) body: Entity<TextareaState>,
@@ -905,12 +931,14 @@ impl Desktop {
         let title = cx.new(|cx| {
             InputState::new(window, cx)
                 .protected_history(encoder.clone())
+                .smooth_caret(motion::movement)
                 .placeholder(tr("title"))
                 .default_value(note.entry.title.clone())
         });
         let body = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .protected_history(encoder.clone())
+                .smooth_caret(motion::movement)
                 .placeholder(tr("body"))
                 .soft_wrap(true)
                 .default_value(note.body.clone())
@@ -923,6 +951,7 @@ impl Desktop {
         let remarks = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .protected_history(encoder.clone())
+                .smooth_caret(motion::movement)
                 .soft_wrap(true)
                 .auto_grow(1, 6)
                 .placeholder(tr("remarks"))
@@ -968,7 +997,9 @@ impl Desktop {
         if self.preview {
             self.focus.focus(window, cx);
         }
+        let desktop = cx.weak_entity();
         self.draft = Some(Draft {
+            status: cx.new(|_| SaveStatus(desktop)),
             remarks,
             note,
             title,
@@ -991,13 +1022,14 @@ impl Desktop {
 
     fn edited_with_body_event(&mut self, event: Option<&InputEditsEvent>, cx: &mut Context<Self>) {
         // The input invalidates itself. Only refresh the shell for changes
-        // visible outside it, including transitions into the saving state.
-        let mut refresh = event.is_none() || self.preview || self.loading.is_some();
+        // visible outside it. The status view can redraw independently.
+        let mut refresh = self.preview || self.loading.is_some();
         self.loading = None;
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
-        refresh |= draft.dirty_since.is_none() || !draft.note.attachments.is_empty();
+        refresh |= !draft.note.attachments.is_empty();
+        let started = draft.dirty_since.is_none();
         let elapsed = draft.dirty_since.get_or_insert_with(Instant::now).elapsed();
         let snapshot = draft.seal(event, cx);
         // Cancel the previous writer even when sealing this edit fails.
@@ -1070,6 +1102,8 @@ impl Desktop {
         });
         if refresh {
             cx.notify();
+        } else if started {
+            draft.status.update(cx, |_, cx| cx.notify());
         }
     }
 
@@ -2326,17 +2360,7 @@ impl Desktop {
                     row.child(tr_count("attachments_count", draft.note.attachments.len()))
                 })
                 .child(div().flex_1())
-                .when(!entry.trashed, |row| {
-                    row.child(tr(
-                        if draft.dirty_since.is_some() && self.failure.is_some() {
-                            "save_error"
-                        } else if draft.dirty_since.is_some() {
-                            "saving"
-                        } else {
-                            "saved"
-                        },
-                    ))
-                }),
+                .when(!entry.trashed, |row| row.child(draft.status.clone())),
         )
         // Batch and paste move focus out of the editor. Block re-entry without
         // toggling GPUI's readonly flag, which discards the entire undo stack.

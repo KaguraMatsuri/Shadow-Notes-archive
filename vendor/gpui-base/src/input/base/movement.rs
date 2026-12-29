@@ -355,6 +355,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         } else {
             self.move_backward(window, cx);
         }
+        self.caret_step(75);
     }
 
     pub(super) fn right(&mut self, _: &MoveRight, window: &mut Window, cx: &mut Context<Self>) {
@@ -363,6 +364,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         } else {
             self.move_forward(window, cx);
         }
+        self.caret_step(75);
     }
 
     /// Moves every caret one character toward the start of the text.
@@ -425,6 +427,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
 
         self.move_vertical(-1, true, PLAIN_MOVE_REACHES_EDGE, window, cx);
+        self.caret_step(75);
     }
 
     pub(super) fn down(&mut self, action: &MoveDown, window: &mut Window, cx: &mut Context<Self>) {
@@ -433,6 +436,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
 
         self.move_vertical(1, true, PLAIN_MOVE_REACHES_EDGE, window, cx);
+        self.caret_step(75);
     }
 
     pub(super) fn page_up(&mut self, _: &MovePageUp, window: &mut Window, cx: &mut Context<Self>) {
