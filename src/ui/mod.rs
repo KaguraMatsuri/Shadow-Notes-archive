@@ -819,7 +819,7 @@ impl Render for Desktop {
                 use gpui_component::WindowExt as _;
                 if event.keystroke.key == "escape"
                     && event.keystroke.modifiers == Modifiers::default()
-                    && matches!(this.page, Page::SaveRecovery | Page::ConfirmRecovery)
+                    && !matches!(this.page, Page::Auth | Page::Library)
                     && !this.busy
                     && !window.has_active_dialog(cx)
                 {

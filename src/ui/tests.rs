@@ -1364,6 +1364,35 @@ fn motion_window(
 }
 
 #[gpui_kit::test]
+fn escape_follows_back_without_leaving_the_editor_or_interrupting_work(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        cx.set_reduce_motion(true);
+        let id = view.read(cx).active_id().unwrap();
+        window.click("settings", cx);
+        window.click("app_password", cx);
+        let field = view.read(cx).fields.password.entity_id();
+        window.click(("input", field), cx);
+        window.input("unsaved", cx);
+        window.press("escape", cx);
+        assert!(view.read(cx).page == Page::Settings);
+        assert!(view.read(cx).fields.password.read(cx).value().is_empty());
+        view.update(cx, |v, _| v.busy = true);
+        window.press("escape", cx);
+        assert!(view.read(cx).page == Page::Settings);
+        view.update(cx, |v, _| v.busy = false);
+        window.press("escape", cx);
+        window.press("escape", cx);
+        assert!(view.read(cx).page == Page::Library && view.read(cx).unlocked);
+        assert_eq!(view.read(cx).active_id(), Some(id));
+        window.click("lock", cx);
+        window.press("escape", cx);
+        assert!(view.read(cx).page == Page::Auth && !view.read(cx).unlocked);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn motion_tree_reverses_independently_and_respects_reduced_motion(cx: &mut TestAppContext) {
     let (_dir, handle, view) = motion_window(cx);
     let initial = cx
