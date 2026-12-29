@@ -2621,3 +2621,98 @@ fn app_system_switch_and_password_fallback(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn switching_between_notes_relocks_nested_folders_and_replays_the_target(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    let vault = cx.update(|cx| view.read(cx).vault.clone());
+    vault
+        .change_folder(shadow_notes::TagChange::Create {
+            name: "outer".into(),
+            parent: None,
+        })
+        .unwrap();
+    let outer = vault.folders().unwrap()[0].id.clone();
+    vault
+        .change_folder(shadow_notes::TagChange::Create {
+            name: "inner".into(),
+            parent: Some(outer.clone()),
+        })
+        .unwrap();
+    let inner = vault.folders().unwrap()[1].id.clone();
+    let mut note = shadow_notes::Note::default();
+    note.entry.folder_id = Some(inner.clone());
+    note.body = "protected body".into();
+    let first = vault.save(&note).unwrap().entry.id;
+    note.body = "next body".into();
+    let second = vault.save(&note).unwrap().entry.id;
+    vault
+        .protect(&first, None, None, Some("first"), Tier::Low)
+        .unwrap();
+    vault
+        .protect(&second, None, None, Some("second"), Tier::Low)
+        .unwrap();
+    vault
+        .protect_folder(&inner, None, Some("inner"), Tier::Low)
+        .unwrap();
+    vault
+        .protect_folder(&outer, None, Some("outer"), Tier::Low)
+        .unwrap();
+    vault.unlock_folder(&outer, "outer").unwrap();
+    vault.unlock_folder(&inner, "inner").unwrap();
+    let select = |cx: &mut TestAppContext, id: &str| {
+        cx.update_window(handle.into(), |_, w, cx| {
+            view.update(cx, |v, cx| v.select_note(id, w, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let submit = |cx: &mut TestAppContext, password: &str| {
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let field = view.read(cx).fields.password.entity_id();
+            w.click(("input", field), cx);
+            w.input(password, cx);
+            w.click("unlock", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    cx.update_window(handle.into(), |_, w, cx| {
+        view.update(cx, |v, cx| {
+            v.folder = super::Folder::Directory(inner.clone());
+            v.refresh(cx);
+            v.focus_note(vault.read(&first, Some("first")).unwrap(), w, cx);
+        })
+    })
+    .unwrap();
+    select(cx, &first);
+    assert!(vault.cached(&first));
+    select(cx, &second);
+    assert!(!vault.cached(&first));
+    assert!(vault.search("protected body").unwrap().is_empty());
+    cx.update(|cx| {
+        assert!(view.read(cx).page == Page::UnlockFolder(outer.clone()));
+        assert!(view.read(cx).draft.is_none());
+    });
+    submit(cx, "bad");
+    cx.update(|cx| assert!(view.read(cx).fields.password.read(cx).value().is_empty()));
+    submit(cx, "outer");
+    cx.update(|cx| assert!(view.read(cx).page == Page::UnlockFolder(inner.clone())));
+    submit(cx, "inner");
+    cx.update(|cx| assert!(view.read(cx).page == Page::UnlockNote(second.clone())));
+    assert!(vault.read(&first, None).is_err());
+    submit(cx, "second");
+    cx.update(|cx| assert_eq!(view.read(cx).active_id(), Some(second.clone())));
+    select(cx, &first);
+    submit(cx, "outer");
+    cx.update_window(handle.into(), |_, w, cx| {
+        view.update(cx, |v, cx| v.back(w, cx))
+    })
+    .unwrap();
+    assert!(vault.folders().unwrap()[0].locked);
+    cx.update(|cx| {
+        assert!(view.read(cx).route.is_none());
+        assert!(view.read(cx).draft.is_none());
+    });
+}

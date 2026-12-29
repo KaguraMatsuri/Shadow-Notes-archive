@@ -4,6 +4,10 @@ use super::*;
 use auth::device::Device;
 use std::io::Read;
 
+pub(super) fn outer_id(id: &str) -> String {
+    store::digest(format!("shadow/3/app/outer/{id}").as_bytes())
+}
+
 struct Local {
     outer: String,
     quick: PathBuf,
@@ -11,10 +15,11 @@ struct Local {
 
 impl Local {
     fn new(dir: &Path, id: &str) -> Self {
-        let name = |purpose: &str| store::digest(format!("shadow/3/app/{purpose}/{id}").as_bytes());
         Self {
-            outer: name("outer"),
-            quick: dir.join(name("presence")),
+            outer: outer_id(id),
+            quick: dir.join(store::digest(
+                format!("shadow/3/app/presence/{id}").as_bytes(),
+            )),
         }
     }
     fn context(binding: &Binding, master: &Master) -> Result<String> {
@@ -76,7 +81,7 @@ impl Vault {
             return Ok(());
         }
         if !initialized {
-            self.write_silent(&local, binding, silent)?;
+            room.sealed.device = Some(self.write_silent(&local, binding, silent)?);
         }
         if enabled == Some(false) {
             match fs::remove_file(&local.quick) {
@@ -86,13 +91,19 @@ impl Vault {
         }
         local.enroll(binding, &room.header.master, &room.root, presence)
     }
-    fn write_silent(&self, local: &Local, binding: &Binding, silent: &dyn Device) -> Result<()> {
+    fn write_silent(
+        &self,
+        local: &Local,
+        binding: &Binding,
+        silent: &dyn Device,
+    ) -> Result<Vec<u8>> {
         let record = device::wrap(silent, &local.outer, &binding.key)?;
         ensure!(
             device::unwrap_key(silent, &local.outer, &record)? == *binding.key,
             "authentication_failed"
         );
-        store::atomic(&self.dir.join(&local.outer), &record)
+        store::atomic(&self.dir.join(&local.outer), &record)?;
+        Ok(record)
     }
     pub(super) fn password_room(
         &self,
@@ -106,22 +117,25 @@ impl Vault {
         if !self.dir.join(&local.outer).try_exists()? {
             return Binding::unlock(&self.dir, presence, bytes, password);
         }
-        let key = match device::release(&self.dir, silent, &local.outer) {
+        let (key, record) = match device::release_record(&self.dir, silent, &local.outer) {
             Ok(key) => key,
+            Err(err) if err.to_string() == "system_cancelled" => return Err(err),
             Err(_) => {
                 // Only an explicit password attempt may use the original device
                 // binding. Never recreate the optional user-presence record.
-                let room = Binding::unlock(&self.dir, presence, bytes, password)?;
+                let mut room = Binding::unlock(&self.dir, presence, bytes, password)?;
                 let binding = room.binding.as_ref().context("invalid_data")?;
                 if self.dir.join(&local.outer).symlink_metadata()?.is_file() {
                     // A read-only device must still be able to open its notes.
-                    let _ = self.write_silent(&local, binding, silent);
+                    room.sealed.device = self.write_silent(&local, binding, silent).ok();
                 }
                 return Ok(room);
             }
         };
         let (head, binding) = Binding::decode_head(bytes, key)?;
-        Room::from_head(head, Unlock::Password(password), Some(binding))
+        let mut room = Room::from_head(head, Unlock::Password(password), Some(binding))?;
+        room.sealed.device = Some(record);
+        Ok(room)
     }
     pub fn unlock_app_system(&self) -> Result<()> {
         ensure!(
@@ -137,7 +151,7 @@ impl Vault {
         let id = store::digest(bytes.get(..bound::PREFIX).context("invalid_data")?);
         let local = Local::new(&self.dir, &id);
         let record = local.read()?;
-        let key = device::release(&self.dir, silent, &local.outer)?;
+        let (key, outer) = device::release_record(&self.dir, silent, &local.outer)?;
         let (head, binding) = Binding::decode_head(&bytes, key)?;
         let context = Local::context(&binding, &head.header.master)?;
         let wrapped = crypto::open(&binding.key, &context, &record)?;
@@ -146,7 +160,8 @@ impl Vault {
             record == local.read()? && bytes == fs::read(self.head_path()?)?,
             "conflict"
         );
-        let room = Room::from_head(head, Unlock::Session(root), Some(binding))?;
+        let mut room = Room::from_head(head, Unlock::Session(root), Some(binding))?;
+        room.sealed.device = Some(outer);
         self.activate_room(&mut state, room, bytes, true)
     }
     pub(super) fn commit_password(

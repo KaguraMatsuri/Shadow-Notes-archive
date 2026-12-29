@@ -904,7 +904,7 @@ impl Desktop {
                 Checkbox::new(("tag", index))
                     .label(tag.clone())
                     .checked(selected)
-                    .on_change(cx.listener(move |this, checked, _, cx| {
+                    .on_change(cx.listener(move |this, checked, window, cx| {
                         this.update_entry(
                             |e| {
                                 if *checked && !e.tags.contains(&tag) {
@@ -913,6 +913,7 @@ impl Desktop {
                                     e.tags.retain(|t| t != &tag);
                                 }
                             },
+                            window,
                             cx,
                         );
                     })),

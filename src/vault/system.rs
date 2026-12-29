@@ -48,7 +48,7 @@ impl SystemItem {
                     .find(|p| p.info.id == *file)
                     .context("not_found")?;
                 (
-                    &loaded.key,
+                    &**loaded.key,
                     &part.key,
                     file_context(part.owner(id), file),
                     format!("file/{id}/{file}"),

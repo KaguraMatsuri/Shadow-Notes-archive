@@ -328,7 +328,7 @@ impl Room {
             // Keep the independent attachment factor and rewrap only its parent.
             part.key = part.key.reparent(&key, &new_key, &context)?;
         }
-        let loaded = Loaded { key: new_key, text };
+        let loaded = Loaded::new(new_key, text);
         if let Some(reader) = reader {
             codec::write_from(stage, &mut row, &loaded, vec![], Some(&reader))?.keep();
             verify_text(stage, &row, &loaded)?;

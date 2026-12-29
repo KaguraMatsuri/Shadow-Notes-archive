@@ -163,6 +163,10 @@ pub(crate) fn wrap(device: &dyn Device, id: &str, key: &Key) -> Result<Vec<u8>> 
 }
 
 pub(crate) fn release(dir: &Path, device: &dyn Device, id: &str) -> Result<Key> {
+    Ok(release_record(dir, device, id)?.0)
+}
+
+pub(crate) fn release_record(dir: &Path, device: &dyn Device, id: &str) -> Result<(Key, Vec<u8>)> {
     let path = dir.join(id);
     let meta = path.symlink_metadata().context("authentication_failed")?;
     ensure!(
@@ -172,7 +176,7 @@ pub(crate) fn release(dir: &Path, device: &dyn Device, id: &str) -> Result<Key> 
         "invalid_data"
     );
     let record = std::fs::read(path)?;
-    unwrap_key(device, id, &record)
+    Ok((unwrap_key(device, id, &record)?, record))
 }
 
 pub(crate) fn unwrap_key(device: &dyn Device, id: &str, record: &[u8]) -> Result<Key> {

@@ -390,6 +390,27 @@ mod tests {
         vault.change_notes(&BTreeSet::from([id.clone()]), &NoteAction::Trash(true))?;
         vault.purge(&id)?;
         assert!(kept.read(0..1).is_err());
+
+        let id = vault.save(&Note::default())?.entry.id;
+        let file = vault.add_attachment(&id, &input, None, Tier::Low)?.id;
+        let live = vault.open_media(&id, &file, None)?;
+        let foreign = Vault::open(temp.path().join("foreign"))?;
+        foreign.create("different", Tier::Low)?;
+        assert!(
+            foreign
+                .export_open_media(
+                    vault.open_media(&id, &file, None)?,
+                    &output,
+                    &Default::default(),
+                )
+                .is_err()
+        );
+        assert!(!output.exists());
+        assert_eq!(&live.read(0..1)?[..], &[8]);
+        vault.change_notes(&BTreeSet::from([id]), &NoteAction::Trash(true))?;
+        assert_eq!(vault.empty_trash(vault.prepare_empty_trash()?)?, 1);
+        assert!(live.read(0..1).is_err());
+        assert!(live.0.source.lock().unwrap().is_none());
         Ok(())
     }
 

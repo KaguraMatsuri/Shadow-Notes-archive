@@ -74,6 +74,8 @@ fn render_image(file: Media, size: u64, limit: u32, svg: SvgRenderer) -> Result<
     let png = thumbnail(&bytes, limit)?;
     #[cfg(not(target_os = "macos"))]
     let png = bytes.to_vec();
+    drop(bytes);
+    drop(file);
     let mut image = Image::from_bytes(ImageFormat::Png, png);
     let result = image.to_image_data(svg);
     zeroize::Zeroize::zeroize(&mut image.bytes);
@@ -192,12 +194,18 @@ impl Desktop {
             let result = vault
                 .open_media(&note, &id, None)
                 .and_then(|media| render_image(media, size, 96, svg));
-            (id, result.ok())
+            (note, id, result.ok())
         });
         self.media.loading = Some(cx.spawn_in(window, async move |weak, cx| {
-            let (id, image) = task.await;
-            let _ = weak.update_in(cx, |this, _, cx| {
+            let (note, id, image) = task.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
                 this.media.loading = None;
+                if !this.unlocked || this.active_id().as_ref() != Some(&note) {
+                    if let Some(image) = image {
+                        let _ = window.drop_image(image);
+                    }
+                    return;
+                }
                 this.media.thumbnails.insert(id, image);
                 cx.notify();
             });
@@ -227,7 +235,7 @@ impl Desktop {
         };
         let size = item.size;
         let note = draft.note.entry.id.clone();
-        let password = Zeroizing::new(self.fields.password.read(cx).value().to_string());
+        let password = self.fields.value(cx);
         if !system && file.protected && password.is_empty() {
             self.problem("password_required", cx);
             return;

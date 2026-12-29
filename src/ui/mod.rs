@@ -253,7 +253,8 @@ struct Desktop {
     entries: Vec<Entry>,
     visible: Vec<usize>,
     draft: Option<Draft>,
-    paused: Option<(Draft, Folder, bool)>,
+    paused: Option<()>,
+    route: Option<library::FolderRoute>,
     retry: library::Retry,
     preview: bool,
     folders: Vec<shadow_notes::TagInfo>,
@@ -337,6 +338,7 @@ impl Desktop {
             visible: vec![],
             draft: None,
             paused: None,
+            route: None,
             retry: Default::default(),
             preview: false,
             folders: vec![],
@@ -481,7 +483,25 @@ impl Desktop {
         if self.busy || !self.flush(cx) {
             return;
         }
+        if !matches!(page, Page::UnlockFolder(_)) && self.route.is_some() {
+            // Keep the interrupted route until all open ancestors are sealed.
+            if self.unlocked {
+                if let Err(error) = self.vault.leave_folders(None) {
+                    self.fail(error, "lock_failed", cx);
+                    return;
+                }
+                self.reset_folder_scope(window, cx);
+                self.folder = Folder::All;
+                self.refresh(cx);
+            }
+            self.route = None;
+        }
         if self.unlocked && matches!(page, Page::Settings | Page::Shortcuts) {
+            if self.draft.as_ref().is_some_and(|d| d.note.entry.protected)
+                && !self.close_editor(window, cx)
+            {
+                return;
+            }
             match self.vault.leave_folders(None) {
                 Ok(true) => {
                     self.reset_folder_scope(window, cx);
@@ -712,6 +732,9 @@ impl Desktop {
     ) {
         if self.busy {
             return;
+        }
+        if self.page != Page::Library {
+            self.fields.clear_secrets(window, cx);
         }
         self.busy = true;
         self.failure = None;

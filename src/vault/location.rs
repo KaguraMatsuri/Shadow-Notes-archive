@@ -199,8 +199,7 @@ impl Vault {
         let _ = temp.keep();
         let _old = std::mem::replace(&mut *self.location(), next);
         room.targets = Some(targets);
-        room.cancelled.store(true, Ordering::Release);
-        room.cancelled = Default::default();
+        room.discard_closed();
         self.replicas.disconnect();
         // Keep both copies if durability or either location is uncertain.
         let durable = File::open(&self.dir).and_then(|f| f.sync_all()).is_ok()

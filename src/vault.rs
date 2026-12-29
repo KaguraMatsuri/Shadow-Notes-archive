@@ -30,7 +30,9 @@ pub use bound::{CompatibilityWarning, RecoverySetup};
 mod folders;
 mod inline;
 mod location;
+mod memory;
 mod migration;
+use memory::{SealedCache, SealedPause};
 mod system;
 mod tags;
 #[cfg(test)]
@@ -153,10 +155,16 @@ impl Drop for Text {
 }
 #[derive(Clone)]
 struct Loaded {
-    key: Key,
+    key: Arc<LockedKey>,
     text: Text,
 }
 impl Loaded {
+    fn new(key: Key, text: Text) -> Self {
+        Self {
+            key: Arc::new(key.into()),
+            text,
+        }
+    }
     fn note(&self, row: &Row) -> Note {
         Note {
             entry: Entry {
@@ -278,6 +286,7 @@ struct Room {
     root: LockedKey,
     catalog: Catalog,
     cache: HashMap<String, Loaded>,
+    sealed: SealedCache,
     recent: std::collections::VecDeque<String>,
     media: Vec<std::sync::Weak<inline::MediaLease>>,
     cancelled: Arc<AtomicBool>,
@@ -330,6 +339,7 @@ impl Room {
     }
     fn remember(&mut self, id: String, item: Loaded) {
         self.touch(&id);
+        self.sealed.remove(&id);
         self.cache.insert(id, item);
         if !self.v2() {
             return;
@@ -351,10 +361,12 @@ impl Room {
                                 .sum::<usize>()
                     })
                     .sum::<usize>()
+                    + self.sealed.bytes()
                     > 8 * store::CHUNK)
         {
             if let Some(old) = self.recent.pop_front() {
                 self.cache.remove(&old);
+                self.sealed.remove(&old);
             }
         }
     }
@@ -438,6 +450,7 @@ impl Room {
             root: root.into(),
             catalog,
             cache: HashMap::new(),
+            sealed: SealedCache::new(),
             recent: Default::default(),
             media: Vec::new(),
             cancelled: Default::default(),
@@ -455,7 +468,7 @@ impl Room {
             text.files.iter().map(|p| &p.object).eq(row.files.iter()),
             "invalid_data"
         );
-        self.cache.insert(id.to_string(), Loaded { key, text });
+        self.cache.insert(id.to_string(), Loaded::new(key, text));
         Ok(())
     }
     fn preload(&mut self, dir: &Path) -> Result<()> {
@@ -539,7 +552,7 @@ impl Room {
     ) -> Result<Note> {
         row.entry.updated = Timestamp::now().as_second();
         row.entry.protected = row.key.protected();
-        row.entry.preview.clear();
+        row.entry.preview.zeroize();
         let staged = self.store_note(vault, &mut row, &loaded, inputs)?;
         if let Some(task) = transfer {
             task.publish()?;
@@ -661,7 +674,7 @@ pub struct CopyPermit {
     id: String,
     session: Arc<AtomicBool>,
     revision: u64,
-    key: Key,
+    key: Arc<LockedKey>,
 }
 impl Vault {
     pub fn prepare_copy(&self, id: &str, password: &str) -> Result<CopyPermit> {
@@ -675,7 +688,7 @@ impl Vault {
             id: id.to_owned(),
             session: room.cancelled.clone(),
             revision: room.header.revision,
-            key,
+            key: Arc::new(key.into()),
         })
     }
     pub fn duplicate_note(&self, id: &str, password: &str, tier: Tier) -> Result<Note> {
@@ -703,9 +716,12 @@ impl Vault {
                 permit.key
             }
             (_, Some(loaded)) => loaded.key.clone(),
-            _ => source
-                .key
-                .unlock(room.note_parent(source)?, &note_context(id), None)?,
+            _ => Arc::new(
+                source
+                    .key
+                    .unlock(room.note_parent(source)?, &note_context(id), None)?
+                    .into(),
+            ),
         };
         let reader = room
             .v2()
@@ -751,7 +767,7 @@ impl Vault {
                 );
             }
         }
-        let loaded = Loaded { key, text };
+        let loaded = Loaded::new(key, text);
         let staged = if let Some(reader) = reader {
             self.location().check().context("storage_offline")?;
             codec::write_from(
@@ -829,7 +845,7 @@ impl Vault {
                         .unlock(room.note_parent(old)?, &note_context(id), None)?;
                     let text = codec::Reader::open(&self.storage_path(), row, &key)?
                         .text(&key, &|| false)?;
-                    loaded = Loaded { key, text };
+                    loaded = Loaded::new(key, text);
                     &loaded
                 };
                 staged.append(room.store_note(self, row, current, vec![])?);
@@ -853,7 +869,7 @@ enum State {
     #[default]
     Cold,
     Active(Box<Room>),
-    Paused(Box<Room>),
+    Paused(Box<SealedPause>),
     Migrating(Box<migration::Migration>),
     Locked(auth::Ticket),
 }
@@ -982,6 +998,7 @@ impl Vault {
             root: root.into(),
             catalog: Catalog::default(),
             cache: HashMap::new(),
+            sealed: SealedCache::new(),
             recent: Default::default(),
             media: Vec::new(),
             cancelled: Default::default(),
@@ -1072,32 +1089,6 @@ impl Vault {
         let head: Head = serde_json::from_slice(&fs::read(self.head_path()?)?)?;
         let key = auth::pin::release(&head.header.pin_account()?, pin)?;
         self.activate(&mut guard, Unlock::Session(key), true)
-    }
-    /// Block reads and revoke live media while a draft cannot be committed.
-    /// This retains the session in memory, unlike a completed lock.
-    pub fn pause(&self) -> Result<()> {
-        let mut guard = self.state()?;
-        guard.room()?.discard_closed();
-        let State::Active(room) = std::mem::take(&mut *guard) else {
-            unreachable!()
-        };
-        *guard = State::Paused(room);
-        self.replicas.disconnect();
-        Ok(())
-    }
-    pub fn resume(&self, password: &str) -> Result<()> {
-        let mut guard = self.state()?;
-        let State::Paused(room) = &*guard else {
-            anyhow::bail!("locked")
-        };
-        room.header
-            .master
-            .unlock(&room.header.id.to_string(), password)?;
-        let State::Paused(room) = std::mem::take(&mut *guard) else {
-            unreachable!()
-        };
-        *guard = State::Active(room);
-        Ok(())
     }
     pub fn lock(&self) -> Result<()> {
         let mut guard = self.state()?;
@@ -1264,6 +1255,9 @@ impl Vault {
                 room.load(&self.storage_path(), id, password)?;
                 return Ok(room.cache[id].note(&room.catalog.rows[id]));
             }
+            if password.is_none() && !room.cache.contains_key(id) {
+                room.restore_cached(id)?;
+            }
             if password.is_none() && room.cache.contains_key(id) {
                 room.touch(id);
                 return Ok(room.cache[id].note(&room.catalog.rows[id]));
@@ -1299,7 +1293,7 @@ impl Vault {
                 .is_some_and(|r| r.body == row.body),
             "conflict"
         );
-        let loaded = Loaded { key, text };
+        let loaded = Loaded::new(key, text);
         let note = loaded.note(&row);
         room.remember(id.to_owned(), loaded);
         Ok(note)
@@ -1365,9 +1359,11 @@ impl Vault {
             let row = room.catalog.rows.get(id).context("not_found")?;
             let key = match room.cache.get(id) {
                 Some(v) => v.key.clone(),
-                None => row
-                    .key
-                    .unlock(room.note_parent(row)?, &note_context(id), None)?,
+                None => Arc::new(
+                    row.key
+                        .unlock(room.note_parent(row)?, &note_context(id), None)?
+                        .into(),
+                ),
             };
             (row.clone(), key, room.cancelled.clone())
         };
@@ -1453,7 +1449,7 @@ impl Vault {
             (
                 row,
                 Loaded {
-                    key,
+                    key: Arc::new(key.into()),
                     text: Text {
                         body: note.body.clone(),
                         remarks: note.remarks.clone(),
@@ -1479,9 +1475,12 @@ impl Vault {
                             && entry.format == row.entry.format)),
                 "locked"
             );
-            let mut text = current.text.clone();
-            text.body.clone_from(&note.body);
-            text.remarks.clone_from(&note.remarks);
+            let text = Text {
+                body: note.body.clone(),
+                remarks: note.remarks.clone(),
+                original: current.text.original.clone(),
+                files: current.text.files.clone(),
+            };
             entry.folder_id.clone_from(&row.entry.folder_id);
             row.entry = entry;
             (
@@ -1554,6 +1553,7 @@ impl Vault {
         room.commit(self, catalog, None)?;
         for id in &plan.ids {
             room.revoke_media(Some(id), None);
+            room.sealed.remove(id);
         }
         room.cache
             .retain(|id, _| room.catalog.rows.contains_key(id));
@@ -1570,6 +1570,7 @@ impl Vault {
         room.commit(self, catalog, None)?;
         room.revoke_media(Some(id), None);
         room.cache.remove(id);
+        room.sealed.remove(id);
         room.recent.retain(|i| i != id);
         Ok(())
     }
@@ -1609,13 +1610,13 @@ impl Vault {
             if room.v2() {
                 let loaded = if let Some(current) = room.cache.get(id) {
                     Loaded {
-                        key,
+                        key: Arc::new(key.into()),
                         text: current.text.clone(),
                     }
                 } else {
                     let text = codec::Reader::open(&self.storage_path(), &row, &key)?
                         .text(&key, &|| false)?;
-                    Loaded { key, text }
+                    Loaded::new(key, text)
                 };
                 room.save_loaded(self, row, loaded)?;
                 room.discard_closed();
@@ -1836,7 +1837,7 @@ impl Vault {
                 snippet: String::new(),
                 index: None,
             };
-            let loaded = Loaded { key, text };
+            let loaded = Loaded::new(key, text);
             staged.append(room.store_note(self, &mut row, &loaded, inputs)?);
             catalog.rows.insert(id.clone(), row);
             if !room.v2() && !note.protected {

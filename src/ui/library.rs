@@ -37,30 +37,44 @@ impl Desktop {
             NoteAction::Trash(_) => motion::REVEAL,
             _ => Duration::ZERO,
         };
+        let applied = op.clone();
         self.work(
             window,
             cx,
             "save_failed",
             move |vault| vault.change_notes(&ids, &op),
-            move |this, _, _, cx| {
+            move |this, _, window, cx| {
                 this.selected.clear();
+                if active.is_some()
+                    && let Some(draft) = this.draft.as_mut()
+                {
+                    // Apply the committed move before flushing a queued IME
+                    // change. Revoke access before starting the next search.
+                    let entry = &mut draft.note.entry;
+                    let moved = match applied {
+                        NoteAction::Trash(value) => {
+                            std::mem::replace(&mut entry.trashed, value) != value
+                        }
+                        NoteAction::Archive(value) => {
+                            std::mem::replace(&mut entry.archived, value) != value
+                        }
+                        NoteAction::Folder(id) if entry.folder_id != id => {
+                            entry.folder_id = id;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if moved && this.flush(cx) {
+                        this.close_editor(window, cx);
+                    }
+                }
                 this.refresh_moving(duration, cx);
                 if let Some(id) = active
                     && let Some(draft) = this.draft.as_mut()
                     && let Some(entry) = this.entries.iter().find(|e| e.id == id)
                 {
-                    if draft.note.entry.folder_id != entry.folder_id
-                        || draft.note.entry.trashed != entry.trashed
-                        || draft.note.entry.archived != entry.archived
-                    {
-                        // Flush any IME commit queued just as editing was frozen.
-                        draft.note.entry = entry.clone();
-                        if this.flush(cx) {
-                            this.draft = None;
-                        }
-                    } else {
-                        draft.note.entry = entry.clone();
-                    }
+                    draft.note.entry.zeroize();
+                    draft.note.entry = entry.clone();
                 }
             },
         );
@@ -106,13 +120,7 @@ impl Desktop {
                 menu = menu.item(PopupMenuItem::new(tr("duplicate")).on_click(
                     move |_, window, cx| {
                         let _ = w.update(cx, |v, cx| {
-                            if v.entries.iter().any(|e| e.id == id && e.protected)
-                                && !v.vault.cached(&id)
-                            {
-                                v.go(Page::UnlockCopy(id.clone()), window, cx);
-                            } else {
-                                v.go(Page::Duplicate(id.clone()), window, cx);
-                            }
+                            v.start_copy(id.clone(), window, cx);
                         });
                     },
                 ));
@@ -421,7 +429,7 @@ impl Desktop {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub(super) enum Folder {
     #[default]
     All,
@@ -431,6 +439,19 @@ pub(super) enum Folder {
     Untagged,
     Directory(String),
     Tag(String),
+}
+
+// Carry identifiers only while the original folder contents are sealed.
+pub(super) enum Destination {
+    Select(String),
+    Create,
+    Copy(String),
+    Directory(Option<String>),
+}
+pub(super) struct FolderRoute {
+    directory: String,
+    remaining: Vec<String>,
+    destination: Destination,
 }
 
 impl Folder {
@@ -485,7 +506,7 @@ pub(super) struct Draft {
     pub(super) title: Entity<InputState>,
     pub(super) body: Entity<TextareaState>,
     pub(super) remarks: Entity<TextareaState>,
-    dirty_since: Option<Instant>,
+    pub(super) dirty_since: Option<Instant>,
     pending: Option<Pending>,
     _events: [Subscription; 3],
 }
@@ -631,9 +652,147 @@ impl Desktop {
         self.focus.focus(window, cx);
     }
 
+    pub(super) fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.loading = None;
+        let closed = match self.vault.leave_editor() {
+            Ok(closed) => closed,
+            Err(err) => {
+                self.fail(err, "lock_failed", cx);
+                return false;
+            }
+        };
+        let protected = self.draft.as_ref().is_some_and(|d| d.note.entry.protected);
+        self.draft = None;
+        self.media.clear(window);
+        self.task_target = None;
+        self.preview = false;
+        self.fields = Fields::new(window, cx);
+        self.focus.focus(window, cx);
+        if closed {
+            self.reset_folder_scope(window, cx);
+            self.folder = Folder::All;
+        }
+        if closed || protected {
+            self.refresh(cx);
+        }
+        cx.notify();
+        true
+    }
+
+    // Returns true when the transition was handled (or failed). Flush before
+    // revoking anything. Capture the ancestor chain before its rows disappear.
+    fn switch_editor(
+        &mut self,
+        destination: Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.draft.is_none() && self.loading.is_none() {
+            return false;
+        }
+        let directory = match &destination {
+            Destination::Select(id) | Destination::Copy(id) => self
+                .entries
+                .iter()
+                .find(|e| &e.id == id)
+                .and_then(|e| e.folder_id.clone()),
+            Destination::Directory(id) => id.clone(),
+            Destination::Create => match &self.folder {
+                Folder::Directory(id) => Some(id.clone()),
+                _ => None,
+            },
+        };
+        let mut next = directory.as_deref();
+        let mut remaining = Vec::new();
+        while let Some(id) = next {
+            let Some(folder) = self.folders.iter().find(|f| f.id == id) else {
+                break;
+            };
+            if folder.protected {
+                remaining.push(folder.id.clone());
+            }
+            next = folder.parent.as_deref();
+        }
+        if !self.close_editor(window, cx) {
+            return true;
+        }
+        if self.filtering.is_some() {
+            self.refresh_filter(cx);
+        }
+        if let (Some(directory), Some(id)) = (directory, remaining.pop()) {
+            self.route = Some(FolderRoute {
+                directory,
+                remaining,
+                destination,
+            });
+            self.go(Page::UnlockFolder(id), window, cx);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn folder_opened(
+        &mut self,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reset_folder_scope(window, cx);
+        self.folder = Folder::Directory(id);
+        self.refresh(cx);
+        if let Some(next) = self.route.as_mut().and_then(|r| r.remaining.pop()) {
+            self.go(Page::UnlockFolder(next), window, cx);
+            return;
+        }
+        let route = self.route.take();
+        self.go(Page::Library, window, cx);
+        if let Some(route) = route {
+            if !self
+                .folders
+                .iter()
+                .any(|f| f.id == route.directory && !f.locked)
+            {
+                self.problem("conflict", cx);
+                return;
+            }
+            self.folder = Folder::Directory(route.directory);
+            self.refresh_filter(cx);
+            match route.destination {
+                Destination::Select(id) => self.select_note(&id, window, cx),
+                Destination::Create => self.new_note(window, cx),
+                Destination::Copy(id) => self.start_copy(id, window, cx),
+                Destination::Directory(_) => (),
+            }
+        }
+    }
+
+    fn start_copy(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy
+            || !self.flush(cx)
+            || self.switch_editor(Destination::Copy(id.clone()), window, cx)
+        {
+            return;
+        }
+        if self.entries.iter().any(|e| e.id == id && e.protected) && !self.vault.cached(&id) {
+            self.go(Page::UnlockCopy(id), window, cx);
+        } else {
+            self.go(Page::Duplicate(id), window, cx);
+        }
+    }
+
     fn change_folder(&mut self, folder: Folder, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || !self.flush(cx) {
             return;
+        }
+        if self.draft.is_some() || self.loading.is_some() {
+            let id = if let Folder::Directory(id) = &folder {
+                Some(id.clone())
+            } else {
+                None
+            };
+            if self.switch_editor(Destination::Directory(id), window, cx) {
+                return;
+            }
         }
         let target = if let Folder::Directory(id) = &folder {
             if self.folders.iter().any(|f| &f.id == id && f.locked) {
@@ -723,8 +882,12 @@ impl Desktop {
             }),
             cx.subscribe_in(&body, window, |this, body, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
-                    if let Some(draft) = &mut this.draft {
-                        let text = body.read(cx).value();
+                    if let Some(draft) = this
+                        .draft
+                        .as_mut()
+                        .filter(|draft| this.preview || !draft.note.attachments.is_empty())
+                    {
+                        let mut text = Zeroizing::new(body.read(cx).text().to_string());
                         if !draft.note.attachments.is_empty() {
                             let content = inline::content(&text, &draft.note.attachments);
                             body.update(cx, |state, cx| {
@@ -732,7 +895,8 @@ impl Desktop {
                             });
                         }
                         if this.preview {
-                            draft.note.body = text.to_string();
+                            draft.note.body.zeroize();
+                            draft.note.body = std::mem::take(&mut *text);
                         }
                     }
                     this.edited(cx);
@@ -772,11 +936,15 @@ impl Desktop {
             timer.await;
             let Ok(Some(note)) = weak.update(cx, |this, cx| {
                 let draft = this.draft.as_ref()?;
-                let mut note = Zeroizing::new(draft.note.clone());
-                note.entry.title = draft.title.read(cx).value().to_string();
-                note.body = draft.body.read(cx).value().to_string();
-                note.remarks = draft.remarks.read(cx).value().to_string();
-                Some(note)
+                let mut entry = draft.note.entry.clone();
+                entry.title.zeroize();
+                entry.title = draft.title.read(cx).text().to_string();
+                Some(Zeroizing::new(Note {
+                    entry,
+                    body: draft.body.read(cx).text().to_string(),
+                    remarks: draft.remarks.read(cx).text().to_string(),
+                    attachments: draft.note.attachments.clone(),
+                }))
             }) else {
                 return;
             };
@@ -819,18 +987,22 @@ impl Desktop {
         };
         // A paste can follow an IME commit before the queued Change event.
         if draft.dirty_since.is_none()
-            && draft.body.read(cx).value().as_ref() == draft.note.body
-            && draft.title.read(cx).value().as_ref() == draft.note.entry.title
-            && draft.remarks.read(cx).value().as_ref() == draft.note.remarks
+            && draft.body.read(cx).text() == draft.note.body.as_str()
+            && draft.title.read(cx).text() == draft.note.entry.title.as_str()
+            && draft.remarks.read(cx).text() == draft.note.remarks.as_str()
         {
             return true;
         }
         draft.pending = None;
-        draft.note.entry.title = draft.title.read(cx).value().to_string();
-        draft.note.body = draft.body.read(cx).value().to_string();
-        draft.note.remarks = draft.remarks.read(cx).value().to_string();
+        draft.note.entry.title.zeroize();
+        draft.note.body.zeroize();
+        draft.note.remarks.zeroize();
+        draft.note.entry.title = draft.title.read(cx).text().to_string();
+        draft.note.body = draft.body.read(cx).text().to_string();
+        draft.note.remarks = draft.remarks.read(cx).text().to_string();
         match self.vault.save(&draft.note) {
             Ok(note) => {
+                draft.note.zeroize();
                 draft.note = note;
                 draft.dirty_since = None;
                 self.failure = None;
@@ -847,6 +1019,9 @@ impl Desktop {
 
     pub(super) fn new_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || !self.flush(cx) {
+            return;
+        }
+        if self.switch_editor(Destination::Create, window, cx) {
             return;
         }
         let mut note = Note::default();
@@ -881,8 +1056,10 @@ impl Desktop {
         if self.busy || !self.flush(cx) {
             return;
         }
-        self.loading = None;
         if self.draft.as_ref().is_some_and(|d| d.note.entry.id == id) {
+            return;
+        }
+        if self.switch_editor(Destination::Select(id.to_owned()), window, cx) {
             return;
         }
         if !self.vault.cached(id) && self.entries.iter().any(|e| e.id == id && e.protected) {
@@ -926,6 +1103,7 @@ impl Desktop {
     pub(super) fn update_entry(
         &mut self,
         change: impl FnOnce(&mut Entry),
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.busy || !self.flush(cx) {
@@ -934,7 +1112,7 @@ impl Desktop {
         let Some(draft) = self.draft.as_mut() else {
             return false;
         };
-        let mut changed = draft.note.clone();
+        let mut changed = Zeroizing::new(draft.note.clone());
         change(&mut changed.entry);
         match self.vault.save(&changed) {
             Ok(note) => {
@@ -947,9 +1125,10 @@ impl Desktop {
                 } else {
                     Duration::ZERO
                 };
+                draft.note.zeroize();
                 draft.note = note;
                 if moved {
-                    self.draft = None;
+                    self.close_editor(window, cx);
                 }
                 self.refresh_moving(duration, cx);
                 true
@@ -1784,8 +1963,8 @@ impl Desktop {
                     Button::new("restore")
                         .icon(Glyph::Undo)
                         .label(tr("restore"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.update_entry(|e| e.trashed = false, cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.update_entry(|e| e.trashed = false, window, cx);
                         })),
                 )
                 .child(
@@ -1810,7 +1989,7 @@ impl Desktop {
                 let button = tool(label, icon, cx)
                     .disabled(self.busy || entry.read_only)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.update_entry(|e| e.format = value.to_owned(), cx) {
+                        if this.update_entry(|e| e.format = value.to_owned(), window, cx) {
                             this.task_target = None;
                             this.preview = value == "checklist";
                             if this.preview {
@@ -1889,16 +2068,17 @@ impl Desktop {
                         for (key, _, apply) in actions {
                             let weak = weak.clone();
                             let id = target.clone();
-                            menu =
-                                menu.item(PopupMenuItem::new(tr(key)).on_click(move |_, _, cx| {
+                            menu = menu.item(PopupMenuItem::new(tr(key)).on_click(
+                                move |_, window, cx| {
                                     let _ = weak.update(cx, |view, cx| {
                                         if view.page == Page::Library
                                             && view.active_id().as_ref() == Some(&id)
                                         {
-                                            view.update_entry(apply, cx);
+                                            view.update_entry(apply, window, cx);
                                         }
                                     });
-                                }));
+                                },
+                            ));
                         }
                         menu
                     },
@@ -1907,8 +2087,8 @@ impl Desktop {
                 for (key, icon, apply) in actions {
                     let button = tool(key, icon, cx)
                         .disabled(self.busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_entry(apply, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.update_entry(apply, window, cx);
                         }));
                     toolbar = toolbar.child(motion::Tool(key, icon, button));
                 }

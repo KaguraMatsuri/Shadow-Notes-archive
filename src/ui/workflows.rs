@@ -119,14 +119,21 @@ impl Fields {
     }
 
     pub(super) fn value(&self, cx: &App) -> Zeroizing<String> {
-        Zeroizing::new(self.password.read(cx).value().to_string())
+        Zeroizing::new(self.password.read(cx).text().to_string())
+    }
+
+    pub(super) fn clear_secrets(&self, window: &mut Window, cx: &mut Context<Desktop>) {
+        // set_value also resets the input's undo manager and IME state.
+        for field in [&self.old, &self.password, &self.confirm, &self.credential] {
+            field.update(cx, |input, cx| input.set_value("", window, cx));
+        }
     }
 
     fn connection(&self, cx: &App) -> WebDav {
         WebDav {
             url: self.url.read(cx).value().trim().to_owned(),
             username: self.username.read(cx).value().to_string(),
-            password: self.credential.read(cx).value().to_string(),
+            password: self.credential.read(cx).text().to_string(),
         }
     }
 }
@@ -167,7 +174,7 @@ impl Desktop {
             self.problem("password_required", cx);
             return None;
         }
-        if password.as_str() != self.fields.confirm.read(cx).value().as_ref() {
+        if self.fields.confirm.read(cx).text() != password.as_str() {
             self.problem("password_mismatch", cx);
             return None;
         }
@@ -235,17 +242,16 @@ impl Desktop {
         let result = if saved {
             self.vault.lock()
         } else {
-            self.vault.pause()
+            let Some(draft) = &self.draft else { return };
+            self.vault
+                .pause_editor(&draft.note, &(&self.folder, self.preview))
         };
         if let Err(error) = result {
             self.fail(error, "lock_failed", cx);
             return;
         }
         if !saved {
-            self.paused = self
-                .draft
-                .take()
-                .map(|draft| (draft, self.folder.clone(), self.preview));
+            self.paused = Some(());
         }
         self.media.clear(window);
         self.palette = None;
@@ -320,7 +326,7 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|draft| draft.note.entry.trashed)
                 {
-                    this.draft = None;
+                    this.close_editor(window, cx);
                 }
                 this.go(Page::Library, window, cx);
                 this.refresh(cx);
@@ -331,13 +337,13 @@ impl Desktop {
     fn unlock_after_warning(
         &mut self,
         approval: Option<shadow_notes::CompatibilityWarning>,
+        password: Zeroizing<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.page != Page::Auth || !self.exists || self.busy {
             return;
         }
-        let password = self.fields.value(cx);
         self.work(
             window,
             cx,
@@ -399,6 +405,7 @@ impl Desktop {
                     move |vault| vault.set_created(&id, date),
                     |this, note, window, cx| {
                         if let Some(draft) = this.draft.as_mut() {
+                            draft.note.zeroize();
                             draft.note = note;
                         }
                         this.refresh(cx);
@@ -425,15 +432,16 @@ impl Desktop {
                         window,
                         cx,
                         "unlock_failed",
-                        move |v| v.resume(&password),
-                        |this, _, window, cx| {
-                            let Some((draft, folder, preview)) = this.paused.take() else {
-                                return;
-                            };
+                        move |v| v.resume_editor::<(Folder, bool)>(&password),
+                        |this, (note, (folder, preview)), window, cx| {
+                            this.paused = None;
                             this.unlocked = true;
                             this.go(Page::Library, window, cx);
                             this.folder = folder;
-                            this.draft = Some(draft);
+                            this.focus_note(note, window, cx);
+                            if let Some(draft) = &mut this.draft {
+                                draft.dirty_since = Some(std::time::Instant::now());
+                            }
                             this.preview = preview;
                             this.refresh(cx);
                             this.flush(cx);
@@ -452,14 +460,14 @@ impl Desktop {
                         Self::after_password,
                     );
                 } else {
-                    drop(password);
+                    self.fields.clear_secrets(window, cx);
                     match self.vault.compatibility_warning() {
-                        Ok(None) => self.unlock_after_warning(None, window, cx),
+                        Ok(None) => self.unlock_after_warning(None, password, window, cx),
                         Ok(Some(warning)) => {
                             let weak = cx.weak_entity();
                             warn_compatible(window, cx, move |window, cx| {
                                 let _ = weak.update(cx, |this, cx| {
-                                    this.unlock_after_warning(Some(warning), window, cx)
+                                    this.unlock_after_warning(Some(warning), password, window, cx)
                                 });
                             });
                         }
@@ -585,6 +593,7 @@ impl Desktop {
                             entry.tags.push(tag);
                         }
                     },
+                    window,
                     cx,
                 ) {
                     self.fields
@@ -659,7 +668,7 @@ impl Desktop {
                 };
                 match self.vault.purge(&id) {
                     Ok(()) => {
-                        self.draft = None;
+                        self.close_editor(window, cx);
                         self.go(Page::Library, window, cx);
                         self.refresh(cx);
                     }
@@ -775,7 +784,7 @@ impl Desktop {
         } else {
             self.fields.old.clone()
         };
-        let password = Zeroizing::new(field.read(cx).value().to_string());
+        let password = Zeroizing::new(field.read(cx).text().to_string());
         if password.is_empty() {
             self.problem("password_required", cx);
             return;
@@ -807,10 +816,7 @@ impl Desktop {
                     move |v| v.unlock_folder_system(&source)
                 },
                 move |this, (), window, cx| {
-                    this.reset_folder_scope(window, cx);
-                    this.folder = Folder::Directory(id);
-                    this.go(Page::Library, window, cx);
-                    this.refresh(cx);
+                    this.folder_opened(id, window, cx);
                 },
             ),
             Page::UnlockNote(id) => self.work(
@@ -871,10 +877,7 @@ impl Desktop {
                 v.unlock_folder(&id, password.as_deref().map_or("", String::as_str))
             },
             move |this, _, window, cx| {
-                this.reset_folder_scope(window, cx);
-                this.folder = Folder::Directory(target);
-                this.go(Page::Library, window, cx);
-                this.refresh(cx);
+                this.folder_opened(target, window, cx);
             },
         );
     }
@@ -889,7 +892,7 @@ impl Desktop {
         let Page::FolderPassword(id) = self.page.clone() else {
             return;
         };
-        let password = Zeroizing::new(self.fields.old.read(cx).value().to_string());
+        let password = Zeroizing::new(self.fields.old.read(cx).text().to_string());
         if password.is_empty() {
             self.problem("password_required", cx);
             return;
@@ -910,7 +913,7 @@ impl Desktop {
 
     pub(super) fn protect(&mut self, remove: bool, window: &mut Window, cx: &mut Context<Self>) {
         let tier = self.tier;
-        let old = Zeroizing::new(self.fields.old.read(cx).value().to_string());
+        let old = Zeroizing::new(self.fields.old.read(cx).text().to_string());
         let new = if remove {
             Zeroizing::new(String::new())
         } else {
@@ -1024,6 +1027,7 @@ impl Desktop {
                             );
                         });
                     }
+                    draft.note.zeroize();
                     draft.note = note;
                 }
                 self.go(page, window, cx);
@@ -1046,7 +1050,7 @@ impl Desktop {
                 "import_failed",
                 move |v| v.import_notes(&preview, protected.then_some(pass.as_str()), tier),
                 |this, n, window, cx| {
-                    this.draft = None;
+                    this.close_editor(window, cx);
                     this.folder = Folder::All;
                     this.search
                         .update(cx, |field, cx| field.set_value("", window, cx));

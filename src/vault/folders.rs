@@ -9,7 +9,7 @@ pub(super) struct FolderLock {
     contents: Vec<u8>,
     pub objects: BTreeSet<String>,
     #[serde(skip)]
-    key: Option<Arc<LockedKey>>,
+    pub(super) key: Option<Arc<LockedKey>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -24,7 +24,7 @@ pub(super) fn context(id: &str) -> String {
 }
 
 impl Catalog {
-    fn ancestors<'a>(&'a self, mut folder: Option<&'a str>) -> Result<Vec<String>> {
+    pub(super) fn ancestors<'a>(&'a self, mut folder: Option<&'a str>) -> Result<Vec<String>> {
         let mut chain = Vec::new();
         while let Some(id) = folder {
             ensure!(chain.len() < self.folders.len(), "invalid_data");
@@ -216,7 +216,7 @@ impl Catalog {
         Ok(())
     }
 
-    fn expand(&mut self, id: &str, key: Key) -> Result<()> {
+    pub(super) fn expand(&mut self, id: &str, key: Key) -> Result<()> {
         let lock = self.locks.get_mut(id).context("not_found")?;
         if lock.key.is_some() {
             return Ok(());
@@ -271,7 +271,8 @@ impl Room {
         self.cancelled = Default::default();
         self.cache
             .retain(|id, _| self.catalog.rows.contains_key(id));
-        self.recent.retain(|id| self.cache.contains_key(id));
+        self.sealed.retain(&self.catalog);
+        self.recent.retain(|id| self.catalog.rows.contains_key(id));
     }
 }
 
