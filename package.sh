@@ -5,6 +5,7 @@ cd "$(dirname "$0")"
 os=$(uname -s)
 arch=$(uname -m)
 if [ "$os" = Darwin ]; then
+    test "$arch" = arm64
     export MACOSX_DEPLOYMENT_TARGET=15.0
 fi
 cargo build --release --locked --bin shadow-notes
@@ -22,7 +23,7 @@ case "$os" in
         plutil -lint "$app/Contents/Info.plist"
         minimum=$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")
         test "$minimum" = "$MACOSX_DEPLOYMENT_TARGET"
-        lipo -verify_arch "$arch" "$app/Contents/MacOS/shadow-notes"
+        test "$(lipo -archs "$app/Contents/MacOS/shadow-notes")" = arm64
         test "$(xcrun vtool -show-build "$binary" | awk '$1 == "minos" { print $2 }')" = "$minimum"
         codesign --force --options runtime --sign - "$app"
         codesign -dvv "$app" 2>&1 | grep -Eq 'flags=.*[(,]runtime[,)]'

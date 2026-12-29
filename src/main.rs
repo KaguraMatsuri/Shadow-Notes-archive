@@ -93,15 +93,22 @@ fn run() -> Result<()> {
             ensure!(vault.exists(), "not_found");
             vault.unlock(&secret("app_password")?)?;
             match command {
-                "list" => println!("{}", serde_json::to_string(&vault.list()?)?),
+                "list" => {
+                    let entries = Zeroizing::new(vault.list()?);
+                    let json = Zeroizing::new(serde_json::to_string(&*entries)?);
+                    println!("{}", json.as_str());
+                }
                 "read" => {
                     let arg = argument.context("invalid_data")?;
                     let id = arg.to_str().context("invalid_data")?;
-                    let note = if vault.list()?.iter().any(|e| e.id == id && e.protected) {
+                    let protected = Zeroizing::new(vault.list()?)
+                        .iter()
+                        .any(|e| e.id == id && e.protected);
+                    let note = Zeroizing::new(if protected {
                         vault.read(id, Some(&secret("note_password")?))?
                     } else {
                         vault.read(id, None)?
-                    };
+                    });
                     print!("{}", note.body);
                 }
                 "create" => {
@@ -117,11 +124,13 @@ fn run() -> Result<()> {
                         tags: Vec<String>,
                     }
                     let input: Input = serde_json::from_str(&json).context("invalid_data")?;
-                    let mut note = Note::default();
+                    drop(json);
+                    let mut note = Zeroizing::new(Note::default());
                     note.entry.title = input.title;
                     note.entry.tags = input.tags;
                     note.body = input.body;
-                    println!("{}", vault.save(&note)?.entry.id);
+                    let saved = Zeroizing::new(vault.save(&note)?);
+                    println!("{}", saved.entry.id);
                 }
                 "backup" => vault.retry_backup()?,
                 "check" => vault.verify()?,
