@@ -2662,6 +2662,26 @@ fn app_system_switch_and_password_fallback(cx: &mut TestAppContext) {
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
         assert!(view.read(cx).unlocked && view.read(cx).app_system);
+        window.click("lock", cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert!(v.page == Page::Auth && !v.unlocked);
+        assert!(!v.busy && !v.system_pending);
+        assert!(window.find("app-system-open").visible());
+        assert!(
+            v.fields
+                .password
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+        window.input("fixture", cx);
+        window.click("unlock", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(view.read(cx).unlocked && view.read(cx).app_system);
         window.click("settings", cx);
         assert!(window.find("app-system-enable").visible());
         window.click("app-system-enable", cx);

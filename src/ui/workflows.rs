@@ -278,7 +278,6 @@ impl Desktop {
         (self.search, self._search_listener) = Self::make_search(window, cx);
         self.app_system = saved && self.vault.app_unlock_enabled();
         self.go(Page::Auth, window, cx);
-        self.prompt_app(window, cx);
     }
 
     pub(super) fn quick_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
