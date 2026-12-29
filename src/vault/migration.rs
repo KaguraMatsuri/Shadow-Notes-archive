@@ -211,11 +211,9 @@ impl RecoverySetup {
             }
             #[cfg(unix)]
             File::open(&target.dir)?.sync_all()?;
-            checkpoint::publish(target, &checked.header, &bytes, || {
-                target
-                    .location()
-                    .publish(&target.dir.join(store::head(true)), &bytes)
-            })
+            target
+                .location()
+                .publish(&target.dir.join(store::head(true)), &bytes)
         })();
         if let Err(err) = publish {
             for path in installed {

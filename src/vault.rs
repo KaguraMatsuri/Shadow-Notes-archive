@@ -22,7 +22,6 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 mod app_unlock;
 mod bound;
-mod checkpoint;
 #[path = "codec/mod.rs"]
 mod codec;
 use auth::device;
@@ -519,9 +518,9 @@ impl Room {
         let bytes = self.bytes(&catalog, &next)?;
         vault.location().check().context("storage_offline")?;
         let path = vault.storage_path().join(store::head(self.v2()));
-        checkpoint::publish(vault, &next, &bytes, || {
-            vault.location().publish_staged(&path, &bytes, &mut staged)
-        })?;
+        vault
+            .location()
+            .publish_staged(&path, &bytes, &mut staged)?;
         let old = std::mem::replace(&mut self.catalog, catalog);
         self.header = next;
         vault.schedule(self, bytes, false);
@@ -1060,9 +1059,6 @@ impl Vault {
     ) -> Result<()> {
         if room.binding.is_some() {
             self.location().check_known_head(&bytes)?;
-            if !room.sealed.password_login {
-                checkpoint::verify(self, &room.header, &bytes)?;
-            }
         }
         room.targets = self.load_targets(&room.root);
         if full {
@@ -1984,16 +1980,8 @@ impl Vault {
                 // Only the local restored copy of a pre-release V3 snapshot
                 // needs the new backup capability. Keep source bytes intact.
                 let binding = room.binding.as_mut().context("invalid_data")?;
-                let legacy = binding.privacy.is_none();
-                if legacy {
+                if binding.privacy.is_none() {
                     binding.privacy = Some(backup::Privacy::new(recovery));
-                }
-                let revision = checkpoint::restored_revision(self, &room.header)?;
-                if let Some(new_revision) = revision {
-                    room.header.revision = new_revision;
-                    room.header.authorization_epoch = Some(Uuid::new_v4());
-                }
-                if legacy || revision.is_some() {
                     head = room.bytes(&room.catalog, &room.header)?;
                 }
                 (room, Some(device))
@@ -2027,14 +2015,12 @@ impl Vault {
             binding.bind(staging.path(), device)?;
         }
         room.preload(staging.path())?;
-        checkpoint::publish(self, &room.header, &head, || {
-            for entry in fs::read_dir(staging.path())? {
-                let entry = entry?;
-                fs::rename(entry.path(), self.dir.join(entry.file_name()))?;
-            }
-            self.location()
-                .publish(&self.dir.join(store::head(room.v2())), &head)
-        })?;
+        for entry in fs::read_dir(staging.path())? {
+            let entry = entry?;
+            fs::rename(entry.path(), self.dir.join(entry.file_name()))?;
+        }
+        self.location()
+            .publish(&self.dir.join(store::head(room.v2())), &head)?;
         *guard = State::Active(Box::new(room));
         Ok(missing)
     }

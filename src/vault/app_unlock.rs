@@ -201,9 +201,8 @@ impl Vault {
         } else {
             Binding::unlock(&self.dir, presence, bytes, password)?
         };
-        checkpoint::verify(self, &room.header, bytes)?;
         if exists && room.sealed.device.is_none() && outer.symlink_metadata()?.is_file() {
-            // Only repair after both password and persisted revision checks pass.
+            // Only repair after the session head and password have been verified.
             let binding = room.binding.as_ref().context("invalid_data")?;
             room.sealed.device = self.write_silent(&local, binding, silent).ok();
         }

@@ -736,6 +736,65 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn authenticated_backup_reopens_without_a_persistent_revision_floor() -> Result<()> {
+        let device = Fixture(crypto::new_key());
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("active");
+        let backup = tmp.path().join("backup");
+        let copies = backup.join("shadow-notes-v2");
+        fs::create_dir_all(&copies)?;
+        let recovery = crypto::new_key();
+        let v = Vault::open(&dir)?;
+        v.initialize(
+            "before",
+            Tier::Low,
+            3,
+            None,
+            Some((Binding::new(&recovery)?, &device)),
+        )?;
+        let path = v.head_path()?;
+        let old = fs::read(&path)?;
+        fs::write(copies.join("current"), &old)?;
+        v.change_password("before", "changed", Tier::Low)?;
+        let current = fs::read(&path)?;
+        assert_ne!(old, current);
+        drop(v);
+
+        let reopened = Vault::open(&dir)?;
+        reopened.password_room(&current, "changed", &device, &device)?;
+        let restore = || backup::Source::local_bound(&backup, &recovery);
+        assert!(
+            reopened
+                .restore_source(restore()?, Unlock::Bound("before", &recovery, &device))
+                .is_err()
+        );
+        assert_eq!(fs::read(&path)?, current);
+        drop(reopened);
+
+        fs::remove_file(&path)?;
+        let empty = Vault::open(&dir)?;
+        empty.restore_source(restore()?, Unlock::Bound("before", &recovery, &device))?;
+        assert_eq!(fs::read(&path)?, old);
+        assert_eq!(fs::read(copies.join("current"))?, old);
+        drop(empty);
+        let restored = Vault::open(&dir)?;
+        restored.password_room(&old, "before", &device, &device)?;
+        assert!(
+            restored
+                .password_room(&old, "changed", &device, &device)
+                .is_err()
+        );
+        let mut damaged = old;
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(
+            restored
+                .password_room(&damaged, "before", &device, &device)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn pre_release_v3_backup_restores_without_modifying_the_old_replica() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let original = Vault::open(tmp.path().join("src"))?;
