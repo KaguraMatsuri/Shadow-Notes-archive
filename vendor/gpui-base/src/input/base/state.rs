@@ -158,10 +158,16 @@ pub enum InputEvent {
 /// this snapshot remains associated with its event when updates are queued.
 #[derive(Clone)]
 pub struct InputEditsEvent {
+    revision: u64,
     edits: Vec<(InputEdit, Rope)>,
 }
 
 impl InputEditsEvent {
+    /// Document revision at emission, even if another edit is queued.
+    pub fn document_revision(&self) -> u64 {
+        self.revision
+    }
+
     /// The edits and the text after each edit, in application order.
     pub fn edits(&self) -> &[(InputEdit, Rope)] {
         &self.edits
@@ -1878,6 +1884,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         &self.text
     }
 
+    /// Includes silent replacements, which invalidate incremental consumers.
+    pub fn document_revision(&self) -> u64 {
+        self.document_revision
+    }
+
     /// Report the change with its own snapshot before the legacy notification.
     fn emit_change(&mut self, cx: &mut Context<Self>) {
         if let Some(original) = self.ime_original_text.take() {
@@ -1887,6 +1898,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             )];
         }
         cx.emit(InputEditsEvent {
+            revision: self.document_revision,
             edits: self.last_input_edits.clone(),
         });
         cx.emit(InputEvent::Change);

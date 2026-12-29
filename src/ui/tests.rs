@@ -3012,3 +3012,53 @@ fn protected_history_seals_each_keystroke_once(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn incremental_snapshots_follow_silent_replacements_and_undo(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler;
+    let (_dir, handle, view) = motion_window(cx);
+    for step in 0..6 {
+        cx.update_window(handle.into(), |_, window, cx| {
+            let body = view.read(cx).draft.as_ref().unwrap().body.clone();
+            match step {
+                0 | 1 => {
+                    let value = if step == 0 { "甲" } else { "乙" }.repeat(2048);
+                    body.update(cx, |s, cx| {
+                        s.set_value(value.clone(), window, cx);
+                        s.set_selected_range(value.len()..value.len(), cx);
+                        s.focus(window, cx);
+                    });
+                    window.render_frame(cx);
+                    window.input("a", cx);
+                }
+                2 => window.input("b", cx),
+                3 => window.press("cmd-z", cx),
+                4 => window.press("cmd-shift-z", cx),
+                _ => body.update(cx, |s, cx| {
+                    s.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                    s.replace_text_in_range(None, "你", window, cx);
+                }),
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, _, cx| {
+            let draft = view.read(cx).draft.as_ref().unwrap();
+            let mut note = shadow_notes::Note::default();
+            draft
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .restore(&mut note, &|| false)
+                .unwrap();
+            assert_eq!(note.body, draft.body.read(cx).text().to_string());
+            if step > 0 {
+                assert!(note.body.starts_with('乙'));
+            }
+            if step == 5 {
+                assert!(note.body.contains('你'));
+            }
+        })
+        .unwrap();
+    }
+}

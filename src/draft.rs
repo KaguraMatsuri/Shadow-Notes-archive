@@ -42,6 +42,37 @@ impl SealedDraft {
         remarks: impl Iterator<Item = &'a str>,
         body: impl Iterator<Item = &'a str>,
     ) -> Result<Self> {
+        Self::capture_inner(previous, title, remarks, body, None)
+    }
+
+    /// The caller must establish consecutive revisions and supply the single
+    /// byte edit between them. All other cases use capture.
+    pub fn capture_body_edit<'a>(
+        &self,
+        title: impl Iterator<Item = &'a str>,
+        remarks: impl Iterator<Item = &'a str>,
+        body: impl Iterator<Item = &'a str> + Clone,
+        old: std::ops::Range<usize>,
+        new_end: usize,
+    ) -> Result<Self> {
+        let old_len: usize = self.fields[2].iter().map(|c| c.ciphertext.len() - 16).sum();
+        let new_len: usize = body.clone().map(str::len).sum();
+        let change = (old.start <= old.end
+            && old.start <= new_end
+            && old.end <= old_len
+            && new_end <= new_len
+            && old_len - old.end == new_len - new_end)
+            .then_some((old, new_end));
+        Self::capture_inner(Some(self), title, remarks, body, change)
+    }
+
+    fn capture_inner<'a>(
+        previous: Option<&Self>,
+        title: impl Iterator<Item = &'a str>,
+        remarks: impl Iterator<Item = &'a str>,
+        body: impl Iterator<Item = &'a str>,
+        change: Option<(std::ops::Range<usize>, usize)>,
+    ) -> Result<Self> {
         let session = previous.map(|s| s.session.clone()).unwrap_or_else(|| {
             Arc::new(Session {
                 key: crypto::new_key().into(),
@@ -53,9 +84,29 @@ impl SealedDraft {
             |slot: usize, parts: &mut dyn Iterator<Item = &'a str>| -> Result<Vec<Arc<Chunk>>> {
                 let mut digest = Sha256::new();
                 digest.update(session.salt.as_slice());
+                let mut old_offset = 0;
+                let mut new_offset = 0;
                 parts
                     .enumerate()
                     .map(|(index, part)| {
+                        let prior = previous.and_then(|s| s.fields[slot].get(index));
+                        if slot == 2
+                            && let (Some((range, new_end)), Some(old)) = (&change, prior)
+                        {
+                            let old_start = old_offset;
+                            let new_start = new_offset;
+                            old_offset += old.ciphertext.len() - 16;
+                            new_offset += part.len();
+                            // Rope rebalancing can shift boundaries even outside
+                            // the edit. Match both ends relative to the same edge.
+                            let prefix = old_start == new_start && new_offset <= range.start;
+                            let suffix = old_start >= range.end
+                                && new_start >= *new_end
+                                && old_start - range.end == new_start - *new_end;
+                            if (prefix || suffix) && old.ciphertext.len() - 16 == part.len() {
+                                return Ok(old.clone());
+                            }
+                        }
                         let fingerprint = Zeroizing::new(
                             digest
                                 .clone()
@@ -63,7 +114,7 @@ impl SealedDraft {
                                 .finalize()
                                 .into(),
                         );
-                        if let Some(old) = previous.and_then(|s| s.fields[slot].get(index))
+                        if let Some(old) = prior
                             && old.fingerprint == fingerprint
                         {
                             return Ok(old.clone());
@@ -252,6 +303,61 @@ mod tests {
             next.restore(&mut n, &|| false)?;
             assert_eq!(n.body, s);
             prev = Some(next);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_body_matches_full_text_across_rebalanced_chunks() -> Result<()> {
+        fn parts(text: &str, width: usize) -> Vec<&str> {
+            let mut cuts = text
+                .char_indices()
+                .step_by(width)
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            cuts.push(text.len());
+            cuts.windows(2).map(|p| &text[p[0]..p[1]]).collect()
+        }
+        let original = "日記a🔐b
+한글"
+            .repeat(8);
+        for width in [2, 7, 16] {
+            let first = SealedDraft::capture(
+                None,
+                ["t"].into_iter(),
+                ["r"].into_iter(),
+                parts(&original, width).into_iter(),
+            )?;
+            let offsets: Vec<_> = original
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([original.len()])
+                .collect();
+            for i in [0, 1, 7, 31, 62, 64] {
+                for insert in [
+                    "", "茶", "a🔐b
+",
+                ] {
+                    let range = offsets[i]..offsets[(i + 3).min(64)];
+                    let mut text = original.clone();
+                    text.replace_range(range.clone(), insert);
+                    for new_width in [width, width + 1] {
+                        let next = first.capture_body_edit(
+                            ["t"].into_iter(),
+                            ["r"].into_iter(),
+                            parts(&text, new_width).into_iter(),
+                            range.clone(),
+                            range.start + insert.len(),
+                        )?;
+                        let mut note = Note::default();
+                        next.restore(&mut note, &|| false)?;
+                        assert_eq!(note.body, text);
+                        if i == 64 && new_width == width {
+                            assert!(Arc::ptr_eq(&first.fields[2][0], &next.fields[2][0]));
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }

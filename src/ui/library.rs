@@ -1,6 +1,7 @@
 use super::*;
 use gpui_component::menu::PopupMenuItem;
 use gpui_component::menu::{ContextMenuExt, PopupMenu};
+use gpui_kit::base::input::InputEditsEvent;
 use shadow_notes::{ListPreferences, NoteOrder};
 use shadow_notes::{NoteAction, SealedDraft};
 use std::{
@@ -510,17 +511,36 @@ pub(super) struct Draft {
     // Only the open draft keeps the history key alive, never an input widget.
     _history: std::rc::Rc<std::cell::OnceCell<Result<shadow_notes::BlockHistory>>>,
     pub(super) snapshot: Option<Arc<SealedDraft>>,
+    body_revision: u64,
     pending: Option<Pending>,
     _events: [Subscription; 3],
 }
 
 impl Draft {
-    fn seal(&self, cx: &App) -> Result<Arc<SealedDraft>> {
+    fn seal(&mut self, event: Option<&InputEditsEvent>, cx: &App) -> Result<Arc<SealedDraft>> {
+        let body = self.body.read(cx);
+        let revision = body.document_revision();
+        let previous = std::mem::replace(&mut self.body_revision, revision);
+        if let (Some(snapshot), Some(event)) = (&self.snapshot, event)
+            && event.document_revision() == revision
+            && previous.checked_add(1) == Some(revision)
+            && let [(edit, _)] = event.edits()
+        {
+            return snapshot
+                .capture_body_edit(
+                    self.title.read(cx).text().chunks(),
+                    self.remarks.read(cx).text().chunks(),
+                    body.text().chunks(),
+                    edit.start_byte..edit.old_end_byte,
+                    edit.new_end_byte,
+                )
+                .map(Arc::new);
+        }
         SealedDraft::capture(
             self.snapshot.as_deref(),
             self.title.read(cx).text().chunks(),
             self.remarks.read(cx).text().chunks(),
-            self.body.read(cx).text().chunks(),
+            body.text().chunks(),
         )
         .map(Arc::new)
     }
@@ -919,8 +939,10 @@ impl Desktop {
                     this.edited(cx);
                 }
             }),
-            cx.subscribe_in(&body, window, |this, body, event, _, cx| {
-                if matches!(event, InputEvent::Change) {
+            cx.subscribe_in(
+                &body,
+                window,
+                |this, body, event: &InputEditsEvent, _, cx| {
                     if let Some(draft) = this
                         .draft
                         .as_mut()
@@ -938,9 +960,9 @@ impl Desktop {
                             draft.note.body = std::mem::take(&mut *text);
                         }
                     }
-                    this.edited(cx);
-                }
-            }),
+                    this.edited_with_body_event(Some(event), cx);
+                },
+            ),
         ];
         self.preview = note.entry.format == "checklist";
         if self.preview {
@@ -952,6 +974,7 @@ impl Desktop {
             title,
             body,
             dirty_since: None,
+            body_revision: 0,
             _history: history,
             snapshot: None,
             pending: None,
@@ -963,12 +986,20 @@ impl Desktop {
     }
 
     pub(super) fn edited(&mut self, cx: &mut Context<Self>) {
+        self.edited_with_body_event(None, cx);
+    }
+
+    fn edited_with_body_event(&mut self, event: Option<&InputEditsEvent>, cx: &mut Context<Self>) {
+        // The input invalidates itself. Only refresh the shell for changes
+        // visible outside it, including transitions into the saving state.
+        let mut refresh = event.is_none() || self.preview || self.loading.is_some();
         self.loading = None;
         let Some(draft) = self.draft.as_mut() else {
             return;
         };
+        refresh |= draft.dirty_since.is_none() || !draft.note.attachments.is_empty();
         let elapsed = draft.dirty_since.get_or_insert_with(Instant::now).elapsed();
-        let snapshot = draft.seal(cx);
+        let snapshot = draft.seal(event, cx);
         // Cancel the previous writer even when sealing this edit fails.
         draft.pending = None;
         draft.snapshot = None;
@@ -1037,7 +1068,9 @@ impl Desktop {
             cancel,
             _task: task,
         });
-        cx.notify();
+        if refresh {
+            cx.notify();
+        }
     }
 
     /// A failed save keeps the live editor and its undo stack. Navigation, locking and
