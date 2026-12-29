@@ -1,5 +1,5 @@
-//! Desktop V1 upgrade. Nothing in staging is visible to the library or backup
-//! workers until all dependencies have been checked and the V2 head is durable.
+//! Desktop V1 upgrade and independent V3 copies. Staging stays private
+//! until the new catalog and all of its objects have been checked.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
@@ -9,6 +9,214 @@ use std::io::{self, Read};
 pub struct MigrationPrompt {
     pub title: String,
     pub attachment: Option<String>,
+}
+
+/// A borrowed prompt for just the factor needed by the current conversion.
+pub enum UpgradePassword<'a> {
+    Folder(&'a str),
+    Note(&'a str),
+    Attachment { note: &'a str, name: &'a str },
+}
+
+impl RecoverySetup {
+    /// Copy into an independent, empty vault. The application chooses whether
+    /// to switch to that vault after success. The source is never modified.
+    pub fn upgrade(
+        &mut self,
+        source: &Vault,
+        target: &Vault,
+        password: &str,
+        entered: &[u8; 32],
+        ask: impl FnMut(UpgradePassword<'_>) -> Result<Zeroizing<String>>,
+    ) -> Result<()> {
+        self.upgrade_on((source, target), password, entered, &device::System, ask)
+    }
+
+    pub(super) fn upgrade_on(
+        &mut self,
+        (source, target): (&Vault, &Vault),
+        password: &str,
+        entered: &[u8; 32],
+        device: &dyn device::Device,
+        mut ask: impl FnMut(UpgradePassword<'_>) -> Result<Zeroizing<String>>,
+    ) -> Result<()> {
+        ensure!(device.security().supports_bound(), "unsupported");
+        ensure!(!target.exists(), "already_exists");
+        let (dir, original, cancelled) = {
+            let mut state = source.state()?;
+            let active = state.room()?;
+            ensure!(active.binding.is_none(), "unsupported");
+            (
+                source.storage_path(),
+                source.active_head()?,
+                active.cancelled.clone(),
+            )
+        };
+        for base in [&source.dir, &dir] {
+            ensure!(
+                !target.dir.starts_with(base) && !base.starts_with(&target.dir),
+                "invalid_target"
+            );
+        }
+        let mut room = Room::decrypt(&original, Unlock::Password(password))?;
+        let binding = self.take_confirmed(entered)?;
+        let stage = tempfile::tempdir_in(&target.dir)?;
+        let stopped = || cancelled.load(Ordering::Acquire);
+        let mut secret = |request: UpgradePassword<'_>| {
+            ensure!(!stopped(), "locked");
+            let value = ask(request)?;
+            ensure!(!stopped(), "locked");
+            Ok(value)
+        };
+        let new_root = crypto::new_key();
+        let mut next = room.catalog.copy_folders(&room.root, &new_root, |path| {
+            secret(UpgradePassword::Folder(path))
+        })?;
+        for (id, old) in &room.catalog.rows {
+            ensure!(!stopped(), "locked");
+            let parent = next.parent_key(&new_root, old.entry.folder_id.as_deref())?;
+            let row = room.copy_bound_row(old, &dir, stage.path(), parent, &mut secret)?;
+            next.rows.insert(id.clone(), row);
+        }
+        next.seal_except(None)?;
+        next.validate_locks()?;
+        let id = Uuid::new_v4();
+        room.header = Header {
+            version: 3,
+            id,
+            revision: 1,
+            folder_locks: !next.locks.is_empty(),
+            recovery: None,
+            master: Master::new(
+                &id.to_string(),
+                password,
+                room.header.master.stretch.tier,
+                &new_root,
+            )?,
+        };
+        room.catalog = next;
+        room.root = new_root;
+        room.binding = Some(binding);
+        let bytes = room.bytes(&room.catalog, &room.header)?;
+        let checked = Binding::recover(&bytes, password, &Zeroizing::new(*entered))?;
+        ensure!(checked.bytes_match(&room)?, "invalid_data");
+        let mut names = checked.catalog.objects();
+        for hash in &names {
+            ensure!(!stopped(), "locked");
+            ensure!(
+                store::file_digest(&stage.path().join(hash))? == *hash,
+                "invalid_data"
+            );
+        }
+        let binding = checked.binding.as_ref().context("invalid_data")?;
+        ensure!(!stopped(), "locked");
+        binding.bind(stage.path(), device)?;
+        ensure!(names.insert(binding.id()), "invalid_data");
+        // No UI callbacks or biometric operations under either session lock.
+        let _source = source.state()?;
+        ensure!(
+            !stopped() && source.storage_path() == dir && source.active_head()? == original,
+            "conflict"
+        );
+        let mut state = target.state()?;
+        ensure!(
+            !target.exists() && matches!(*state, State::Cold),
+            "already_exists"
+        );
+        let mut installed = Vec::new();
+        let publish = (|| {
+            for name in names {
+                let path = target.dir.join(&name);
+                fs::hard_link(stage.path().join(&name), &path)?;
+                installed.push(path);
+            }
+            #[cfg(unix)]
+            File::open(&target.dir)?.sync_all()?;
+            target
+                .location()
+                .publish(&target.dir.join(store::head(true)), &bytes)
+        })();
+        if let Err(err) = publish {
+            for path in installed {
+                let _ = fs::remove_file(path);
+            }
+            return Err(err);
+        }
+        *state = State::Active(Box::new(checked));
+        Ok(())
+    }
+}
+
+impl Room {
+    fn copy_bound_row(
+        &self,
+        old: &Row,
+        dir: &Path,
+        stage: &Path,
+        parent: &Key,
+        ask: &mut impl FnMut(UpgradePassword<'_>) -> Result<Zeroizing<String>>,
+    ) -> Result<Row> {
+        let id = &old.entry.id;
+        let password = old
+            .key
+            .protected()
+            .then(|| ask(UpgradePassword::Note(&old.entry.title)))
+            .transpose()?;
+        let pw = password.as_ref().map(|p| p.as_str());
+        let key = old
+            .key
+            .unlock(self.note_parent(old)?, &note_context(id), pw)?;
+        let new_key = crypto::new_key();
+        let mut row = old.clone();
+        row.opaque = true;
+        row.index = None;
+        row.key = old.key.renew(parent, &note_context(id), pw, &new_key)?;
+        drop(password);
+        let reader = self
+            .v2()
+            .then(|| codec::Reader::open(dir, old, &key))
+            .transpose()?;
+        let mut text = if let Some(reader) = &reader {
+            reader.text(&key, &|| false)?
+        } else {
+            let text: Text = store::decode(&key, &body_context(id), &store::get(dir, &old.body)?)?;
+            ensure!(
+                text.files.iter().map(|p| &p.object).eq(old.files.iter()),
+                "invalid_data"
+            );
+            text
+        };
+        let mut keys = Vec::new();
+        for part in &mut text.files {
+            let context = file_context(part.owner(id), &part.info.id);
+            if reader.is_none() {
+                let secret = part
+                    .key
+                    .protected()
+                    .then(|| {
+                        ask(UpgradePassword::Attachment {
+                            note: &old.entry.title,
+                            name: &part.info.name,
+                        })
+                    })
+                    .transpose()?;
+                keys.push(
+                    part.key
+                        .unlock(&key, &context, secret.as_ref().map(|p| p.as_str()))?,
+                );
+            }
+            // Keep the independent attachment factor and rewrap only its parent.
+            part.key = part.key.reparent(&key, &new_key, &context)?;
+        }
+        let loaded = Loaded { key: new_key, text };
+        if let Some(reader) = reader {
+            codec::write_from(stage, &mut row, &loaded, vec![], Some(&reader))?;
+            verify_text(stage, &row, &loaded)?;
+        } else {
+            convert(dir, stage, &mut row, loaded, &keys)?;
+        }
+        Ok(row)
+    }
 }
 
 pub(super) struct Migration {
@@ -264,6 +472,16 @@ fn convert(
         row.snippet = snippet(&loaded.text);
     }
     codec::write(stage, row, &loaded, inputs)?;
+    let reader = verify_text(stage, row, &loaded)?;
+    for ((part, key), expected) in loaded.text.files.iter().zip(keys).zip(hashes) {
+        let mut actual = Sha256::new();
+        reader.verify_attachment(&row.entry.id, part, key, &mut actual)?;
+        ensure!(actual.finalize() == expected.finalize(), "invalid_data");
+    }
+    Ok(())
+}
+
+fn verify_text(stage: &Path, row: &Row, loaded: &Loaded) -> Result<codec::Reader> {
     let reader = codec::Reader::open(stage, row, &loaded.key)?;
     let verified = reader.text(&loaded.key, &|| false)?;
     // Folder ownership lives in the encrypted catalog only. Check it in
@@ -277,12 +495,7 @@ fn convert(
                 == Zeroizing::new(serde_json::to_vec(&verified)?),
         "invalid_data"
     );
-    for ((part, key), expected) in verified.files.iter().zip(keys).zip(hashes) {
-        let mut actual = Sha256::new();
-        reader.verify_attachment(&row.entry.id, part, key, &mut actual)?;
-        ensure!(actual.finalize() == expected.finalize(), "invalid_data");
-    }
-    Ok(())
+    Ok(reader)
 }
 
 // The encoder reads exact blocks, then probes for EOF. Authenticate even

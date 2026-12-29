@@ -25,7 +25,7 @@ mod bound;
 mod codec;
 use auth::device;
 use bound::Binding;
-pub use bound::CompatibilityWarning;
+pub use bound::{CompatibilityWarning, RecoverySetup};
 mod folders;
 mod inline;
 mod location;
@@ -35,7 +35,7 @@ mod tags;
 use crate::store::HEAD;
 pub use codec::ExportedNote;
 pub use inline::{Media, PasteAt, PasteFile, reference, references};
-pub use migration::MigrationPrompt;
+pub use migration::{MigrationPrompt, UpgradePassword};
 pub use tags::{TagChange, TagInfo};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

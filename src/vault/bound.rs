@@ -33,7 +33,7 @@ impl Binding {
             recovery: recovery.as_slice().try_into()?,
         })
     }
-    fn id(&self) -> String {
+    pub(super) fn id(&self) -> String {
         store::digest(&self.recovery)
     }
     pub(super) fn bind(&self, dir: &Path, device: &dyn Device) -> Result<()> {
@@ -104,6 +104,50 @@ impl Binding {
         let wrapped = bytes.get(..PREFIX).context("invalid_data")?;
         let key = crypto::unkeyed_bytes(&crypto::open(recovery, RECOVERY, wrapped)?)?;
         Self::decode(bytes, password, key)
+    }
+}
+
+/// The caller receives the recovery secret once. Only the authenticated
+/// envelope, not the recovery secret itself, remains in this pending setup.
+pub struct RecoverySetup(Option<Binding>);
+
+impl RecoverySetup {
+    pub fn generate() -> Result<(Self, Key)> {
+        let secret = crypto::new_key();
+        let binding = Binding::new(&secret)?;
+        Ok((Self(Some(binding)), secret))
+    }
+
+    pub(super) fn take_confirmed(&mut self, entered: &[u8; 32]) -> Result<Binding> {
+        let pending = self.0.as_ref().context("conflict")?;
+        // Exercise the same recovery envelope that will be needed on a new device.
+        let opened = crypto::open(&Zeroizing::new(*entered), RECOVERY, &pending.recovery)
+            .map_err(|_| anyhow!("password_mismatch"))?;
+        ensure!(opened.as_slice() == pending.key.as_slice(), "invalid_data");
+        self.0.take().context("conflict")
+    }
+
+    pub fn create(
+        &mut self,
+        target: &Vault,
+        password: &str,
+        tier: Tier,
+        entered: &[u8; 32],
+    ) -> Result<()> {
+        self.create_on(target, password, tier, entered, &device::System)
+    }
+
+    fn create_on(
+        &mut self,
+        target: &Vault,
+        password: &str,
+        tier: Tier,
+        entered: &[u8; 32],
+        device: &dyn Device,
+    ) -> Result<()> {
+        ensure!(device.security().supports_bound(), "unsupported");
+        let binding = self.take_confirmed(entered)?;
+        target.initialize(password, tier, 3, None, Some((binding, device)))
     }
 }
 
@@ -229,6 +273,296 @@ mod tests {
     }
 
     #[test]
+    fn recovery_confirmation_precedes_device_enrollment_and_publication() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let vault = Vault::open(dir.path())?;
+        let device = Fixture(crypto::new_key());
+        let (mut setup, recovery) = RecoverySetup::generate()?;
+        assert!(DeviceSecurity::Native.supports_bound());
+        assert!(DeviceSecurity::Compatible.supports_bound());
+        assert!(!DeviceSecurity::Unavailable.supports_bound());
+        let mut mismatch = recovery.clone();
+        mismatch[31] ^= 1;
+        assert!(
+            setup
+                .create_on(&vault, "master", Tier::Low, &mismatch, &device)
+                .is_err()
+        );
+        assert!(!vault.exists());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        setup.create_on(&vault, "master", Tier::Low, &recovery, &device)?;
+        assert!(setup.take_confirmed(&recovery).is_err());
+        vault.lock()?;
+        let head = fs::read(dir.path().join("current"))?;
+        Binding::unlock(dir.path(), &device, &head, "master")?;
+        Binding::recover(&head, "master", &recovery)?;
+        assert!(Binding::recover(&head, "master", &mismatch).is_err());
+        assert!(Binding::recover(&head, "other", &recovery).is_err());
+        for item in fs::read_dir(dir.path())? {
+            let bytes = fs::read(item?.path())?;
+            assert!(!bytes.windows(32).any(|v| v == recovery.as_slice()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn native_creation_and_recovery_enroll_fresh_handles_without_unlock_ui() -> Result<()> {
+        if DeviceSecurity::current() != DeviceSecurity::Native {
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let backups = tempfile::tempdir()?;
+        let source = Vault::open(dir.path().join("source"))?;
+        let target = Vault::open(dir.path().join("target"))?;
+        let (mut setup, recovery) = RecoverySetup::generate()?;
+        setup.create(&source, "master", Tier::Low, &recovery)?;
+        let note = source.save(&Note {
+            body: "original  \n日记".into(),
+            ..Default::default()
+        })?;
+        source.set_targets(Targets {
+            folders: vec![backups.path().to_owned()],
+            webdav: None,
+        })?;
+        wait_for_backup(&source)?;
+        let id = source.state()?.room()?.binding.as_ref().unwrap().id();
+        source.lock()?;
+        let replica = backups.path().join(store::digest(recovery.as_slice()));
+        assert!(!replica.join(&id).exists());
+        let mut wrong = recovery.clone();
+        wrong[0] ^= 1;
+        assert!(target.restore_bound(&replica, "master", &wrong).is_err());
+        assert!(
+            target
+                .restore_bound(backups.path(), "other", &recovery)
+                .is_err()
+        );
+        assert!(!target.exists());
+        assert_eq!(
+            target.restore_bound(backups.path(), "master", &recovery)?,
+            0
+        );
+        assert_ne!(
+            fs::read(source.dir.join(&id))?,
+            fs::read(target.dir.join(&id))?
+        );
+        assert_eq!(target.read(&note.entry.id, None)?.body, note.body);
+        target.verify()?;
+        Ok(())
+    }
+
+    fn wait_for_backup(v: &Vault) -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
+            match v.backup_status()[0].state {
+                backup::BackupState::Saved => return Ok(()),
+                backup::BackupState::Failed => anyhow::bail!("backup_failed"),
+                _ => ensure!(Instant::now() < until, "backup_failed"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn bound_copy_keeps_legacy_data_and_nested_factors() -> Result<()> {
+        for version in [1, 2] {
+            let dir = tempfile::tempdir()?;
+            let source = Vault::open(dir.path().join("source"))?;
+            let target = Vault::open(dir.path().join("new"))?;
+            let device = Fixture(crypto::new_key());
+            source.create_version("master", Tier::Low, version)?;
+            let mut note = Note {
+                body: "  春天\n".into(),
+                remarks: "旅程".into(),
+                ..Default::default()
+            };
+            note.entry.title = "日记".into();
+            let mut folders = vec![];
+            if version == 2 {
+                for name in ["outer", "inner"] {
+                    source.change_folder(TagChange::Create {
+                        name: name.into(),
+                        parent: folders.last().cloned(),
+                    })?;
+                    folders.push(
+                        source
+                            .folders()?
+                            .into_iter()
+                            .find(|f| f.name == name)
+                            .unwrap()
+                            .id
+                            .clone(),
+                    );
+                }
+                note.entry.folder_id = folders.last().cloned();
+            }
+            let saved = source.save(&note)?;
+            let id = &saved.entry.id;
+            let file = dir.path().join("media.mp4");
+            let data = vec![0xa7; store::CHUNK + 33];
+            fs::write(&file, &data)?;
+            let attachment = source.add_attachment(id, &file, Some("video"), Tier::Low)?;
+            source.protect(id, None, None, Some("note"), Tier::Low)?;
+            if version == 2 {
+                source.protect_folder(&folders[1], None, Some("child"), Tier::Low)?;
+                source.protect_folder(&folders[0], None, Some("root"), Tier::Low)?;
+            }
+            let original = source.active_head()?;
+            let (mut setup, recovery) = RecoverySetup::generate()?;
+            let mut prompted_file = false;
+            setup.upgrade_on((&source, &target), "master", &recovery, &device, |prompt| {
+                let secret = match prompt {
+                    UpgradePassword::Folder("outer") => "root",
+                    UpgradePassword::Folder(path) => {
+                        assert!(path.ends_with("inner"));
+                        "child"
+                    }
+                    UpgradePassword::Note("日记") => "note",
+                    UpgradePassword::Attachment {
+                        note: "日记",
+                        name: "media.mp4",
+                    } => {
+                        prompted_file = true;
+                        "video"
+                    }
+                    _ => anyhow::bail!("invalid_data"),
+                };
+                Ok(Zeroizing::new(secret.to_string()))
+            })?;
+            assert_eq!(prompted_file, version == 1);
+            assert_eq!(source.active_head()?, original);
+            source.verify()?;
+            target.verify()?;
+            let head = target.active_head()?;
+            Binding::unlock(&target.dir, &device, &head, "master")?;
+            Binding::recover(&head, "master", &recovery)?;
+            assert!(!target.dir.join("destinations.snc").exists());
+            if version == 2 {
+                assert!(target.list()?.is_empty());
+                target.unlock_folder(&folders[0], "root")?;
+                assert!(target.read(id, Some("note")).is_err());
+                target.unlock_folder(&folders[1], "child")?;
+            }
+            assert!(target.read(id, None).is_err());
+            let result = target.read(id, Some("note"))?;
+            assert_eq!(result.body, note.body);
+            assert_eq!(result.remarks, note.remarks);
+            assert_eq!(result.entry.folder_id, note.entry.folder_id);
+            assert_eq!(result.entry.created, saved.entry.created);
+            let row = target.state()?.room()?.catalog.rows[id].clone();
+            assert!(row.opaque && row.files.len() == 1);
+            assert!(target.open_media(id, &attachment.id, None).is_err());
+            let media = target.open_media(id, &attachment.id, Some("video"))?;
+            assert_eq!(media.read(0..data.len() as u64)?.as_slice(), data);
+            target.lock()?;
+            assert!(media.read(0..1).is_err());
+            source.lock()?;
+            source.unlock("master")?;
+            if version == 2 {
+                source.unlock_folder(&folders[0], "root")?;
+                source.unlock_folder(&folders[1], "child")?;
+            }
+            assert_eq!(source.read(id, Some("note"))?.body, note.body);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bound_copy_rejects_corrupt_media_and_existing_vault() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let source = Vault::open(tmp.path().join("source"))?;
+        let target = Vault::open(tmp.path().join("target"))?;
+        let device = Fixture(crypto::new_key());
+        source.create("master", Tier::Low)?;
+        let id = source.save(&Note::default())?.entry.id;
+        let file = tmp.path().join("payload");
+        fs::write(&file, vec![0xa5; store::CHUNK + 8])?;
+        source.add_attachment(&id, &file, Some("file"), Tier::Low)?;
+        let original = source.active_head()?;
+        let row = source.state()?.room()?.catalog.rows[&id].clone();
+        let path = source.storage_path().join(&row.body);
+        let mut data = fs::read(&path)?;
+        // The note is empty, so the first payload block belongs to the attachment.
+        data[0] ^= 1;
+        fs::write(&path, &data)?;
+        let (mut setup, key) = RecoverySetup::generate()?;
+        let failed = setup.upgrade_on(
+            (&source, &target),
+            "master",
+            &key,
+            &device,
+            |_| unreachable!(),
+        );
+        assert!(failed.is_err());
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(&target.dir)?.count(), 1);
+        assert_eq!(fs::read(&path)?, data);
+        assert_eq!(source.active_head()?, original);
+        data[0] ^= 1;
+        fs::write(&path, data)?;
+        source.verify()?;
+        target.create("existing", Tier::Low)?;
+        let current = target.active_head()?;
+        let (mut setup, key) = RecoverySetup::generate()?;
+        let failed = setup.upgrade_on(
+            (&source, &target),
+            "master",
+            &key,
+            &device,
+            |_| unreachable!(),
+        );
+        assert_eq!(failed.unwrap_err().to_string(), "already_exists");
+        assert_eq!(target.active_head()?, current);
+        assert_eq!(source.active_head()?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn bound_copy_cancels_without_publishing_or_losing_concurrent_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = Vault::open(dir.path().join("old"))?;
+        let target = Vault::open(dir.path().join("target"))?;
+        let device = Fixture(crypto::new_key());
+        source.create("master", Tier::Low)?;
+        let id = source.save(&Note::default())?.entry.id;
+        source.protect(&id, None, None, Some("note"), Tier::Low)?;
+        let before = source.active_head()?;
+        for attempt in 0..4 {
+            let (mut setup, recovery) = RecoverySetup::generate()?;
+            let pw = if attempt == 0 { "incorrect" } else { "master" };
+            let result =
+                setup.upgrade_on(
+                    (&source, &target),
+                    pw,
+                    &recovery,
+                    &device,
+                    |_| match attempt {
+                        0 => panic!("unexpected password request"),
+                        1 => anyhow::bail!("cancelled"),
+                        2 => Ok(Zeroizing::new("wrong".into())),
+                        _ => {
+                            source.save(&Note {
+                                body: "concurrent".into(),
+                                ..Default::default()
+                            })?;
+                            Ok(Zeroizing::new("note".into()))
+                        }
+                    },
+                );
+            assert!(result.is_err());
+            assert!(!target.exists());
+            assert_eq!(fs::read_dir(&target.dir)?.count(), 1);
+            if attempt < 3 {
+                assert_eq!(source.active_head()?, before);
+            }
+        }
+        assert_eq!(source.list()?.len(), 2);
+        source.verify()?;
+        Ok(())
+    }
+
+    #[test]
     fn relocate_keeps_device_record_local() -> Result<()> {
         let local = tempfile::tempdir()?;
         let cloud = tempfile::tempdir()?;
@@ -276,6 +610,26 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let v = Vault::open(dir.path())?;
         assert!(v.create_on(&Unavailable, "fixture", Tier::Low).is_err());
+        let (mut setup, key) = RecoverySetup::generate()?;
+        assert!(
+            setup
+                .create_on(&v, "fixture", Tier::Low, &key, &Unavailable)
+                .is_err()
+        );
+        let old = tempfile::tempdir()?;
+        let source = Vault::open(old.path())?;
+        source.create("fixture", Tier::Low)?;
+        let before = source.active_head()?;
+        let failed = setup.upgrade_on(
+            (&source, &v),
+            "fixture",
+            &key,
+            &Unavailable,
+            |_| unreachable!(),
+        );
+        assert_eq!(failed.unwrap_err().to_string(), "unsupported");
+        assert_eq!(source.active_head()?, before);
+        assert_eq!(fs::read_dir(&v.dir)?.count(), 1);
         assert!(!v.exists());
         assert!(v.list().is_err());
         assert!(v.unlock("fixture").is_err());
@@ -493,18 +847,7 @@ mod tests {
             folders: vec![cloud.path().to_owned()],
             webdav: None,
         })?;
-        let wait_for_backup = || -> Result<()> {
-            let until = Instant::now() + Duration::from_secs(15);
-            loop {
-                match v.backup_status()[0].state {
-                    backup::BackupState::Saved => return Ok(()),
-                    backup::BackupState::Failed => anyhow::bail!("backup_failed"),
-                    _ => ensure!(Instant::now() < until, "backup_failed"),
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        };
-        wait_for_backup()?;
+        wait_for_backup(&v)?;
         let binding_id = v.state()?.room()?.binding.as_ref().unwrap().id();
         let backup = cloud.path().join(store::digest(&recovery[..]));
         assert!(!cloud.path().join("shadow-notes-v2").exists());
@@ -515,7 +858,7 @@ mod tests {
         damage[store::CHUNK] ^= 1;
         fs::write(&replica, &damage)?;
         v.retry_backup()?;
-        wait_for_backup()?;
+        wait_for_backup(&v)?;
         assert_eq!(fs::read(&replica)?, ciphertext);
         v.lock()?;
         let other = Vault::open(tmp.path().join("recovered"))?;

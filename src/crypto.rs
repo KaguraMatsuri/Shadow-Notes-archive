@@ -193,6 +193,19 @@ impl Envelope {
     pub fn protected(&self) -> bool {
         self.stretch.is_some()
     }
+    // New salts and keys for a migrated object, with the original password
+    // and Argon2 profile. Never strip a factor when an input is missing.
+    pub(crate) fn renew(
+        &self,
+        parent: &Key,
+        context: &str,
+        password: Option<&str>,
+        key: &Key,
+    ) -> Result<Self> {
+        ensure!(self.protected() == password.is_some(), "password_required");
+        let tier = self.stretch.as_ref().map_or(Tier::default(), |s| s.tier);
+        Self::new(parent, context, password, tier, key)
+    }
     pub fn new(
         parent: &Key,
         context: &str,

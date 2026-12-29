@@ -29,6 +29,17 @@ pub enum DeviceSecurity {
     Unavailable,
 }
 
+impl DeviceSecurity {
+    /// Capability detection is independent of enrollment and cannot prompt.
+    pub fn current() -> Self {
+        System.security()
+    }
+
+    pub fn supports_bound(self) -> bool {
+        matches!(self, Self::Native | Self::Compatible)
+    }
+}
+
 pub(crate) trait Device: Sync {
     fn security(&self) -> DeviceSecurity;
     fn enroll(&self) -> Result<(Vec<u8>, Key)>;

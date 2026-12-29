@@ -80,6 +80,56 @@ impl Catalog {
         Ok(changed)
     }
 
+    // Operate on a private snapshot. Expanding it reveals nested locks, so
+    // their new parent keys are always available before the child is copied.
+    pub(super) fn copy_folders(
+        &mut self,
+        old_root: &Key,
+        new_root: &Key,
+        mut password: impl FnMut(&str) -> Result<Zeroizing<String>>,
+    ) -> Result<Self> {
+        let mut renewed = BTreeMap::<String, FolderLock>::new();
+        while let Some(id) = self
+            .locks
+            .iter()
+            .find(|(_, lock)| lock.locked())
+            .map(|(id, _)| id.clone())
+        {
+            let paths = Self::paths(&self.folders)?;
+            let secret = password(paths.get(&id).context("invalid_data")?)?;
+            let ctx = context(&id);
+            let lock = &self.locks[&id];
+            let key = lock
+                .envelope
+                .unlock(self.outer_key(old_root, &id)?, &ctx, Some(&secret))?;
+            let parent = self
+                .ancestors(Some(&id))?
+                .into_iter()
+                .skip(1)
+                .find_map(|ancestor| renewed.get(&ancestor)?.key.as_ref())
+                .unwrap_or(new_root);
+            let next = crypto::new_key();
+            let envelope = lock.envelope.renew(parent, &ctx, Some(&secret), &next)?;
+            self.expand(&id, key)?;
+            renewed.insert(
+                id,
+                FolderLock {
+                    envelope,
+                    key: Some(next),
+                    contents: vec![],
+                    objects: BTreeSet::new(),
+                },
+            );
+        }
+        ensure!(renewed.len() == self.locks.len(), "invalid_data");
+        Ok(Self {
+            locks: renewed,
+            folders: self.folders.clone(),
+            tags: self.tags.clone(),
+            rows: BTreeMap::new(),
+        })
+    }
+
     fn seal_folder(&mut self, id: &str) -> Result<()> {
         let mut contents = Contents::default();
         let mut children = BTreeSet::from([id.to_owned()]);

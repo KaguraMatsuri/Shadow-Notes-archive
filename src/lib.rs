@@ -7,6 +7,7 @@ pub mod i18n;
 pub mod import;
 mod store;
 mod vault;
+pub use auth::device::DeviceSecurity;
 #[cfg(target_os = "macos")]
 pub use auth::device::folder_available;
 pub use backup::{BackupState, BackupStatus, Targets, WebDav, local_candidates};
@@ -14,8 +15,8 @@ pub use crypto::Tier;
 pub use store::AttachmentTransfer;
 pub use vault::{
     Appearance, Attachment, CompatibilityWarning, CopyPermit, Entry, ExportedNote, ListPreferences,
-    Media, MigrationPrompt, Note, NoteAction, NoteOrder, PasteAt, PasteFile, TagChange, TagInfo,
-    TrashPlan, Vault, reference, references,
+    Media, MigrationPrompt, Note, NoteAction, NoteOrder, PasteAt, PasteFile, RecoverySetup,
+    TagChange, TagInfo, TrashPlan, UpgradePassword, Vault, reference, references,
 };
 
 pub fn data_dir() -> anyhow::Result<std::path::PathBuf> {

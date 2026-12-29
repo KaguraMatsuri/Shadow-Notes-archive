@@ -202,33 +202,38 @@ pub(in crate::vault) fn write_from(
     let mut inputs = inputs.into_iter().peekable();
     for part in &loaded.text.files {
         let info = &part.info;
-        let stream = if let Some(mut source) = inputs.next_if(|source| source.id == info.id) {
+        let input = inputs.next_if(|source| source.id == info.id);
+        let previous = source.or(prior.as_ref());
+        // A V2 to V3 copy can move already authenticated blocks straight to
+        // detached storage. Normal V3 saves keep existing detached objects.
+        let detach = row.opaque
+            && info.size >= CHUNK as u64
+            && (input.is_some() || previous.is_some_and(|r| r.main.data.version == 2));
+        let mut external = detach.then(|| Encoder::new(dir)).transpose()?;
+        let out = external.as_mut().unwrap_or(&mut encoder);
+        let mut stream = if let Some(mut source) = input {
             let mime = source.mime.unwrap_or_else(|| {
                 mime_guess::from_path(&info.name)
                     .first_or_octet_stream()
                     .to_string()
             });
-            let mut external = (row.opaque && info.size >= CHUNK as u64)
-                .then(|| Encoder::new(dir))
-                .transpose()?;
-            let mut stream = external.as_mut().unwrap_or(&mut encoder).stream(
+            out.stream(
                 (part.owner(id), &info.id),
                 mime,
                 info.size,
                 &source.key,
                 &mut source.reader,
-            )?;
-            if let Some(mut blob) = external {
-                let pad = padding::padded(blob.offset)? - blob.offset;
-                blob.emit(&padding::noise(pad as usize))?;
-                let object = blob.publish(dir)?;
-                staged.0.push(dir.join(&object));
-                stream.object = Some(object);
-            }
-            stream
+            )?
         } else {
-            encoder.retain(source.or(prior.as_ref()).context("invalid_data")?, &info.id)?
+            out.retain(previous.context("invalid_data")?, &info.id)?
         };
+        if let Some(mut blob) = external {
+            let pad = padding::padded(blob.offset)? - blob.offset;
+            blob.emit(&padding::noise(pad as usize))?;
+            let object = blob.publish(dir)?;
+            staged.0.push(dir.join(&object));
+            stream.object = Some(object);
+        }
         main.insert(info.id.clone(), stream);
     }
     ensure!(inputs.next().is_none(), "invalid_data");
