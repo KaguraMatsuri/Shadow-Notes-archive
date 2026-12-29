@@ -1,7 +1,35 @@
+import Darwin
 import CryptoKit
 import Foundation
 import LocalAuthentication
 import Security
+
+// No global policy changes. The process must not write a traditional core.
+@_cdecl("shadow_disable_core")
+public func disableCore() -> Int32 {
+    var limit = rlimit(rlim_cur: 0, rlim_max: 0)
+    return setrlimit(RLIMIT_CORE, &limit)
+}
+
+@_cdecl("shadow_key_page")
+public func keyPage() -> UnsafeMutableRawPointer? {
+    let size = Int(getpagesize())
+    guard let page = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0),
+          page != MAP_FAILED else { return nil }
+    guard mlock(page, size) == 0 else {
+        munmap(page, size)
+        return nil
+    }
+    return page
+}
+
+@_cdecl("shadow_free_key_page")
+public func freeKeyPage(_ page: UnsafeMutableRawPointer) {
+    let size = Int(getpagesize())
+    // The caller has already zeroized the key before the page can be swapped.
+    munlock(page, size)
+    munmap(page, size)
+}
 
 // Capability detection never uses an existing user's key, and failures of a
 // requested operation are never interpreted as a change in hardware support.

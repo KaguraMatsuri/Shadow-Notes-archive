@@ -24,7 +24,8 @@ case "$os" in
         test "$minimum" = "$MACOSX_DEPLOYMENT_TARGET"
         lipo -verify_arch "$arch" "$app/Contents/MacOS/shadow-notes"
         test "$(xcrun vtool -show-build "$binary" | awk '$1 == "minos" { print $2 }')" = "$minimum"
-        codesign --force --sign - "$app"
+        codesign --force --options runtime --sign - "$app"
+        codesign -dvv "$app" 2>&1 | grep -Eq 'flags=.*[(,]runtime[,)]'
         codesign --verify --strict "$app"
         ditto -c -k --keepParent "$app" "$stage/$archive"
         ditto -x -k "$stage/$archive" "$stage/check"

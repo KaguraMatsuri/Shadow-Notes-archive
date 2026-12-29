@@ -22,6 +22,14 @@ fn secret(key: &str) -> Result<Zeroizing<String>> {
     Ok(password)
 }
 fn run() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn shadow_disable_core() -> i32;
+        }
+        // SAFETY: no arguments, callbacks or retained pointers.
+        ensure!(unsafe { shadow_disable_core() } == 0, "storage_error");
+    }
     let mut args = std::env::args_os().skip(1).peekable();
     #[cfg(feature = "desktop")]
     if args.peek().is_none()

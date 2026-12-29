@@ -32,6 +32,15 @@ impl Location {
     }
 
     pub(super) fn publish(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        self.publish_staged(path, bytes, &mut codec::Unpublished::default())
+    }
+
+    pub(super) fn publish_staged(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        staged: &mut codec::Unpublished,
+    ) -> Result<()> {
         store::atomic_checked(path, bytes, || {
             self.check().context("storage_offline")?;
             if let Some(expected) = &self.expected {
@@ -39,6 +48,9 @@ impl Location {
             } else {
                 ensure!(!path.try_exists()?, "conflict");
             }
+            // From here on, a commit error may have happened after rename.
+            // Retain the objects if the publication outcome is uncertain.
+            staged.keep();
             Ok(())
         })?;
         self.remember(bytes);

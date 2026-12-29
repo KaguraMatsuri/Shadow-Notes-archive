@@ -172,7 +172,7 @@ impl RecoverySetup {
             )?,
         };
         room.catalog = next;
-        room.root = new_root;
+        room.root = new_root.into();
         room.binding = Some(binding);
         let bytes = room.bytes(&room.catalog, &room.header)?;
         verifying();
@@ -330,7 +330,7 @@ impl Room {
         }
         let loaded = Loaded { key: new_key, text };
         if let Some(reader) = reader {
-            codec::write_from(stage, &mut row, &loaded, vec![], Some(&reader))?;
+            codec::write_from(stage, &mut row, &loaded, vec![], Some(&reader))?.keep();
             verify_text(stage, &row, &loaded)?;
         } else {
             convert(dir, stage, &mut row, loaded, &keys)?;
@@ -591,7 +591,7 @@ fn convert(
     if !row.entry.protected {
         row.snippet = snippet(&loaded.text);
     }
-    codec::write(stage, row, &loaded, inputs)?;
+    codec::write(stage, row, &loaded, inputs)?.keep();
     let reader = verify_text(stage, row, &loaded)?;
     for ((part, key), expected) in loaded.text.files.iter().zip(keys).zip(hashes) {
         let mut actual = Sha256::new();

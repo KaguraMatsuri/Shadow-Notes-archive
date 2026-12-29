@@ -76,14 +76,7 @@ impl Vault {
             return Ok(());
         }
         if !initialized {
-            // Verify the hardware can reopen the new handle without any UI
-            // before publishing it. Leave the original V3 binding untouched.
-            let record = device::wrap(silent, &local.outer, &binding.key)?;
-            ensure!(
-                device::unwrap_key(silent, &local.outer, &record)? == binding.key,
-                "authentication_failed"
-            );
-            store::atomic(&self.dir.join(&local.outer), &record)?;
+            self.write_silent(&local, binding, silent)?;
         }
         if enabled == Some(false) {
             match fs::remove_file(&local.quick) {
@@ -92,6 +85,14 @@ impl Vault {
             }
         }
         local.enroll(binding, &room.header.master, &room.root, presence)
+    }
+    fn write_silent(&self, local: &Local, binding: &Binding, silent: &dyn Device) -> Result<()> {
+        let record = device::wrap(silent, &local.outer, &binding.key)?;
+        ensure!(
+            device::unwrap_key(silent, &local.outer, &record)? == *binding.key,
+            "authentication_failed"
+        );
+        store::atomic(&self.dir.join(&local.outer), &record)
     }
     pub(super) fn password_room(
         &self,
@@ -105,7 +106,20 @@ impl Vault {
         if !self.dir.join(&local.outer).try_exists()? {
             return Binding::unlock(&self.dir, presence, bytes, password);
         }
-        let key = device::release(&self.dir, silent, &local.outer)?;
+        let key = match device::release(&self.dir, silent, &local.outer) {
+            Ok(key) => key,
+            Err(_) => {
+                // Only an explicit password attempt may use the original device
+                // binding. Never recreate the optional user-presence record.
+                let room = Binding::unlock(&self.dir, presence, bytes, password)?;
+                let binding = room.binding.as_ref().context("invalid_data")?;
+                if self.dir.join(&local.outer).symlink_metadata()?.is_file() {
+                    // A read-only device must still be able to open its notes.
+                    let _ = self.write_silent(&local, binding, silent);
+                }
+                return Ok(room);
+            }
+        };
         let (head, binding) = Binding::decode_head(bytes, key)?;
         Room::from_head(head, Unlock::Password(password), Some(binding))
     }
@@ -233,6 +247,18 @@ mod tests {
         assert!(v.unlock_app_on(&silent, &presence).is_err());
         let head = fs::read(v.head_path()?)?;
         assert!(v.password_room(&head, "master", &silent, &Cancel).is_err());
+        v.password_room(&head, "changed", &silent, &Cancel)?;
+        let outer = dir.path().join(&local.outer);
+        fs::write(&outer, [])?;
+        assert!(
+            v.password_room(&head, "wrong!", &silent, &presence)
+                .is_err()
+        );
+        assert!(fs::read(&outer)?.is_empty());
+        assert!(v.password_room(&head, "changed", &silent, &Cancel).is_err());
+        v.password_room(&head, "changed", &silent, &presence)?;
+        assert!(!fs::read(&outer)?.is_empty());
+        assert!(!v.app_unlock_enabled());
         v.password_room(&head, "changed", &silent, &Cancel)?;
         Binding::recover(&head, "changed", &recovery)?;
         Ok(())

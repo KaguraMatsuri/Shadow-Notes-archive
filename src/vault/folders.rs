@@ -9,7 +9,7 @@ pub(super) struct FolderLock {
     contents: Vec<u8>,
     pub objects: BTreeSet<String>,
     #[serde(skip)]
-    key: Option<Key>,
+    key: Option<Arc<LockedKey>>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -37,7 +37,7 @@ impl Catalog {
     pub(super) fn parent_key<'a>(&'a self, root: &'a Key, folder: Option<&str>) -> Result<&'a Key> {
         for id in self.ancestors(folder)? {
             if let Some(lock) = self.locks.get(&id) {
-                return lock.key.as_ref().context("locked");
+                return lock.key.as_ref().map(|key| &***key).context("locked");
             }
         }
         Ok(root)
@@ -106,7 +106,7 @@ impl Catalog {
                 .ancestors(Some(&id))?
                 .into_iter()
                 .skip(1)
-                .find_map(|ancestor| renewed.get(&ancestor)?.key.as_ref())
+                .find_map(|ancestor| renewed.get(&ancestor)?.key.as_ref().map(|key| &***key))
                 .unwrap_or(new_root);
             let next = crypto::new_key();
             let envelope = lock.envelope.renew(parent, &ctx, Some(&secret), &next)?;
@@ -115,7 +115,7 @@ impl Catalog {
                 id,
                 FolderLock {
                     envelope,
-                    key: Some(next),
+                    key: Some(Arc::new(next.into())),
                     contents: vec![],
                     objects: BTreeSet::new(),
                 },
@@ -224,7 +224,7 @@ impl Catalog {
         let contents: Contents = store::decode(&key, &context(id), &lock.contents)?;
         let expected = std::mem::take(&mut lock.objects);
         lock.contents.clear();
-        lock.key = Some(key);
+        lock.key = Some(Arc::new(key.into()));
         let mut objects = BTreeSet::new();
         for (child, tag) in contents.folders {
             ensure!(self.folders.insert(child, tag).is_none(), "invalid_data");
@@ -267,6 +267,7 @@ impl Room {
 
     pub(super) fn discard_closed(&mut self) {
         self.cancelled.store(true, Ordering::Release);
+        self.revoke_media(None, None);
         self.cancelled = Default::default();
         self.cache
             .retain(|id, _| self.catalog.rows.contains_key(id));
@@ -421,7 +422,7 @@ impl Vault {
                 id.to_owned(),
                 FolderLock {
                     envelope,
-                    key: Some(key),
+                    key: Some(Arc::new(key.into())),
                     contents: vec![],
                     objects: BTreeSet::new(),
                 },

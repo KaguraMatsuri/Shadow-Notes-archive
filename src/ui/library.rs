@@ -560,16 +560,17 @@ impl Desktop {
         let vault = self.vault.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
+        let scope = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                self.filters
+                    .accepts(entry, &self.folder, self.list_options, true)
+            })
+            .map(|entry| entry.id.clone())
+            .collect();
         let worker = cx.background_executor().spawn(async move {
-            vault
-                .search_while(&query, &|| stop.load(Ordering::Acquire))
-                .map(|items| {
-                    let mut items = Zeroizing::new(items);
-                    items
-                        .iter_mut()
-                        .map(|item| std::mem::take(&mut item.id))
-                        .collect::<HashSet<_>>()
-                })
+            vault.search_ids_while(&query, &scope, &|| stop.load(Ordering::Acquire))
         });
         let task = cx.spawn(async move |weak, cx| {
             let result = worker.await;

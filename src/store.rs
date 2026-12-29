@@ -75,17 +75,35 @@ impl AttachmentTransfer {
         Tracked {
             stream,
             transfer: self,
+            session: None,
         }
     }
 }
 pub(crate) struct Tracked<'a, T> {
     stream: T,
     transfer: &'a AttachmentTransfer,
+    session: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+impl<T> Tracked<'_, T> {
+    pub(crate) fn in_session(
+        mut self,
+        session: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.session = Some(session);
+        self
+    }
 }
 impl<R: Read> Read for Tracked<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if !self.transfer.cancellable() {
             return Err(io::Error::other("cancelled"));
+        }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.load(Ordering::Acquire))
+        {
+            return Err(io::Error::other("locked"));
         }
         let n = self.stream.read(buf)?;
         self.transfer

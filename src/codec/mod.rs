@@ -23,7 +23,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(super) use encoder::{Input, write, write_from};
+pub(super) use encoder::{Input, Unpublished, write, write_from};
 pub(super) use reader::Reader;
 
 // A portable copy has its own wrapping key. It must never carry the root of
@@ -579,7 +579,7 @@ mod tests {
             let mut loaded = crate::vault::copy_loaded(room, &id)?;
             loaded.text.body = "pending edit".into();
             // Interrupt between syncing the new immutable file and publishing its catalog.
-            room.store_note(&vault, &mut pending, &loaded, vec![])?;
+            let _pending = room.store_note(&vault, &mut pending, &loaded, vec![])?;
             assert_ne!(pending.body, old.body);
             assert!(tmp.path().join(&pending.body).is_file());
         }

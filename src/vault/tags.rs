@@ -245,7 +245,7 @@ impl Vault {
         if let TagChange::Delete(id) = &change {
             child_parent = next.folders.get(id).context("not_found")?.parent.clone();
             // Keep the original General behavior outside protected subtrees.
-            let protected = next.parent_key(&room.root, child_parent.as_deref())? != &room.root;
+            let protected = next.parent_key(&room.root, child_parent.as_deref())? != &*room.root;
             for row in next.rows.values_mut() {
                 if row.entry.folder_id.as_ref() == Some(id) {
                     row.entry.folder_id = if protected {

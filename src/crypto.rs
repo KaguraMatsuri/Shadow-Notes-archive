@@ -12,6 +12,72 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) type Key = Zeroizing<[u8; 32]>;
+
+// Only long-lived keys need a whole wired page. Short-lived crypto inputs
+// continue to use Key. A failed allocation must never enable an inactive cache.
+pub(crate) struct LockedKey(KeyStorage);
+
+enum KeyStorage {
+    #[cfg(target_os = "macos")]
+    Wired(std::ptr::NonNull<Key>),
+    Active(Key),
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn shadow_key_page() -> *mut std::ffi::c_void;
+    fn shadow_free_key_page(page: *mut std::ffi::c_void);
+}
+
+// SAFETY: unique ownership of the mapping, immutable after initialization.
+// No reference outlives the owning LockedKey.
+unsafe impl Send for LockedKey {}
+unsafe impl Sync for LockedKey {}
+
+impl LockedKey {
+    pub fn wired(&self) -> bool {
+        !matches!(self.0, KeyStorage::Active(_))
+    }
+}
+
+impl From<Key> for LockedKey {
+    fn from(key: Key) -> Self {
+        #[cfg(target_os = "macos")]
+        // SAFETY: a successful allocation returns a distinct, page-aligned,
+        // writable mapping larger than Key. Copy then drop the zeroizing source.
+        if let Some(page) = std::ptr::NonNull::new(unsafe { shadow_key_page() }.cast::<Key>()) {
+            unsafe { page.as_ptr().write(key.clone()) };
+            return Self(KeyStorage::Wired(page));
+        }
+        Self(KeyStorage::Active(key))
+    }
+}
+
+impl std::ops::Deref for LockedKey {
+    type Target = Key;
+    fn deref(&self) -> &Key {
+        match &self.0 {
+            KeyStorage::Active(key) => key,
+            #[cfg(target_os = "macos")]
+            // SAFETY: initialized by From, mapping remains valid until Drop.
+            KeyStorage::Wired(page) => unsafe { page.as_ref() },
+        }
+    }
+}
+
+impl Drop for LockedKey {
+    fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let KeyStorage::Wired(page) = &mut self.0 {
+            // SAFETY: exclusive owner. Run Zeroizing::drop before unwiring.
+            unsafe {
+                page.as_ptr().drop_in_place();
+                shadow_free_key_page(page.as_ptr().cast());
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tier {
     Low,

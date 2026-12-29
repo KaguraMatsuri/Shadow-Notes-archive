@@ -9,7 +9,7 @@ pub(super) const PREFIX: usize = 60;
 
 pub(super) struct Binding {
     pub(super) privacy: Option<backup::Privacy>,
-    pub(super) key: Key,
+    pub(super) key: LockedKey,
     recovery: [u8; PREFIX],
 }
 
@@ -29,7 +29,7 @@ impl Binding {
         let recovery = crypto::seal(recovery, RECOVERY, key.as_slice())?;
         Ok(Self {
             privacy,
-            key,
+            key: key.into(),
             recovery: recovery.as_slice().try_into()?,
         })
     }
@@ -63,7 +63,7 @@ impl Binding {
             Unlock::Session(root.clone()),
             Some(Self {
                 recovery: self.recovery,
-                key: self.key.clone(),
+                key: self.key.clone().into(),
                 privacy: self.privacy.clone(),
             }),
         )
@@ -71,7 +71,7 @@ impl Binding {
     pub(super) fn decode_head(bytes: &[u8], key: Key) -> Result<(Head, Self)> {
         let mut binding = Self {
             privacy: None,
-            key,
+            key: key.into(),
             recovery: bytes.get(..PREFIX).context("invalid_data")?.try_into()?,
         };
         let mut head: Head = codec::padding::open(

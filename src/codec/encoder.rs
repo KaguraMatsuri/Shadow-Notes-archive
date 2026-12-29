@@ -9,6 +9,32 @@ pub(in crate::vault) struct Input<'a> {
     pub reader: Box<dyn Read + 'a>,
 }
 
+// An object is provisional until the final catalog checks succeed. Never
+// remove a pre-existing file or a replacement at the same path.
+#[derive(Default)]
+pub(in crate::vault) struct Unpublished(Vec<(std::path::PathBuf, std::fs::Metadata)>);
+impl Unpublished {
+    pub(in crate::vault) fn append(&mut self, mut other: Self) {
+        self.0.append(&mut other.0);
+    }
+    pub(in crate::vault) fn keep(&mut self) {
+        self.0.clear();
+    }
+}
+impl Drop for Unpublished {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for (path, original) in &self.0 {
+            use std::os::unix::fs::MetadataExt;
+            if path.symlink_metadata().is_ok_and(|now| {
+                now.is_file() && (now.dev(), now.ino()) == (original.dev(), original.ino())
+            }) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 // Hash during write. Reusing a protected attachment requires neither its
 // password nor any plaintext, and a corrupted block cannot be carried forward.
 struct Encoder {
@@ -25,11 +51,13 @@ impl Encoder {
         })
     }
 
-    fn publish(self, dir: &Path) -> Result<String> {
+    fn publish(self, dir: &Path, staged: &mut Unpublished) -> Result<String> {
         self.out.as_file().sync_all()?;
         let hash = hex::encode(self.hash.finalize());
-        self.out
-            .persist_noclobber(store::object_path(dir, &hash, true)?)?;
+        let path = store::object_path(dir, &hash, true)?;
+        let metadata = self.out.as_file().metadata()?;
+        self.out.persist_noclobber(&path)?;
+        staged.0.push((path, metadata));
         #[cfg(unix)]
         File::open(dir)?.sync_all()?;
         Ok(hash)
@@ -137,7 +165,7 @@ pub(in crate::vault) fn write(
     row: &mut Row,
     loaded: &Loaded,
     inputs: Vec<Input<'_>>,
-) -> Result<()> {
+) -> Result<Unpublished> {
     write_from(dir, row, loaded, inputs, None)
 }
 pub(in crate::vault) fn write_from(
@@ -146,7 +174,7 @@ pub(in crate::vault) fn write_from(
     loaded: &Loaded,
     inputs: Vec<Input<'_>>,
     source: Option<&Reader>,
-) -> Result<()> {
+) -> Result<Unpublished> {
     let id = &row.entry.id;
     let key = &loaded.key;
     let prior = row
@@ -187,17 +215,6 @@ pub(in crate::vault) fn write_from(
         video: BTreeMap::new(),
         other: BTreeMap::new(),
     };
-    // A later file may fail or be cancelled after earlier detached blobs
-    // reached disk. Keep only the blobs created by this encoding attempt.
-    #[derive(Default)]
-    struct Unpublished(Vec<std::path::PathBuf>);
-    impl Drop for Unpublished {
-        fn drop(&mut self) {
-            for path in &self.0 {
-                let _ = std::fs::remove_file(path);
-            }
-        }
-    }
     let mut staged = Unpublished::default();
     let mut inputs = inputs.into_iter().peekable();
     for part in &loaded.text.files {
@@ -230,8 +247,7 @@ pub(in crate::vault) fn write_from(
         if let Some(mut blob) = external {
             let pad = padding::padded(blob.offset)? - blob.offset;
             blob.emit(&padding::noise(pad as usize))?;
-            let object = blob.publish(dir)?;
-            staged.0.push(dir.join(&object));
+            let object = blob.publish(dir, &mut staged)?;
             stream.object = Some(object);
         }
         main.insert(info.id.clone(), stream);
@@ -239,10 +255,9 @@ pub(in crate::vault) fn write_from(
     ensure!(inputs.next().is_none(), "invalid_data");
     let index = encoder.directory(id, key, &main, 0)?;
     row.files = main.objects()?;
-    row.body = encoder.publish(dir)?;
-    staged.0.clear();
+    row.body = encoder.publish(dir, &mut staged)?;
     row.index = Some(index);
-    Ok(())
+    Ok(staged)
 }
 
 // Portable exports reassemble all streams in a single file without decoding
