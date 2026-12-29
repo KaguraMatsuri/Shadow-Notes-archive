@@ -125,17 +125,18 @@ impl UndoManager {
             return false;
         }
 
+        // An ordinary keystroke may merge synchronously. Seal the final
+        // replacement only once. Pending IME changes must be sealed immediately.
+        if self.pending.is_none() {
+            return self.push_batch(vec![change], intent);
+        }
         if let Some(encoder) = &self.encoder
             && change.protect(encoder).is_none()
         {
-            // Never retain cleartext or apply history from before an unrecorded edit.
             self.clear();
             return false;
         }
-        match self.pending.as_mut() {
-            Some(pending) => pending.changes.push(change),
-            None => self.push_batch(vec![change], intent),
-        }
+        self.pending.as_mut().unwrap().changes.push(change);
         true
     }
 
@@ -182,7 +183,9 @@ impl UndoManager {
         if pending.changes.is_empty() || is_noop_batch(&pending.changes) {
             return;
         }
-        self.push_batch(pending.changes, pending.intent);
+        if !self.push_batch(pending.changes, pending.intent) {
+            return;
+        }
         if let Some(before) = pending.selections_before {
             self.record_selections_before(before);
         }
@@ -223,9 +226,9 @@ impl UndoManager {
 
     /// Push one logical edit, which is one or more changes in application
     /// order, onto the undo stack.
-    fn push_batch(&mut self, changes: Vec<Change>, intent: EditIntent) {
+    fn push_batch(&mut self, mut changes: Vec<Change>, intent: EditIntent) -> bool {
         if changes.is_empty() {
-            return;
+            return false;
         }
 
         self.redo_transactions.clear();
@@ -244,6 +247,27 @@ impl UndoManager {
             });
         self.last_changed_at = Some(Instant::now());
 
+        if can_coalesce
+            && intent == EditIntent::Typing
+            && let [change] = changes.as_slice()
+            && let Some(previous) = self.undo_transactions.last_mut()
+            && let Some(last) = previous.changes.last_mut()
+            && last.merge(change, self.encoder.as_ref()).is_some()
+        {
+            previous.recorded_changes += 1;
+            return true;
+        }
+
+        // All paths that append to either stack, including a failed merge,
+        // pass this guard. Never preserve a plaintext fallback.
+        if let Some(encoder) = &self.encoder
+            && changes
+                .iter_mut()
+                .any(|change| change.protect(encoder).is_none())
+        {
+            self.clear();
+            return false;
+        }
         if can_coalesce {
             let previous = self
                 .undo_transactions
@@ -251,21 +275,8 @@ impl UndoManager {
                 .expect("coalescing requires a previous transaction");
             previous.last_batch_len = changes.len();
             previous.recorded_changes += changes.len();
-            // Adjacent single-cursor keystrokes form one contiguous insertion.
-            // Keep it as one change so undo and redo replay it as a single
-            // edit rather than once per keystroke.
-            if intent == EditIntent::Typing
-                && let [change] = changes.as_slice()
-                && let Some(last) = previous.changes.last_mut()
-            {
-                if last.merge(change, self.encoder.as_ref()).is_none() {
-                    // A failed merge leaves both protected edits independently replayable.
-                    previous.changes.extend(changes);
-                }
-                return;
-            }
             previous.changes.extend(changes);
-            return;
+            return true;
         }
 
         if self.undo_transactions.len() >= MAX_UNDO_TRANSACTIONS {
@@ -282,6 +293,7 @@ impl UndoManager {
             auto_closed_pairs_after: None,
         });
         self.coalescing_boundary = intent == EditIntent::Atomic;
+        true
     }
 
     /// Record the cursors around the transaction being built, or around the

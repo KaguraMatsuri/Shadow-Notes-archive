@@ -2980,3 +2980,35 @@ fn protected_history_failed_read_does_not_partially_replay(cx: &mut TestAppConte
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn protected_history_seals_each_keystroke_once(cx: &mut TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let writes = Rc::new(Cell::new(0));
+        let count = writes.clone();
+        let history = shadow_notes::BlockHistory::new([]).unwrap();
+        let body = cx.new(|cx| {
+            super::TextareaState::new(window, cx).protected_history(Rc::new(
+                move |old, new, tokens| {
+                    count.set(count.get() + 1);
+                    Some(Rc::new(history.seal_edit(old, new, tokens).ok()?))
+                },
+            ))
+        });
+        view.update(cx, |v, _| v.draft.as_mut().unwrap().body = body.clone());
+        window.render_frame(cx);
+        window.click(("input", body.entity_id()), cx);
+        for (index, key) in ["a", "b", "c"].into_iter().enumerate() {
+            window.input(key, cx);
+            assert_eq!(writes.get(), index + 1);
+            assert_eq!(body.read(cx).sealed_history_count(), Some(1));
+        }
+        window.press("cmd-z", cx);
+        assert!(body.read(cx).value().is_empty());
+        window.press("cmd-shift-z", cx);
+        assert_eq!(body.read(cx).value(), "abc");
+    })
+    .unwrap();
+}

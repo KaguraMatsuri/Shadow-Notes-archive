@@ -93,6 +93,9 @@ impl Change {
     }
 
     pub(super) fn protect(&mut self, encoder: &UndoEncoder) -> Option<()> {
+        if self.protected.is_some() {
+            return Some(());
+        }
         let tokens = Zeroizing::new(match &self.token_delta {
             Some(delta) => serde_json::to_string(delta).ok()?,
             None => String::new(),
@@ -135,7 +138,13 @@ impl Change {
             return Some(());
         }
         let mut merged = self.opened()?;
-        let incoming = next.opened()?;
+        let opened;
+        let incoming = if next.protected.is_some() {
+            opened = next.opened()?;
+            &opened
+        } else {
+            next
+        };
         let keep = next.old_range.start.checked_sub(self.new_range.start)?;
         if !merged.new_text.is_char_boundary(keep) {
             return None;
