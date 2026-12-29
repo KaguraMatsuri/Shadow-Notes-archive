@@ -7,11 +7,13 @@ pub mod i18n;
 pub mod import;
 mod store;
 mod vault;
-pub use backup::{BackupState, BackupStatus, Targets, WebDav};
+#[cfg(target_os = "macos")]
+pub use auth::device::folder_available;
+pub use backup::{BackupState, BackupStatus, Targets, WebDav, local_candidates};
 pub use crypto::Tier;
 pub use vault::{
-    Appearance, Attachment, CompatibilityWarning, Entry, ExportedNote, ListPreferences, Media,
-    MigrationPrompt, Note, NoteAction, NoteOrder, PasteAt, PasteFile, TagChange, TagInfo,
+    Appearance, Attachment, CompatibilityWarning, CopyPermit, Entry, ExportedNote, ListPreferences,
+    Media, MigrationPrompt, Note, NoteAction, NoteOrder, PasteAt, PasteFile, TagChange, TagInfo,
     TrashPlan, Vault, reference, references,
 };
 

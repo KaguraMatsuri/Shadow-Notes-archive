@@ -9,8 +9,15 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 use zeroize::Zeroize;
+#[derive(Default)]
+pub(super) enum Retry {
+    #[default]
+    Save,
+    Read(String),
+    Search,
+}
 impl Desktop {
-    fn batch(
+    pub(super) fn batch(
         &mut self,
         ids: BTreeSet<String>,
         op: NoteAction,
@@ -22,6 +29,9 @@ impl Desktop {
         }
         self.loading = None;
         let active = self.active_id().filter(|id| ids.contains(id));
+        if active.is_some() {
+            self.focus.focus(window, cx);
+        }
         let duration = match op {
             NoteAction::Pin(_) => motion::REORDER,
             NoteAction::Trash(_) => motion::REVEAL,
@@ -43,7 +53,11 @@ impl Desktop {
                         || draft.note.entry.trashed != entry.trashed
                         || draft.note.entry.archived != entry.archived
                     {
-                        this.draft = None;
+                        // Flush any IME commit queued just as editing was frozen.
+                        draft.note.entry = entry.clone();
+                        if this.flush(cx) {
+                            this.draft = None;
+                        }
                     } else {
                         draft.note.entry = entry.clone();
                     }
@@ -565,7 +579,10 @@ impl Desktop {
                 }
                 match result {
                     Ok(ids) => this.filter_ids(Some(&ids), before, cx),
-                    Err(error) => this.fail(error, "error_open", cx),
+                    Err(error) => {
+                        this.fail(error, "error_open", cx);
+                        this.retry = Retry::Search;
+                    }
                 }
                 cx.notify();
             });
@@ -820,6 +837,7 @@ impl Desktop {
                 true
             }
             Err(error) => {
+                draft.dirty_since.get_or_insert_with(Instant::now);
                 self.fail(error, "save_failed", cx);
                 false
             }
@@ -872,6 +890,7 @@ impl Desktop {
         }
         let vault = self.vault.clone();
         let id = id.to_owned();
+        let retry_id = id.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let worker = cx.background_executor().spawn(async move {
@@ -890,7 +909,10 @@ impl Desktop {
                         this.focus_note(std::mem::take(&mut *note), window, cx);
                         this.refresh(cx);
                     }
-                    Err(err) => this.fail(err, "error_open", cx),
+                    Err(err) => {
+                        this.fail(err, "error_open", cx);
+                        this.retry = Retry::Read(retry_id);
+                    }
                 }
             });
         });
@@ -1629,8 +1651,20 @@ impl Desktop {
                             Button::new("retry-save")
                                 .small()
                                 .label(tr("retry"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.flush(cx);
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.busy {
+                                        return;
+                                    }
+                                    match std::mem::take(&mut this.retry) {
+                                        Retry::Read(id) => this.select_note(&id, window, cx),
+                                        Retry::Search => {
+                                            this.failure = None;
+                                            this.refresh_filter(cx);
+                                        }
+                                        Retry::Save => {
+                                            this.flush(cx);
+                                        }
+                                    }
                                 })),
                         ),
                 )
@@ -1691,7 +1725,7 @@ impl Desktop {
             );
             for (value, label, icon) in formats {
                 let button = tool(label, icon, cx)
-                    .disabled(entry.read_only)
+                    .disabled(self.busy || entry.read_only)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.update_entry(|e| e.format = value.to_owned(), cx) {
                             this.task_target = None;
@@ -1755,30 +1789,47 @@ impl Desktop {
             } else {
                 ("archive", Glyph::Archive)
             };
-            toolbar = toolbar
-                .child(motion::Tool(
-                    pin_key,
-                    pin,
-                    tool(pin_key, pin, cx).on_click(cx.listener(|this, _, _, cx| {
-                        this.update_entry(|e| e.pinned = !e.pinned, cx);
-                    })),
-                ))
-                .child(motion::Tool(
-                    archive_key,
-                    archive,
-                    tool(archive_key, archive, cx).on_click(cx.listener(|this, _, _, cx| {
-                        this.update_entry(|e| e.archived = !e.archived, cx);
-                    })),
-                ))
-                .child(motion::Tool(
-                    "move_to_trash",
-                    Glyph::Trash,
-                    tool("move_to_trash", Glyph::Trash, cx).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.update_entry(|e| e.trashed = true, cx);
-                        },
-                    )),
+            type Action = (&'static str, Glyph, fn(&mut Entry));
+            let actions: [Action; 3] = [
+                (pin_key, pin, |e| e.pinned = !e.pinned),
+                (archive_key, archive, |e| e.archived = !e.archived),
+                ("move_to_trash", Glyph::Trash, |e| e.trashed = true),
+            ];
+            let (side, list) = self.pane_widths();
+            if window.viewport_size().width < px(side + list + 340.) {
+                let weak = cx.weak_entity();
+                let target = entry.id.clone();
+                toolbar = toolbar.child(super::dropdown::dropdown(
+                    "editor-more",
+                    tool("more", Glyph::Ellipsis, cx).disabled(self.busy),
+                    move |mut menu, _, _| {
+                        for (key, _, apply) in actions {
+                            let weak = weak.clone();
+                            let id = target.clone();
+                            menu =
+                                menu.item(PopupMenuItem::new(tr(key)).on_click(move |_, _, cx| {
+                                    let _ = weak.update(cx, |view, cx| {
+                                        if view.page == Page::Library
+                                            && view.active_id().as_ref() == Some(&id)
+                                        {
+                                            view.update_entry(apply, cx);
+                                        }
+                                    });
+                                }));
+                        }
+                        menu
+                    },
                 ));
+            } else {
+                for (key, icon, apply) in actions {
+                    let button = tool(key, icon, cx)
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.update_entry(apply, cx);
+                        }));
+                    toolbar = toolbar.child(motion::Tool(key, icon, button));
+                }
+            }
         }
 
         let a = self.list_options.appearance;
@@ -1794,7 +1845,7 @@ impl Desktop {
                     .appearance(false)
                     .bordered(false)
                     .focus_bordered(false)
-                    .readonly(entry.trashed || entry.read_only)
+                    .readonly(self.busy || entry.trashed || entry.read_only)
                     .text_2xl()
                     .line_height(relative(1.25))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1809,7 +1860,7 @@ impl Desktop {
                     .bordered(false)
                     .text_size(px(14.))
                     .text_color(colors.muted_foreground)
-                    .readonly(entry.trashed || entry.read_only),
+                    .readonly(self.busy || entry.trashed || entry.read_only),
             ),
         );
         if !entry.tags.is_empty() {
@@ -1839,7 +1890,7 @@ impl Desktop {
                 .h(relative(1.))
                 .appearance(false)
                 .bordered(false)
-                .readonly(entry.trashed || entry.read_only)
+                .readonly(self.busy || entry.trashed || entry.read_only)
                 .when(a.mono, |body| {
                     body.font_family(colors.mono_font_family.clone())
                 })
@@ -1906,11 +1957,15 @@ impl Desktop {
                 })
                 .child(div().flex_1())
                 .when(!entry.trashed, |row| {
-                    row.child(tr(if draft.dirty_since.is_some() {
-                        "saving"
-                    } else {
-                        "saved"
-                    }))
+                    row.child(tr(
+                        if draft.dirty_since.is_some() && self.failure.is_some() {
+                            "save_error"
+                        } else if draft.dirty_since.is_some() {
+                            "saving"
+                        } else {
+                            "saved"
+                        },
+                    ))
                 }),
         )
         .into_any_element()
@@ -2222,12 +2277,20 @@ impl Desktop {
         if self.busy || !self.flush(cx) {
             return;
         }
+        let leaving = matches!((&change,&self.folder),(shadow_notes::TagChange::Delete(id),Folder::Directory(current)) if current==id);
         self.work(
             window,
             cx,
             "save_failed",
-            move |vault| vault.change_folder(change),
-            |this, _, window, cx| {
+            move |vault| {
+                vault.change_folder(change)?;
+                Ok(leaving && vault.leave_folders(None)?)
+            },
+            |this, closed, window, cx| {
+                if closed {
+                    this.reset_folder_scope(window, cx);
+                    this.folder = Folder::All;
+                }
                 this.go(Page::Library, window, cx);
                 this.refresh(cx);
                 if let Some(draft) = this.draft.as_mut()

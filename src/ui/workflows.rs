@@ -48,6 +48,7 @@ fn confirm_action(
 #[derive(Default)]
 pub(super) struct Transfer {
     pub source: Option<PathBuf>,
+    pub candidates: Vec<PathBuf>,
     pub attachments: Option<PathBuf>,
     pub preview: Option<Arc<import::Preview>>,
 }
@@ -182,12 +183,24 @@ impl Desktop {
     }
 
     pub(super) fn lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.unlocked || self.busy || !self.flush(cx) {
+        if !self.unlocked || self.busy {
             return;
         }
-        if let Err(error) = self.vault.lock() {
+        let saved = self.flush(cx);
+        let result = if saved {
+            self.vault.lock()
+        } else {
+            self.vault.pause()
+        };
+        if let Err(error) = result {
             self.fail(error, "lock_failed", cx);
             return;
+        }
+        if !saved {
+            self.paused = self
+                .draft
+                .take()
+                .map(|draft| (draft, self.folder.clone(), self.preview));
         }
         self.media.clear(window);
         self.palette = None;
@@ -361,6 +374,27 @@ impl Desktop {
                     self.problem("password_required", cx);
                     return;
                 }
+                if self.paused.is_some() {
+                    self.work(
+                        window,
+                        cx,
+                        "unlock_failed",
+                        move |v| v.resume(&password),
+                        |this, _, window, cx| {
+                            let Some((draft, folder, preview)) = this.paused.take() else {
+                                return;
+                            };
+                            this.unlocked = true;
+                            this.go(Page::Library, window, cx);
+                            this.folder = folder;
+                            this.draft = Some(draft);
+                            this.preview = preview;
+                            this.refresh(cx);
+                            this.flush(cx);
+                        },
+                    );
+                    return;
+                }
                 if create {
                     self.work(
                         window,
@@ -399,20 +433,28 @@ impl Desktop {
                     Self::after_password,
                 );
             }
-            Page::UnlockNote(id) | Page::UnlockCopy(id) => {
+            Page::UnlockCopy(id) => {
+                let password = self.fields.value(cx);
+                let source = id.clone();
+                self.work(
+                    window,
+                    cx,
+                    "unlock_failed",
+                    move |v| v.prepare_copy(&source, &password),
+                    move |this, permit, window, cx| {
+                        this.go(Page::Duplicate(id), window, cx);
+                        this.copy_permit = Some(permit);
+                    },
+                );
+            }
+            Page::UnlockNote(id) => {
                 let password = self.fields.value(cx);
                 self.work(
                     window,
                     cx,
                     "unlock_failed",
                     move |v| v.read(&id, Some(&password)),
-                    |this, mut note, window, cx| {
-                        if matches!(this.page, Page::UnlockCopy(_)) {
-                            let id = note.entry.id.clone();
-                            note.zeroize();
-                            this.go(Page::Duplicate(id), window, cx);
-                            return;
-                        }
+                    |this, note, window, cx| {
                         this.go(Page::Library, window, cx);
                         this.focus_note(note, window, cx);
                         this.refresh(cx);
@@ -425,6 +467,7 @@ impl Desktop {
             | Page::AttachmentPassword(_)
             | Page::NotePassword => self.protect(false, window, cx),
             Page::Duplicate(id) => {
+                let permit = self.copy_permit.clone();
                 let Some(password) = self.verified_password(false, cx) else {
                     return;
                 };
@@ -432,7 +475,7 @@ impl Desktop {
                     window,
                     cx,
                     "save_failed",
-                    move |v| v.duplicate_note(&id, &password, tier),
+                    move |v| v.duplicate_with_permit(&id, &password, tier, permit),
                     |this, note, window, cx| {
                         this.go(Page::Library, window, cx);
                         this.focus_note(note, window, cx);
@@ -933,7 +976,28 @@ impl Desktop {
                 let path = file.path().to_owned();
                 match task {
                     Picker::AddFile => this.go(Page::AddAttachment(path), window, cx),
-                    Picker::ImportFile | Picker::Restore => this.transfer.source = Some(path),
+                    Picker::ImportFile => this.transfer.source = Some(path),
+                    Picker::Restore => {
+                        this.transfer.source = None;
+                        this.transfer.candidates.clear();
+                        this.work(
+                            window,
+                            cx,
+                            "restore_failed",
+                            move |_| {
+                                let choices = shadow_notes::local_candidates(&path)?;
+                                Ok((path, choices))
+                            },
+                            |this, (path, choices), _, _| {
+                                if choices.len() > 1 {
+                                    this.transfer.candidates = choices;
+                                } else {
+                                    this.transfer.source =
+                                        Some(choices.into_iter().next().unwrap_or(path));
+                                }
+                            },
+                        );
+                    }
                     Picker::ImportDirectory => this.transfer.attachments = Some(path),
                     Picker::BackupFolder => this.confirm_storage(path, window, cx),
                     Picker::Export(file) => {

@@ -68,6 +68,7 @@ fn super_markdown_preserves_the_complete_original_and_reports_gaps() -> Result<(
     let n = &result.notes[0];
     assert!(n.body.starts_with("### 見出し\n\n**text**"));
     assert!(n.body.contains(FILE));
+    assert_eq!(crate::references(&n.body).next().unwrap().1, FILE);
     assert_eq!(n.format, "markdown");
     assert_eq!(n.original.as_deref(), Some(source.as_str()));
     assert_eq!(

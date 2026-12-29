@@ -33,9 +33,18 @@ pub(crate) fn private_directory(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_checked(path, bytes, || Ok(()))
+}
+
+pub(crate) fn atomic_checked(
+    path: &Path,
+    bytes: &[u8],
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let mut file = AtomicWriteFile::open(path)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
+    check()?;
     file.commit()?;
     Ok(())
 }

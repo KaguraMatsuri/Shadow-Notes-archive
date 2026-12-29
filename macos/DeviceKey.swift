@@ -65,13 +65,20 @@ public func protectSeed(_ seed: UnsafePointer<UInt8>, _ output: UnsafeMutablePoi
     protect(seed, output, capacity, folder: false)
 }
 
+@_cdecl("shadow_folder_available")
+public func folderAvailable() -> Int32 {
+    let context = LAContext()
+    defer { context.invalidate() }
+    guard SecureEnclave.isAvailable,
+          context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil),
+          context.biometryType == .touchID else { return 0 }
+    return 1
+}
+
 @_cdecl("shadow_folder_protect")
 public func protectFolder(_ seed: UnsafePointer<UInt8>, _ output: UnsafeMutablePointer<UInt8>,
                           _ capacity: Int) -> Int {
-    let context = LAContext()
-    defer { context.invalidate() }
-    guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil),
-          context.biometryType == .touchID else { return 0 }
+    guard folderAvailable() == 1 else { return 0 }
     return protect(seed, output, capacity, folder: true)
 }
 

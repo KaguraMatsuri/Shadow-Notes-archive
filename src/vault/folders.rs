@@ -52,7 +52,8 @@ impl Catalog {
 
     // Reparent only the outer layer. Independent note and child-folder
     // passwords remain intact, including when the child has never been opened.
-    pub(super) fn rebind(&mut self, previous: &Self, root: &Key) -> Result<()> {
+    pub(super) fn rebind(&mut self, previous: &Self, root: &Key) -> Result<Vec<String>> {
+        let mut changed = Vec::new();
         for id in self.rows.keys().cloned().collect::<Vec<_>>() {
             let Some(old) = previous.rows.get(&id) else {
                 continue;
@@ -72,10 +73,11 @@ impl Catalog {
                 if from != to {
                     let envelope = self.locks[&id].envelope.reparent(from, to, &context(&id))?;
                     self.locks.get_mut(&id).context("invalid_data")?.envelope = envelope;
+                    changed.push(id);
                 }
             }
         }
-        Ok(())
+        Ok(changed)
     }
 
     fn seal_folder(&mut self, id: &str) -> Result<()> {
@@ -213,7 +215,7 @@ impl Room {
             .parent_key(&self.root, row.entry.folder_id.as_deref())
     }
 
-    fn discard_closed(&mut self) {
+    pub(super) fn discard_closed(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         self.cancelled = Default::default();
         self.cache
@@ -247,7 +249,15 @@ impl Vault {
     }
 
     fn touch_record(&self, room: &Room, id: &str) -> Result<(PathBuf, String)> {
-        let lock = room.catalog.locks.get(id).context("not_found")?;
+        self.touch_record_in(room, &room.catalog, id)
+    }
+    pub(super) fn touch_record_in(
+        &self,
+        room: &Room,
+        catalog: &Catalog,
+        id: &str,
+    ) -> Result<(PathBuf, String)> {
+        let lock = catalog.locks.get(id).context("not_found")?;
         let digest = store::digest(&serde_json::to_vec(&lock.envelope)?);
         let name = format!("shadow/touch/1/{}/{id}/{digest}", room.header.id);
         Ok((self.dir.join(store::digest(name.as_bytes())), name))
@@ -369,12 +379,18 @@ impl Vault {
         } else {
             catalog.locks.remove(id);
         }
-        catalog.rebind(&previous, &room.root)?;
+        let mut changed = catalog.rebind(&previous, &room.root)?;
+        if previous.locks.contains_key(id) {
+            changed.push(id.to_owned());
+        }
+        let obsolete = changed
+            .into_iter()
+            .map(|id| self.touch_record_in(room, &previous, &id))
+            .collect::<Result<Vec<_>>>()?;
         let parent_id = catalog.folders[id].parent.clone();
         catalog.seal_except(parent_id.as_deref())?;
-        let previous_touch = self.touch_record(room, id).ok();
         room.commit(self, catalog, None)?;
-        if let Some((path, _)) = previous_touch {
+        for (path, _) in obsolete {
             let _ = fs::remove_file(path);
         }
         room.discard_closed();
@@ -576,6 +592,63 @@ mod tests {
         v.unlock("session")?;
         assert_eq!(v.read(&id, Some("note"))?.body, n.body);
         v.unlock_folder(&child, "child")?;
+        Ok(())
+    }
+
+    #[test]
+    fn parent_rekey_invalidates_child_shortcut_and_allows_reenrollment() -> Result<()> {
+        let local = tempfile::tempdir()?;
+        let v = Vault::open(local.path())?;
+        v.create("fixture", Tier::Low)?;
+        let a = folder(&v, "parent", None)?;
+        v.protect_folder(&a, None, Some("old"), Tier::Low)?;
+        v.unlock_folder(&a, "old")?;
+        let b = folder(&v, "child", Some(&a))?;
+        v.protect_folder(&b, None, Some("child"), Tier::Low)?;
+        let device = crypto::new_key();
+        let protect = |k: &Key| crypto::seal(&device, "test", k.as_slice());
+        v.configure_touch(&b, "child", true, protect)?;
+        let path = v.touch_record(v.state()?.room()?, &b)?.0;
+        assert!(path.is_file());
+        v.leave_folders(None)?;
+        v.protect_folder(&a, Some("old"), Some("new"), Tier::Low)?;
+        assert!(!path.exists());
+        v.unlock_folder(&a, "new")?;
+        assert!(!v.folder_touch_enabled(&b));
+        v.configure_touch(&b, "child", true, protect)?;
+        v.open_touch(&b, |data| {
+            crypto::unkeyed_bytes(&crypto::open(&device, "test", data)?)
+        })
+    }
+
+    #[test]
+    fn protected_parent_and_confirmed_trash_scope_survive_changes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let v = Vault::open(dir.path())?;
+        v.create("fixture", Tier::Low)?;
+        let mut n = Note::default();
+        n.entry.trashed = true;
+        v.save(&n)?;
+        let root = folder(&v, "A", None)?;
+        v.protect_folder(&root, None, Some("secret"), Tier::Low)?;
+        v.unlock_folder(&root, "secret")?;
+        let child = folder(&v, "B", Some(&root))?;
+        n.entry.folder_id = Some(child.clone());
+        n.remarks = "Remark_Fixture".into();
+        let id = v.save(&n)?.entry.id.clone();
+        v.change_folder(TagChange::Delete(child))?;
+        assert_eq!(v.read(&id, None)?.entry.folder_id.as_ref(), Some(&root));
+        assert_eq!(v.search("remark_fixture")?.len(), 1);
+        v.lock()?;
+        v.unlock("fixture")?;
+        assert!(v.read(&id, None).is_err());
+        assert!(v.search("remark_fixture")?.is_empty());
+        let plan = v.prepare_empty_trash()?;
+        assert_eq!(plan.count(), 1);
+        v.unlock_folder(&root, "secret")?;
+        assert!(v.empty_trash(plan).is_err());
+        assert_eq!(v.list()?.len(), 2);
+        assert_eq!(v.search("remark_fixture")?.len(), 1);
         Ok(())
     }
 

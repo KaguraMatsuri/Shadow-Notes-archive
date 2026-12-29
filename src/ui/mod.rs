@@ -207,9 +207,12 @@ struct Desktop {
     quick: bool,
     page: Page,
     trash_plan: Option<shadow_notes::TrashPlan>,
+    copy_permit: Option<shadow_notes::CopyPermit>,
     busy: bool,
     moving_storage: bool,
     folder_touch: bool,
+    #[cfg(target_os = "macos")]
+    touch_available: bool,
     failure: Option<String>,
     notice: Option<String>,
     preference: String,
@@ -233,6 +236,8 @@ struct Desktop {
     entries: Vec<Entry>,
     visible: Vec<usize>,
     draft: Option<Draft>,
+    paused: Option<(Draft, Folder, bool)>,
+    retry: library::Retry,
     preview: bool,
     folders: Vec<shadow_notes::TagInfo>,
     tree: Vec<shadow_notes::TagInfo>,
@@ -286,9 +291,12 @@ impl Desktop {
             unlocked: false,
             page: Page::Auth,
             trash_plan: None,
+            copy_permit: None,
             busy: false,
             moving_storage: false,
             folder_touch: false,
+            #[cfg(target_os = "macos")]
+            touch_available: false,
             failure: None,
             notice: None,
             preference,
@@ -305,6 +313,8 @@ impl Desktop {
             entries: vec![],
             visible: vec![],
             draft: None,
+            paused: None,
+            retry: Default::default(),
             preview: false,
             folders: vec![],
             tree: vec![],
@@ -411,7 +421,7 @@ impl Desktop {
     }
 
     fn prepare_exit(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.busy {
+        if self.busy || self.paused.is_some() {
             return false;
         }
         if self.unlocked {
@@ -478,6 +488,12 @@ impl Desktop {
         self.note_entered = None;
         self.list_motion = None;
         self.trash_plan = None;
+        self.retry = Default::default();
+        self.copy_permit = None;
+        #[cfg(target_os = "macos")]
+        if matches!(page, Page::FolderPassword(_) | Page::UnlockFolder(_)) {
+            self.touch_available = shadow_notes::folder_available();
+        }
         self.folder_touch = match &page {
             Page::FolderPassword(id) | Page::UnlockFolder(id) => {
                 self.vault.folder_touch_enabled(id)
@@ -640,6 +656,7 @@ impl Desktop {
     }
 
     fn fail(&mut self, err: anyhow::Error, fallback: &str, cx: &mut Context<Self>) {
+        self.retry = Default::default();
         let code = err.to_string();
         let message = match code.as_str() {
             "locked"

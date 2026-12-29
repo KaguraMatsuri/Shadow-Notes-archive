@@ -39,6 +39,7 @@ pub(crate) struct System;
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
+    fn shadow_folder_available() -> i32;
     fn shadow_folder_protect(seed: *const u8, record: *mut u8, capacity: usize) -> usize;
     fn shadow_folder_release(record: *const u8, length: usize, seed: *mut u8) -> i32;
     fn shadow_device_capability() -> i32;
@@ -148,6 +149,11 @@ fn system_uses_a_new_key_for_each_native_enrollment() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+pub fn folder_available() -> bool {
+    // SAFETY: no pointers, enrollment or authentication prompt.
+    unsafe { shadow_folder_available() == 1 }
+}
 #[cfg(target_os = "macos")]
 pub(crate) fn protect_folder(key: &Key) -> Result<Vec<u8>> {
     let mut seed = zeroize::Zeroizing::new(crypto::random::<64>());

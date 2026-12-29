@@ -60,24 +60,32 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(super) fn panes(&self, window: &mut Window, cx: &mut Context<Self>) -> ResizablePanelGroup {
+    pub(super) fn pane_widths(&self) -> (f32, f32) {
         let a = self.list_options.appearance;
+        (
+            if a.sidebar == 0 {
+                200.
+            } else {
+                a.sidebar as f32
+            },
+            if a.list == 0 { 288. } else { a.list as f32 },
+        )
+    }
+
+    pub(super) fn panes(&self, window: &mut Window, cx: &mut Context<Self>) -> ResizablePanelGroup {
+        let (side, list) = self.pane_widths();
         let weak = cx.weak_entity();
         h_resizable("library-panes")
             .child(
                 resizable_panel()
-                    .size(px(if a.sidebar == 0 {
-                        200.
-                    } else {
-                        a.sidebar as f32
-                    }))
+                    .size(px(side))
                     .size_range(px(160.)..px(f32::MAX))
                     .fixed()
                     .child(self.sidebar(window, cx)),
             )
             .child(
                 resizable_panel()
-                    .size(px(if a.list == 0 { 288. } else { a.list as f32 }))
+                    .size(px(list))
                     .size_range(px(220.)..px(f32::MAX))
                     .fixed()
                     .child(self.note_list(cx)),

@@ -244,7 +244,7 @@ impl Desktop {
                 }
                 if matches!(self.page, Page::UnlockFolder(_)) {
                     #[cfg(target_os = "macos")]
-                    if self.folder_touch {
+                    if self.folder_touch && self.touch_available {
                         let target = id.clone();
                         panel = panel.child(
                             Button::new("folder-touch-open")
@@ -501,6 +501,14 @@ impl Desktop {
         let mut content = v_flex().w_full().gap_4();
         if self.exists {
             content = content
+                .child(hint(
+                    tr(if self.paused.is_some() {
+                        "save_error"
+                    } else {
+                        "locked"
+                    }),
+                    cx,
+                ))
                 .child(self.field("app_password", &self.fields.password, true, cx))
                 .child(self.confirm("unlock", cx));
             if self.quick {
@@ -569,6 +577,9 @@ impl Desktop {
                 .title
                 .update(cx, |s, cx| s.set_placeholder(tr("title"), window, cx));
             draft
+                .remarks
+                .update(cx, |s, cx| s.set_placeholder(tr("remarks"), window, cx));
+            draft
                 .body
                 .update(cx, |s, cx| s.set_placeholder(tr("body"), window, cx));
         }
@@ -630,7 +641,7 @@ impl Desktop {
                         Checkbox::new("folder-touch")
                             .label(tr("touch_enable"))
                             .checked(self.folder_touch)
-                            .disabled(self.busy)
+                            .disabled(self.busy || (!self.folder_touch && !self.touch_available))
                             .on_change(cx.listener(|this, checked, window, cx| {
                                 this.toggle_folder_touch(*checked, window, cx)
                             })),
@@ -699,12 +710,17 @@ impl Desktop {
     }
 
     fn attachments(&self, cx: &Context<Self>) -> Div {
+        let blocked = self.busy
+            || self
+                .draft
+                .as_ref()
+                .is_none_or(|d| d.note.entry.read_only || d.note.entry.trashed);
         let mut list = v_flex().gap_3().child(
             Button::new("attach")
                 .primary()
                 .icon(Glyph::Plus)
                 .label(tr("add_attachment"))
-                .disabled(self.busy)
+                .disabled(blocked)
                 .on_click(
                     cx.listener(|this, _, window, cx| this.pick(Picker::AddFile, window, cx)),
                 ),
@@ -759,7 +775,7 @@ impl Desktop {
                             },
                             cx,
                         )
-                        .disabled(self.busy)
+                        .disabled(blocked)
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.go(Page::AttachmentPassword(change.clone()), window, cx)
@@ -768,7 +784,7 @@ impl Desktop {
                     )
                     .child(
                         tool("remove_attachment", Glyph::Trash, cx)
-                            .disabled(self.busy)
+                            .disabled(blocked)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.go(Page::RemoveAttachment(remove.clone()), window, cx)
                             })),
@@ -936,6 +952,25 @@ impl Desktop {
         v_flex()
             .gap_3()
             .child(self.source(true, cx))
+            .children(
+                self.transfer
+                    .candidates
+                    .iter()
+                    .enumerate()
+                    .map(|(i, path)| {
+                        let source = path.clone();
+                        Button::new(("restore-source", i))
+                            .w_full()
+                            .label(path.display().to_string())
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.transfer.source = Some(source.clone());
+                                this.transfer.candidates.clear();
+                                this.failure = None;
+                                cx.notify();
+                            }))
+                    }),
+            )
             .child(self.field("app_password", &self.fields.password, true, cx))
             .child(
                 self.confirm("restore_backup", cx)

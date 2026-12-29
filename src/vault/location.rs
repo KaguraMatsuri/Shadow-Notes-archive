@@ -28,9 +28,21 @@ impl Location {
     }
 
     pub(super) fn remember(&mut self, head: &[u8]) {
-        if self.path.is_some() {
-            self.expected = Some(store::digest(head));
-        }
+        self.expected = Some(store::digest(head));
+    }
+
+    pub(super) fn publish(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
+        store::atomic_checked(path, bytes, || {
+            self.check().context("storage_offline")?;
+            if let Some(expected) = &self.expected {
+                ensure!(&store::file_digest(path)? == expected, "conflict");
+            } else {
+                ensure!(!path.try_exists()?, "conflict");
+            }
+            Ok(())
+        })?;
+        self.remember(bytes);
+        Ok(())
     }
 
     // Lock the directory itself so the lock survives atomic head replacement.
@@ -67,6 +79,17 @@ impl Location {
 }
 
 impl Vault {
+    // Only back up the exact head whose object set we have in memory.
+    pub(super) fn active_head(&self) -> Result<Vec<u8>> {
+        let path = self.head_path()?;
+        ensure!(path.symlink_metadata()?.is_file(), "invalid_data");
+        let head = fs::read(path)?;
+        ensure!(
+            self.location().expected.as_ref() == Some(&store::digest(&head)),
+            "conflict"
+        );
+        Ok(head)
+    }
     pub(super) fn location(&self) -> MutexGuard<'_, Location> {
         self.location.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -87,10 +110,10 @@ impl Vault {
             parent.is_dir() && !parent.starts_with(&source) && !parent.starts_with(&self.dir),
             "invalid_target"
         );
+        let head = self.active_head()?;
         if source != self.dir && source.parent() == Some(&parent) {
             return Ok(());
         }
-        let head = fs::read(self.head_path()?)?;
         let objects = room.catalog.objects();
         let temp = tempfile::Builder::new()
             .prefix("")
@@ -105,6 +128,10 @@ impl Vault {
         let mut targets = room.targets.clone().context("backup_failed")?;
         let count = targets.folders.len();
         targets.folders.retain(|p| p != &parent);
+        targets.validate_layout(&path)?;
+        if let Some(privacy) = room.binding.as_ref().and_then(|b| b.privacy.as_ref()) {
+            privacy.validate_targets(&targets, &path)?;
+        }
         for hash in &objects {
             let from = store::object_path(&source, hash, true)?;
             ensure!(from.symlink_metadata()?.is_file(), "invalid_data");
@@ -167,7 +194,7 @@ impl Vault {
         let durable = File::open(&self.dir).and_then(|f| f.sync_all()).is_ok()
             && fs::read(&dest).is_ok_and(|bytes| bytes == head)
             && fs::read(source.join("current")).is_ok_and(|bytes| bytes == head);
-        self.schedule(room, head);
+        self.schedule(room, head, false);
         // After publication never roll back or recursively delete a user directory.
         ensure!(durable, "storage_error");
         fs::remove_file(source.join("current")).context("storage_error")?;
@@ -237,6 +264,44 @@ mod tests {
         v.relocate(other.path())?;
         assert!(!dir.exists());
         v.verify()
+    }
+    #[test]
+    fn physical_directory_and_external_head_are_guarded() -> Result<()> {
+        let local = tempfile::tempdir()?;
+        let cloud = tempfile::tempdir()?;
+        let backup = tempfile::tempdir()?;
+        let v = Vault::open(local.path())?;
+        v.create("fixture", Tier::Low)?;
+        let old = fs::read(v.storage_path().join("current"))?;
+        let note = v.save(&Note::default())?;
+        v.relocate(cloud.path())?;
+        assert!(Vault::open(v.storage_path()).is_err());
+        let current = v.storage_path().join("current");
+        let head = fs::read(&current)?;
+        let config = Targets {
+            folders: vec![backup.path().canonicalize()?],
+            webdav: None,
+        };
+        v.set_targets(config.clone())?;
+        store::atomic(&current, &old)?;
+        assert!(v.save(&note).is_err());
+        assert!(v.retry_backup().is_err());
+        assert!(v.set_targets(Targets::default()).is_err());
+        assert_eq!(v.targets()?.folders, config.folders);
+        assert_eq!(fs::read(&current)?, old);
+        store::atomic(&current, &head)?;
+        v.save(&note)?;
+        let offline = cloud.path().join("offline");
+        fs::rename(v.storage_path(), &offline)?;
+        assert!(v.relocate(cloud.path()).is_err());
+        assert!(v.set_targets(Targets::default()).is_err());
+        fs::rename(&offline, v.storage_path())?;
+        drop(v);
+        let v = Vault::open(local.path())?;
+        v.unlock("fixture")?;
+        assert_eq!(v.targets()?.folders, config.folders);
+        assert!(Vault::open(v.storage_path()).is_err());
+        Ok(())
     }
     #[test]
     fn relocate_rejects_corruption() -> Result<()> {

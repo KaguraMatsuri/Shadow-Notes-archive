@@ -35,8 +35,21 @@ impl Vault {
             return Ok(None);
         }
         let original = fs::read(self.dir.join(store::HEAD))?;
-        let room = Room::decrypt(&original, Unlock::Password(password))?;
+        let mut room = Room::decrypt(&original, Unlock::Password(password))?;
         ensure!(!room.v2(), "invalid_data");
+        // An incomplete V1 restore remains readable in its original format.
+        // Never drop missing references or publish an incomplete upgrade.
+        for row in room.catalog.rows.values() {
+            for hash in &row.files {
+                if !store::path(&self.dir, hash)?.try_exists()? {
+                    room.preload(&self.dir)?;
+                    room.targets = self.load_targets(&room.root);
+                    self.location().remember(&original);
+                    *guard = State::Active(Box::new(room));
+                    return Ok(None);
+                }
+            }
+        }
         let migration = Migration {
             objects: room.catalog.objects(),
             todo: room.catalog.rows.keys().rev().cloned().collect(),
@@ -201,7 +214,8 @@ impl Migration {
                 }
             }
         }
-        vault.schedule(room, head);
+        vault.location().remember(&head);
+        vault.schedule(room, head, false);
         Ok(())
     }
 }

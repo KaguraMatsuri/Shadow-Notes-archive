@@ -80,7 +80,7 @@ fn render(
                 .filter(|id| uuid::Uuid::try_parse(id).is_ok())
             {
                 files.insert(id.to_owned());
-                output.push_str(&format!("[{id}](attachment:{id})"));
+                output.push_str(&crate::reference(id));
             } else {
                 warnings.insert("import_missing_attachment");
             }

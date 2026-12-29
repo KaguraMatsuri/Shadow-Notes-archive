@@ -235,7 +235,19 @@ mod tests {
                 .is_err()
         );
         let file = &saved.attachments[0].id;
+        let old = vault.open_media(id, file, None)?;
+        let ids = [id.to_owned()].into();
+        vault.change_notes(&ids, &NoteAction::ReadOnly(true))?;
+        assert!(vault.remove_attachment(id, file).is_err());
+        assert!(
+            vault
+                .protect(id, Some(file), None, Some("no"), Tier::Low)
+                .is_err()
+        );
+        assert_eq!(vault.read(id, None)?.body, saved.body);
+        vault.change_notes(&ids, &NoteAction::ReadOnly(false))?;
         vault.protect(id, Some(file), None, Some("private"), Tier::Low)?;
+        assert!(old.read(0..1).is_err());
         assert!(vault.open_media(id, file, None).is_err());
         let media = vault.open_media(id, file, Some("private"))?;
         assert_eq!(&*media.read(1048574..1048578)?, &[42; 4]);

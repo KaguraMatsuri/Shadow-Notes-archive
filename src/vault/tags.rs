@@ -176,18 +176,31 @@ impl Vault {
         }
         if let TagChange::Delete(id) = &change {
             child_parent = next.folders.get(id).context("not_found")?.parent.clone();
+            // Keep the original General behavior outside protected subtrees.
+            let protected = next.parent_key(&room.root, child_parent.as_deref())? != &room.root;
             for row in next.rows.values_mut() {
                 if row.entry.folder_id.as_ref() == Some(id) {
-                    row.entry.folder_id = None;
+                    row.entry.folder_id = if protected {
+                        child_parent.clone()
+                    } else {
+                        None
+                    };
                 }
             }
         }
         Self::edit_nodes(&mut next.folders, change, child_parent)?;
         next.validate_folders()?;
+        let mut obsolete = vec![];
         if !next.locks.is_empty() {
-            next.rebind(&room.catalog, &room.root)?;
+            for id in next.rebind(&room.catalog, &room.root)? {
+                obsolete.push(self.touch_record_in(room, &room.catalog, &id)?.0);
+            }
         }
-        room.commit(self, next, None)
+        room.commit(self, next, None)?;
+        for path in obsolete {
+            let _ = fs::remove_file(path);
+        }
+        Ok(())
     }
     fn edit_nodes(
         nodes: &mut BTreeMap<String, Tag>,

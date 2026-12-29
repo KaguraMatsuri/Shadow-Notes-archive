@@ -632,7 +632,16 @@ fn remarks_follow_the_note_and_save_independently(cx: &mut TestAppContext) {
     let saved = vault.read(&id, None).unwrap();
     assert_eq!(saved.remarks, "first\nsecond");
     assert_eq!(saved.body, "body");
-    assert_eq!(vault.list().unwrap()[0].preview, "first second");
+    assert_eq!(
+        vault
+            .list()
+            .unwrap()
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap()
+            .preview,
+        "first second"
+    );
     cx.update_window(handle.into(), |_, window, cx| {
         desktop.update(cx, |v, cx| v.focus_note(saved.clone(), window, cx));
         window.render_frame(cx);
@@ -1682,5 +1691,178 @@ fn storage_move_requires_confirmation(cx: &mut TestAppContext) {
             v.vault.verify().unwrap();
         })
         .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn offline_lock_and_retry_keep_the_current_draft(cx: &mut TestAppContext) {
+    let local = tempfile::tempdir().unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::open(local.path()).unwrap());
+    vault.create("fixture", Tier::Low).unwrap();
+    let note = vault.save(&Default::default()).unwrap();
+    let id = note.entry.id.clone();
+    vault.relocate(disk.path()).unwrap();
+    let root = vault.storage_path();
+    let hidden = disk.path().join("offline");
+    cx.update(init_ui);
+    let mut view = None;
+    let handle = cx.open_window(size(px(1180.), px(780.)), |w, cx| {
+        let d = cx.new(|cx| Desktop::new(vault.clone(), "en_US".into(), w, cx));
+        view = Some(d.clone());
+        Root::new(d, w, cx)
+    });
+    let d = view.unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        cx.set_reduce_motion(true);
+        d.update(cx, |v, cx| {
+            v.unlocked = true;
+            v.go(Page::Library, w, cx);
+            v.refresh(cx);
+            v.focus_note(note, w, cx);
+        });
+        w.render_frame(cx);
+        let field = d.read(cx).draft.as_ref().unwrap().body.entity_id();
+        w.click(("input", field), cx);
+        w.input("unsaved", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    std::fs::rename(&root, &hidden).unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("lock", cx);
+        w.render_frame(cx);
+        assert!(!d.read(cx).unlocked && d.read(cx).draft.is_none());
+        assert!(d.read(cx).entries.is_empty() && w.try_find("new_note").is_none());
+        assert!(vault.list().is_err());
+        assert!(!d.update(cx, |v, cx| v.prepare_exit(cx)));
+    })
+    .unwrap();
+    for password in ["wrong", "fixture"] {
+        cx.update_window(handle.into(), |_, w, cx| {
+            w.render_frame(cx);
+            let pw = d.read(cx).fields.password.clone();
+            pw.update(cx, |p, cx| p.set_value(password, w, cx));
+            w.click("unlock", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(vault.list().is_ok(), password == "fixture");
+    }
+    std::fs::rename(&hidden, &root).unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("retry-save", cx);
+        assert!(d.read(cx).failure.is_none());
+        w.click("lock", cx);
+        assert!(d.read(cx).paused.is_none() && !d.read(cx).unlocked);
+    })
+    .unwrap();
+    vault.unlock("fixture").unwrap();
+    std::fs::rename(&root, &hidden).unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        d.update(cx, |v, cx| {
+            v.unlocked = true;
+            v.go(Page::Library, w, cx);
+            v.refresh(cx);
+            v.select_note(&id, w, cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    std::fs::rename(&hidden, &root).unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(d.read(cx).failure.is_some());
+        w.click("retry-save", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, _, cx| {
+        assert_eq!(d.read(cx).draft.as_ref().unwrap().note.body, "unsaved");
+        assert!(d.read(cx).failure.is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn narrow_toolbar_and_batch_edits(cx: &mut TestAppContext) {
+    use shadow_notes::{NoteAction, TagChange};
+    cx.update(init_ui);
+    let dir = tempfile::tempdir().unwrap();
+    let vault = Arc::new(Vault::open(dir.path()).unwrap());
+    vault.create("fixture", Tier::Low).unwrap();
+    vault
+        .change_folder(TagChange::Create {
+            name: "A".into(),
+            parent: None,
+        })
+        .unwrap();
+    let folder = vault.folders().unwrap()[0].id.clone();
+    for (width, action) in [
+        (280, NoteAction::Archive(true)),
+        (240, NoteAction::Trash(true)),
+        (200, NoteAction::Folder(Some(folder))),
+    ] {
+        let note = vault.save(&Default::default()).unwrap();
+        let id = note.entry.id.clone();
+        let mut view = None;
+        let handle = cx.open_window(size(px(900.), px(580.)), |w, cx| {
+            let d = cx.new(|cx| Desktop::new(vault.clone(), "de_DE".into(), w, cx));
+            view = Some(d.clone());
+            Root::new(d, w, cx)
+        });
+        let d = view.unwrap();
+        cx.update_window(handle.into(), |_, w, cx| {
+            cx.set_reduce_motion(true);
+            d.update(cx, |v, cx| {
+                v.unlocked = true;
+                v.list_options.appearance.sidebar = width;
+                v.list_options.appearance.list = 320;
+                v.go(Page::Library, w, cx);
+                v.refresh(cx);
+                v.focus_note(note, w, cx);
+            });
+            w.render_frame(cx);
+            let button = w.find(if width == 280 {
+                "more"
+            } else {
+                "move_to_trash"
+            });
+            assert!(button.visible() && button.bounds().right() <= px(900.));
+            let field = d.read(cx).draft.as_ref().unwrap().body.entity_id();
+            w.click(("input", field), cx);
+            w.input("before", cx);
+            d.update(cx, |v, cx| {
+                v.batch([id.clone()].into(), action.clone(), w, cx)
+            });
+            w.render_frame(cx);
+            assert!(d.read(cx).busy);
+            w.input("late", cx);
+            assert_eq!(
+                d.read(cx)
+                    .draft
+                    .as_ref()
+                    .unwrap()
+                    .body
+                    .read(cx)
+                    .value()
+                    .as_ref(),
+                "before"
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        vault.lock().unwrap();
+        vault.unlock("fixture").unwrap();
+        let persisted = vault.read(&id, None).unwrap();
+        assert_eq!(persisted.body, "before");
+        assert!(match action {
+            NoteAction::Archive(a) => persisted.entry.archived == a,
+            NoteAction::Trash(t) => persisted.entry.trashed == t,
+            NoteAction::Folder(f) => persisted.entry.folder_id == f,
+            _ => false,
+        });
     }
 }

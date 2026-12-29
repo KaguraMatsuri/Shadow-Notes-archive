@@ -82,18 +82,22 @@ impl Targets {
         let mut seen = BTreeSet::new();
         for folder in &mut self.folders {
             let f = folder.canonicalize().context("invalid_target")?;
-            ensure!(
-                f.is_dir()
-                    && !f.starts_with(dir)
-                    && !dir.starts_with(f.join(FOLDER))
-                    && !dir.starts_with(f.join(FOLDER_V2))
-                    && seen.insert(f.clone()),
-                "invalid_target"
-            );
+            ensure!(f.is_dir() && seen.insert(f.clone()), "invalid_target");
             *folder = f;
         }
         if let Some(w) = &self.webdav {
             w.base(false)?;
+        }
+        self.validate_layout(dir)
+    }
+    pub fn validate_layout(&self, dir: &Path) -> Result<()> {
+        for folder in &self.folders {
+            ensure!(
+                !folder.starts_with(dir)
+                    && !dir.starts_with(folder.join(FOLDER))
+                    && !dir.starts_with(folder.join(FOLDER_V2)),
+                "invalid_target"
+            );
         }
         Ok(())
     }
@@ -187,6 +191,7 @@ impl Destination {
 }
 struct Shared {
     latest: Arc<Snapshot>,
+    verify: bool,
     state: BackupState,
 }
 struct Worker {
@@ -195,10 +200,11 @@ struct Worker {
     signal: SyncSender<()>,
 }
 impl Worker {
-    fn new(dir: PathBuf, dest: Destination, latest: Arc<Snapshot>) -> Self {
+    fn new(dir: PathBuf, dest: Destination, latest: Arc<Snapshot>, verify: bool) -> Self {
         let (signal, recv) = mpsc::sync_channel(1);
         let shared = Arc::new(Mutex::new(Shared {
             latest,
+            verify,
             state: BackupState::Pending,
         }));
         let target = dest.clone();
@@ -218,18 +224,19 @@ impl Worker {
                         }
                     }
                 }
-                let snapshot = {
+                let (snapshot, verify) = {
                     let Ok(mut slot) = state.lock() else { return };
                     slot.state = BackupState::Writing;
-                    slot.latest.clone()
+                    (slot.latest.clone(), slot.verify)
                 };
-                let result = push(&dir, &target, &snapshot);
+                let result = push(&dir, &target, &snapshot, verify);
                 let Ok(mut slot) = state.lock() else { return };
                 if !Arc::ptr_eq(&slot.latest, &snapshot) {
                     retry = None;
                     continue;
                 }
                 if result.is_ok() {
+                    slot.verify = false;
                     slot.state = BackupState::Saved;
                     retry = None;
                 } else {
@@ -245,8 +252,10 @@ impl Worker {
             signal,
         }
     }
-    fn enqueue(&self, snapshot: Arc<Snapshot>) {
+    fn enqueue(&self, snapshot: Arc<Snapshot>, verify: bool) {
         if let Ok(mut slot) = self.shared.lock() {
+            // A later autosave must not downgrade an unfinished manual check.
+            slot.verify |= verify;
             slot.latest = snapshot;
             slot.state = BackupState::Pending;
             let _ = self.signal.try_send(());
@@ -263,7 +272,7 @@ impl Replicas {
     }
     // The encrypted head is also the durable work queue. On the next unlock
     // every configured destination is reconciled against its local receipt.
-    pub fn update(&self, dir: &Path, targets: &Targets, snapshot: Snapshot) {
+    pub fn update(&self, dir: &Path, targets: &Targets, snapshot: Snapshot, verify: bool) {
         let snapshot = Arc::new(snapshot);
         let mut workers = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut old = std::mem::take(&mut *workers);
@@ -277,10 +286,10 @@ impl Replicas {
             let name = dest.name();
             let worker =
                 if let Some(worker) = old.remove(&name).filter(|worker| worker.dest == dest) {
-                    worker.enqueue(snapshot.clone());
+                    worker.enqueue(snapshot.clone(), verify);
                     worker
                 } else {
-                    Worker::new(dir.to_owned(), dest, snapshot.clone())
+                    Worker::new(dir.to_owned(), dest, snapshot.clone(), verify)
                 };
             workers.insert(name, worker);
         }
@@ -320,6 +329,42 @@ impl Dav {
         ensure!(result.status() == StatusCode::OK, "storage_error");
         Ok(result)
     }
+    fn matches(response: Response, size: u64, digest: &str) -> Result<bool> {
+        use sha2::Digest;
+        let mut hash = sha2::Sha256::default();
+        let count = io::copy(&mut response.take(size.saturating_add(1)), &mut hash)?;
+        Ok(count == size && hex::encode(hash.finalize()) == digest)
+    }
+    fn reconcile(&self, name: &str, path: &Path, digest: &str, owned: bool) -> Result<()> {
+        let size = path.metadata()?.len();
+        let response = self.request(Method::GET, name)?.send()?;
+        match response.status() {
+            StatusCode::NOT_FOUND => self.put_object(name, path, digest)?,
+            StatusCode::OK => {
+                let etag = response.headers().get(ETAG).cloned();
+                if Self::matches(response, size, digest)? {
+                    return Ok(());
+                }
+                // Only replace a previously owned, unchanged damaged object.
+                ensure!(owned && store::file_digest(path)? == digest, "conflict");
+                let etag = etag
+                    .filter(|value| value.as_bytes().starts_with(b"\""))
+                    .context("conflict")?;
+                let result = self
+                    .request(Method::PUT, name)?
+                    .header(IF_MATCH, etag)
+                    .body(Body::sized(File::open(path)?, size))
+                    .send()?;
+                ensure!(result.status().is_success(), "conflict");
+            }
+            _ => anyhow::bail!("storage_error"),
+        }
+        ensure!(
+            Self::matches(self.get(name)?, size, digest)?,
+            "invalid_data"
+        );
+        Ok(())
+    }
     fn put_object(&self, name: &str, path: &Path, digest: &str) -> Result<()> {
         let temp = format!(".{}.part", Uuid::new_v4());
         let result = (|| {
@@ -332,20 +377,17 @@ impl Dav {
                 .send()?;
             ensure!(response.status().is_success(), "storage_error");
             // Verify storage, not just the server's acknowledgement of the PUT.
-            let mut check = self.get(&temp)?;
-            let mut hash = sha2::Sha256::default();
-            use sha2::Digest;
-            io::copy(&mut (&mut check).take(size + 1), &mut hash)?;
-            ensure!(hex::encode(hash.finalize()) == digest, "invalid_data");
+            ensure!(
+                Self::matches(self.get(&temp)?, size, digest)?,
+                "invalid_data"
+            );
             let moved = self
                 .request(Method::from_bytes(b"MOVE")?, &temp)?
                 .header("Destination", self.base.join(name)?.as_str())
                 .header("Overwrite", "F")
                 .send()?;
             if moved.status() == StatusCode::PRECONDITION_FAILED {
-                let mut hash = sha2::Sha256::default();
-                io::copy(&mut self.get(name)?.take(size + 1), &mut hash)?;
-                ensure!(hex::encode(hash.finalize()) == digest, "conflict");
+                ensure!(Self::matches(self.get(name)?, size, digest)?, "conflict");
                 let _ = self.request(Method::DELETE, &temp)?.send();
             } else {
                 ensure!(moved.status().is_success(), "storage_error");
@@ -358,6 +400,32 @@ impl Dav {
         result
     }
 }
+// Inspect only the selected directory and recognized children. A former
+// backup and a moved primary may coexist.
+pub fn local_candidates(folder: &Path) -> Result<Vec<PathBuf>> {
+    ensure!(folder.symlink_metadata()?.is_dir(), "invalid_target");
+    let mut paths = Vec::new();
+    if folder.join(store::head(true)).try_exists()? || folder.join(store::HEAD).try_exists()? {
+        paths.push(folder.to_owned());
+    }
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let legacy = name == FOLDER;
+        if (legacy
+            || name == FOLDER_V2
+            || (name.len() == 32 && name.bytes().all(|c| c.is_ascii_alphanumeric())))
+            && entry.file_type()?.is_dir()
+            && entry.path().join(store::head(!legacy)).try_exists()?
+        {
+            paths.push(entry.path());
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
 pub(crate) enum Source {
     Local(PathBuf, bool),
     Remote(Box<Dav>),
@@ -368,17 +436,9 @@ struct Current {
 }
 impl Source {
     pub fn local(folder: &Path) -> Result<Self> {
-        let dir = if folder
-            .join(FOLDER_V2)
-            .join(store::head(true))
-            .try_exists()?
-        {
-            folder.join(FOLDER_V2)
-        } else if folder.join(FOLDER).is_dir() {
-            folder.join(FOLDER)
-        } else {
-            folder.to_owned()
-        };
+        let mut candidates = local_candidates(folder)?;
+        ensure!(candidates.len() <= 1, "invalid_target");
+        let dir = candidates.pop().unwrap_or_else(|| folder.to_owned());
         ensure!(dir.symlink_metadata()?.is_dir(), "invalid_target");
         let v2 = dir.join(store::head(true)).try_exists()?;
         Ok(Self::Local(dir, v2))
@@ -564,7 +624,7 @@ struct Receipt {
     revision: u64,
 }
 
-fn push(dir: &Path, target: &Destination, s: &Snapshot) -> Result<()> {
+fn push(dir: &Path, target: &Destination, s: &Snapshot, verify: bool) -> Result<()> {
     let folder = match &s.privacy {
         Some(private) => private.folder()?,
         None => folder_name(s.v2),
@@ -633,7 +693,8 @@ fn push(dir: &Path, target: &Destination, s: &Snapshot) -> Result<()> {
                 let object = root.join(name);
                 if object.try_exists()? {
                     ensure!(object.symlink_metadata()?.is_file(), "invalid_data");
-                    if ack.owned.contains(hash)
+                    if !verify
+                        && ack.owned.contains(hash)
                         && object.metadata()?.len() == source.metadata()?.len()
                     {
                         continue;
@@ -650,6 +711,10 @@ fn push(dir: &Path, target: &Destination, s: &Snapshot) -> Result<()> {
                 tmp.persist(object)?;
             }
             Source::Remote(dav) => {
+                if verify {
+                    dav.reconcile(&name, &source, hash, ack.owned.contains(hash))?;
+                    continue;
+                }
                 if actual.is_some() && ack.owned.contains(hash) {
                     continue;
                 }
@@ -664,6 +729,9 @@ fn push(dir: &Path, target: &Destination, s: &Snapshot) -> Result<()> {
     persist(&ack)?;
     if actual.as_deref() != Some(&expected) {
         dest.commit(current.as_ref(), &s.head)?;
+    }
+    if verify {
+        ensure!(dest.head()? == s.head, "conflict");
     }
     for stale in ack.owned.difference(&s.objects) {
         dest.remove(stale)?;
@@ -711,14 +779,14 @@ mod tests {
             }
             Ok(entries)
         };
-        push(dir.path(), &first, &snapshot)?;
+        push(dir.path(), &first, &snapshot, false)?;
         let paths = receipts()?;
         assert_eq!(paths.len(), 1);
         let path = &paths[0];
         let original = fs::read(path)?;
         assert!(serde_json::from_slice::<Receipt>(&original).is_err());
         assert!(!original.windows(hash.len()).any(|w| w == hash.as_bytes()));
-        push(dir.path(), &second, &snapshot)?;
+        push(dir.path(), &second, &snapshot, false)?;
         let another = receipts()?.into_iter().find(|other| other != path).unwrap();
         let mut corrupt = original.clone();
         corrupt[0] ^= 1;
@@ -732,12 +800,12 @@ mod tests {
             serde_json::to_vec(&Receipt::default())?,
         ] {
             fs::write(path, data)?;
-            assert!(push(dir.path(), &first, &snapshot).is_err());
+            assert!(push(dir.path(), &first, &snapshot, false).is_err());
             assert_eq!(fs::read(root.join("current"))?, b"first");
             assert!(root.join(&hash).exists());
         }
         fs::write(path, original)?;
-        push(dir.path(), &first, &snapshot)?;
+        push(dir.path(), &first, &snapshot, true)?;
         assert_eq!(fs::read(root.join("current"))?, b"next");
         assert!(!root.join(&hash).exists());
         assert!(b.path().join(&folder).join(hash).exists());
