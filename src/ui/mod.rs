@@ -222,6 +222,8 @@ struct Desktop {
     busy: bool,
     attachment_job: Option<Arc<shadow_notes::AttachmentTransfer>>,
     moving_storage: bool,
+    folder_hover: Option<(String, i8)>,
+    system_enabled: bool,
     folder_touch: bool,
     #[cfg(target_os = "macos")]
     touch_available: bool,
@@ -308,6 +310,8 @@ impl Desktop {
             busy: false,
             attachment_job: None,
             moving_storage: false,
+            folder_hover: None,
+            system_enabled: false,
             folder_touch: false,
             #[cfg(target_os = "macos")]
             touch_available: false,
@@ -516,6 +520,9 @@ impl Desktop {
             }
             _ => false,
         };
+        self.system_enabled = self
+            .system_item(&page)
+            .is_some_and(|item| self.vault.system_enabled(&item));
         self.page = page;
         self.focus.focus(window, cx);
         match &self.page {
@@ -740,6 +747,8 @@ impl Desktop {
             | "invalid_password"
             | "password_required"
             | "storage_offline"
+            | "system_failed"
+            | "folder_locked_move"
             | "touch_failed"
             | "authentication_failed"
             | "invalid_data"

@@ -2392,3 +2392,32 @@ fn narrow_toolbar_and_batch_edits(cx: &mut TestAppContext) {
         });
     }
 }
+
+#[gpui_kit::test]
+fn drag_folder_sidebar(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    let vault = cx.update(|cx| view.read(cx).vault.clone());
+    for name in ["A", "B"] {
+        vault
+            .change_folder(shadow_notes::TagChange::Create {
+                name: name.into(),
+                parent: None,
+            })
+            .unwrap();
+    }
+    for offset in [13., 0., -78.] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| v.refresh(cx));
+            window.render_frame(cx);
+            let from = window.find(("folder-node", 1usize)).bounds().center();
+            let mut to = window.find(("folder-node", 0usize)).bounds().center();
+            to.y -= px(offset);
+            window.drag(from, to, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let nodes = vault.folders().unwrap();
+        assert_eq!(nodes[0].name, "B");
+        assert_eq!(nodes[1].parent.is_some(), offset == 0.);
+    }
+}

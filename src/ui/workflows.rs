@@ -138,7 +138,7 @@ pub(super) enum Picker {
     ImportFile,
     ImportDirectory,
     Restore,
-    Export(AttachmentRef),
+    Export(AttachmentRef, bool),
 }
 
 impl Desktop {
@@ -581,7 +581,7 @@ impl Desktop {
                 );
             }
             Page::Media(file) => self.preview_file(file, window, cx),
-            Page::Export(file) => self.pick(Picker::Export(file), window, cx),
+            Page::Export(file) => self.pick(Picker::Export(file, false), window, cx),
             Page::RemoveAttachment(file) => {
                 let Some(id) = self.active_id() else {
                     return;
@@ -711,6 +711,84 @@ impl Desktop {
             }
             Page::Import => self.import(window, cx),
             _ => {}
+        }
+    }
+
+    pub(super) fn system_item(&self, page: &Page) -> Option<shadow_notes::SystemItem> {
+        use shadow_notes::SystemItem;
+        Some(match page {
+            Page::FolderPassword(id) | Page::UnlockFolder(id) => SystemItem::Folder(id.clone()),
+            Page::NotePassword => SystemItem::Note(self.active_id()?),
+            Page::UnlockNote(id) => SystemItem::Note(id.clone()),
+            Page::Media(f) | Page::Export(f) | Page::AttachmentPassword(f) if f.protected => {
+                SystemItem::Attachment(self.active_id()?, f.id.clone())
+            }
+            _ => return None,
+        })
+    }
+
+    pub(super) fn toggle_system(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(item) = self.system_item(&self.page) else {
+            return;
+        };
+        let password = Zeroizing::new(self.fields.old.read(cx).value().to_string());
+        if password.is_empty() {
+            self.problem("password_required", cx);
+            return;
+        }
+        self.work(
+            window,
+            cx,
+            "system_failed",
+            move |v| v.set_system_unlock(&item, &password, enabled),
+            move |this, (), window, cx| {
+                this.system_enabled = enabled;
+                this.fields
+                    .old
+                    .update(cx, |field, cx| field.set_value("", window, cx));
+            },
+        );
+    }
+
+    pub(super) fn unlock_system(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.system_enabled || !self.unlocked {
+            return;
+        }
+        match self.page.clone() {
+            Page::UnlockFolder(id) => self.work(
+                window,
+                cx,
+                "system_failed",
+                {
+                    let source = id.clone();
+                    move |v| v.unlock_folder_system(&source)
+                },
+                move |this, (), window, cx| {
+                    this.reset_folder_scope(window, cx);
+                    this.folder = Folder::Directory(id);
+                    this.go(Page::Library, window, cx);
+                    this.refresh(cx);
+                },
+            ),
+            Page::UnlockNote(id) => self.work(
+                window,
+                cx,
+                "system_failed",
+                move |v| v.read_system(&id),
+                |this, note, window, cx| {
+                    this.go(Page::Library, window, cx);
+                    this.focus_note(note, window, cx);
+                    this.refresh(cx);
+                },
+            ),
+            Page::Media(file) => self.preview_file_with(file, true, window, cx),
+            Page::Export(file) => self.pick(Picker::Export(file, true), window, cx),
+            _ => (),
         }
     }
 
@@ -1024,7 +1102,7 @@ impl Desktop {
                 Picker::ImportDirectory | Picker::BackupFolder | Picker::Restore => {
                     picker.pick_folder().await
                 }
-                Picker::Export(file) => {
+                Picker::Export(file, _) => {
                     let name = std::path::Path::new(&file.name)
                         .file_name()
                         .and_then(|name| name.to_str())
@@ -1081,7 +1159,7 @@ impl Desktop {
                     }
                     Picker::ImportDirectory => this.transfer.attachments = Some(path),
                     Picker::BackupFolder => this.confirm_storage(path, window, cx),
-                    Picker::Export(file) => {
+                    Picker::Export(file, system) => {
                         let Some(id) = this.active_id() else {
                             return;
                         };
@@ -1090,6 +1168,9 @@ impl Desktop {
                             window,
                             cx,
                             move |v, task| {
+                                if system {
+                                    return v.export_attachment_system(&id, &file.id, &path, task);
+                                }
                                 v.export_attachment_tracked(
                                     &id,
                                     &file.id,

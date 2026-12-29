@@ -172,6 +172,25 @@ impl Reader {
         Ok((owner.to_owned(), key))
     }
 
+    pub(in crate::vault) fn export_part(
+        &self,
+        owner: &str,
+        id: &str,
+        key: &Key,
+        out: &mut tempfile::NamedTempFile,
+        transfer: &crate::AttachmentTransfer,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<()> {
+        let stream = self.main.stream(id)?;
+        self.decode(
+            (owner, id),
+            stream,
+            key,
+            0..stream.size,
+            &mut transfer.track(out, stream.size),
+            cancelled,
+        )
+    }
     pub(in crate::vault) fn read_part(
         &self,
         owner: &str,

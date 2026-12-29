@@ -2,6 +2,8 @@ use super::*;
 
 #[derive(Clone, Serialize, Deserialize, Zeroize)]
 pub(super) struct Tag {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    position: Option<usize>,
     name: String,
     pub(super) parent: Option<String>,
 }
@@ -104,6 +106,7 @@ impl Catalog {
                             self.tags.insert(
                                 id.clone(),
                                 Tag {
+                                    position: None,
                                     name: name.into(),
                                     parent: parent.clone(),
                                 },
@@ -151,8 +154,73 @@ impl Vault {
                 locked: false,
             });
         }
-        list.sort_by(|a, b| a.path.split('/').cmp(b.path.split('/')));
+        // Keep each branch contiguous, even when its parent moves.
+        let mut children = BTreeMap::new();
+        for node in list.drain(..) {
+            children
+                .entry(node.parent.clone())
+                .or_insert_with(Vec::new)
+                .push(node);
+        }
+        for siblings in children.values_mut() {
+            siblings.sort_by(|a, b| {
+                let rank = |t: &TagInfo| nodes[&t.id].position.unwrap_or(usize::MAX);
+                rank(b).cmp(&rank(a)).then_with(|| b.name.cmp(&a.name))
+            });
+        }
+        let mut stack = children.remove(&None).unwrap_or_default();
+        while let Some(node) = stack.pop() {
+            if let Some(mut kids) = children.remove(&Some(node.id.clone())) {
+                stack.append(&mut kids);
+            }
+            list.push(node);
+        }
         Ok(list)
+    }
+    /// None appends to the chosen parent. An anchor is a sibling, never a path.
+    pub fn place_folder(
+        &self,
+        id: &str,
+        parent: Option<String>,
+        anchor: Option<(&str, bool)>,
+    ) -> Result<()> {
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        let mut next = room.catalog.clone();
+        let moved = next.folders.get(id).context("not_found")?.parent != parent;
+        if moved {
+            next.parent_key(&room.root, Some(id))?;
+            next.parent_key(&room.root, parent.as_deref())?;
+            Self::edit_nodes(
+                &mut next.folders,
+                TagChange::Move {
+                    id: id.to_owned(),
+                    parent: parent.clone(),
+                },
+                None,
+            )?;
+            next.validate_folders()?;
+        }
+        let mut siblings: Vec<_> = Self::list_nodes(&next.folders)?
+            .into_iter()
+            .filter(|n| n.parent == parent && n.id != id)
+            .map(|n| n.id)
+            .collect();
+        let at = match anchor {
+            Some((other, after)) => {
+                siblings
+                    .iter()
+                    .position(|v| v == other)
+                    .context("invalid_target")?
+                    + usize::from(after)
+            }
+            None => siblings.len(),
+        };
+        siblings.insert(at, id.to_owned());
+        for (i, sibling) in siblings.iter().enumerate() {
+            next.folders.get_mut(sibling).context("not_found")?.position = Some(i);
+        }
+        self.commit_folders(room, next, moved)
     }
     pub fn change_folder(&self, change: TagChange) -> Result<()> {
         let mut guard = self.state()?;
@@ -190,8 +258,11 @@ impl Vault {
         }
         Self::edit_nodes(&mut next.folders, change, child_parent)?;
         next.validate_folders()?;
+        self.commit_folders(room, next, true)
+    }
+    fn commit_folders(&self, room: &mut Room, mut next: Catalog, rebind: bool) -> Result<()> {
         let mut obsolete = vec![];
-        if !next.locks.is_empty() {
+        if rebind && !next.locks.is_empty() {
             for id in next.rebind(&room.catalog, &room.root)? {
                 obsolete.push(self.touch_record_in(room, &room.catalog, &id)?.0);
             }
@@ -219,6 +290,7 @@ impl Vault {
                 nodes.insert(
                     id.clone(),
                     Tag {
+                        position: None,
                         parent,
                         name: clean(name)?,
                     },

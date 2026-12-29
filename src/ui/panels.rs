@@ -289,7 +289,7 @@ impl Desktop {
                 }
                 if matches!(self.page, Page::UnlockFolder(_)) {
                     #[cfg(target_os = "macos")]
-                    if self.folder_touch && self.touch_available {
+                    if self.folder_touch && self.touch_available && !self.system_enabled {
                         let target = id.clone();
                         panel = panel.child(
                             Button::new("folder-touch-open")
@@ -301,6 +301,7 @@ impl Desktop {
                         );
                     }
                     panel
+                        .when(self.system_enabled, |v| v.child(self.system_button(cx)))
                         .child(self.field("password", &self.fields.password, true, cx))
                         .child(self.confirm("unlock", cx))
                 } else {
@@ -320,6 +321,7 @@ impl Desktop {
                             .child(entry.title.clone()),
                     )
                 })
+                .when(self.system_enabled, |v| v.child(self.system_button(cx)))
                 .child(self.field("note_password", &self.fields.password, true, cx))
                 .child(self.confirm("unlock", cx)),
             Page::Duplicate(id) => v_flex()
@@ -373,6 +375,7 @@ impl Desktop {
                     view = view.child(media.element());
                 } else if file.protected {
                     view = view
+                        .when(self.system_enabled, |v| v.child(self.system_button(cx)))
                         .child(self.field("attachment_password", &self.fields.password, true, cx))
                         .child(self.confirm("unlock", cx));
                 }
@@ -385,6 +388,7 @@ impl Desktop {
                 .when(file.protected, |view| {
                     view.child(self.field("attachment_password", &self.fields.password, true, cx))
                 })
+                .when(self.system_enabled, |v| v.child(self.system_button(cx)))
                 .child(self.confirm("export", cx)),
             Page::RemoveAttachment(file) => v_flex()
                 .gap_3()
@@ -759,6 +763,13 @@ impl Desktop {
         list
     }
 
+    fn system_button(&self, cx: &Context<Self>) -> Button {
+        Button::new("system-open")
+            .label(tr("system_open"))
+            .disabled(self.busy)
+            .on_click(cx.listener(|this, _, window, cx| this.unlock_system(window, cx)))
+    }
+
     fn password_form(&self, cx: &Context<Self>) -> Div {
         let (protected, removable) = match &self.page {
             Page::MasterPassword => (true, false),
@@ -780,7 +791,7 @@ impl Desktop {
                 view.child(self.field("current_password", &self.fields.old, true, cx))
             })
             .when(
-                protected && matches!(self.page, Page::FolderPassword(_)),
+                protected && self.folder_touch && matches!(self.page, Page::FolderPassword(_)),
                 |view| {
                     #[cfg(target_os = "macos")]
                     let view = view.child(
@@ -793,6 +804,25 @@ impl Desktop {
                             })),
                     );
                     view
+                },
+            )
+            .when(
+                protected && !self.folder_touch && self.system_item(&self.page).is_some(),
+                |v| {
+                    v.child(
+                        Checkbox::new("system-enable")
+                            .label(tr("system_enable"))
+                            .checked(self.system_enabled)
+                            .disabled(
+                                self.busy
+                                    || (!self.system_enabled
+                                        && !self.recovery.device.supports_bound()),
+                            )
+                            .on_change(cx.listener(|this, checked, window, cx| {
+                                this.toggle_system(*checked, window, cx)
+                            })),
+                    )
+                    .child(hint(tr("system_hint"), cx))
                 },
             )
             .child(self.new_password("new_password", cx))

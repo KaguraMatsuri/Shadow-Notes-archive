@@ -160,6 +160,45 @@ pub struct Media {
 }
 
 impl Vault {
+    pub fn open_media_system(&self, id: &str, file: &str) -> Result<Media> {
+        self.media_on(id, file, &device::System)
+    }
+    pub(super) fn media_on(
+        &self,
+        id: &str,
+        file: &str,
+        device: &dyn device::Device,
+    ) -> Result<Media> {
+        let (row, parent, owner, key, cancelled) = self.with_system(
+            &SystemItem::Attachment(id.into(), file.into()),
+            device,
+            |room, key| {
+                let loaded = room.cache.get(id).context("locked")?;
+                let part = loaded
+                    .text
+                    .files
+                    .iter()
+                    .find(|p| p.info.id == file)
+                    .context("not_found")?;
+                Ok((
+                    room.catalog.rows[id].clone(),
+                    loaded.key.clone(),
+                    part.owner(id).to_owned(),
+                    key,
+                    room.cancelled.clone(),
+                ))
+            },
+        )?;
+        let reader = codec::Reader::open(&self.storage_path(), &row, &parent)?;
+        ensure!(!cancelled.load(Ordering::Acquire), "locked");
+        Ok(Media {
+            reader,
+            id: file.into(),
+            owner,
+            key,
+            cancelled,
+        })
+    }
     pub fn open_media(&self, id: &str, file: &str, password: Option<&str>) -> Result<Media> {
         let (row, key, cancelled) = {
             let mut guard = self.state()?;
@@ -182,6 +221,47 @@ impl Vault {
     }
 }
 
+impl Vault {
+    pub fn export_attachment_system(
+        &self,
+        id: &str,
+        file: &str,
+        dest: &Path,
+        transfer: &store::AttachmentTransfer,
+    ) -> Result<()> {
+        let parent = dest.parent().context("invalid_target")?.canonicalize()?;
+        ensure!(
+            !parent.starts_with(self.storage_path()) && !parent.starts_with(&self.dir),
+            "invalid_target"
+        );
+        let media = self.open_media_system(id, file)?;
+        self.export_media(media, dest, transfer)
+    }
+    pub(super) fn export_media(
+        &self,
+        media: Media,
+        dest: &Path,
+        transfer: &store::AttachmentTransfer,
+    ) -> Result<()> {
+        ensure!(!dest.try_exists()?, "already_exists");
+        let mut out = tempfile::NamedTempFile::new_in(dest.parent().context("invalid_target")?)?;
+        let stopped = || media.cancelled.load(Ordering::Acquire) || transfer.cancelled();
+        media.reader.export_part(
+            &media.owner,
+            &media.id,
+            &media.key,
+            &mut out,
+            transfer,
+            &stopped,
+        )?;
+        out.as_file().sync_all()?;
+        let _guard = self.state()?;
+        ensure!(!stopped(), "locked");
+        transfer.publish()?;
+        out.persist_noclobber(dest)?;
+        Ok(())
+    }
+}
 impl Media {
     pub fn read(&self, range: Range<u64>) -> Result<Zeroizing<Vec<u8>>> {
         let stopped = || self.cancelled.load(Ordering::Acquire);

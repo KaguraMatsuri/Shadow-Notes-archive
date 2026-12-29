@@ -5,7 +5,7 @@ use tags::Tag;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct FolderLock {
-    envelope: Envelope,
+    pub(super) envelope: Envelope,
     contents: Vec<u8>,
     pub objects: BTreeSet<String>,
     #[serde(skip)]
@@ -19,7 +19,7 @@ struct Contents {
     locks: BTreeMap<String, FolderLock>,
 }
 
-fn context(id: &str) -> String {
+pub(super) fn context(id: &str) -> String {
     format!("shadow/2/folder/{id}")
 }
 
@@ -43,7 +43,7 @@ impl Catalog {
         Ok(root)
     }
 
-    fn outer_key<'a>(&'a self, root: &'a Key, id: &str) -> Result<&'a Key> {
+    pub(super) fn outer_key<'a>(&'a self, root: &'a Key, id: &str) -> Result<&'a Key> {
         self.parent_key(
             root,
             self.folders.get(id).context("not_found")?.parent.as_deref(),
@@ -287,7 +287,7 @@ impl Vault {
         Self::expand_folder(room, id, key)
     }
 
-    fn expand_folder(room: &mut Room, id: &str, key: Key) -> Result<()> {
+    pub(super) fn expand_folder(room: &mut Room, id: &str, key: Key) -> Result<()> {
         let mut catalog = room.catalog.clone();
         catalog.expand(id, key)?;
         let closed = catalog.seal_except(Some(id))?;
@@ -469,6 +469,31 @@ mod tests {
             .id)
     }
 
+    #[test]
+    fn drag_folder_order_and_protection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let v = Vault::open(dir.path())?;
+        v.create("master", Tier::Low)?;
+        let a = folder(&v, "A", None)?;
+        let b = folder(&v, "B", None)?;
+        let c = folder(&v, "C", None)?;
+        v.protect_folder(&b, None, Some("private"), Tier::Low)?;
+        v.place_folder(&b, None, Some((&a, false)))?;
+        assert!(v.place_folder(&a, Some(b.clone()), None).is_err());
+        assert!(v.place_folder(&b, Some(c.clone()), None).is_err());
+        v.unlock_folder(&b, "private")?;
+        v.place_folder(&a, Some(b.clone()), None)?;
+        assert!(v.place_folder(&b, Some(a.clone()), None).is_err());
+        v.lock()?;
+        v.unlock("master")?;
+        v.unlock_folder(&b, "private")?;
+        let nodes = v.folders()?;
+        assert_eq!(nodes[0].id, b);
+        assert_eq!(nodes[1].parent.as_ref(), Some(&b));
+        v.place_folder(&a, None, Some((&c, true)))?;
+        assert_eq!(v.folders()?[2].id, a);
+        Ok(())
+    }
     #[test]
     fn touch_requires_password_and_live_session() -> Result<()> {
         let local = tempfile::tempdir()?;

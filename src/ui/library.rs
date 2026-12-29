@@ -973,6 +973,7 @@ impl Desktop {
         let branches = self.tag_branches(window, cx);
         let gap = f32::from(window.rem_size()) * 0.25;
         let colors = cx.theme();
+        let muted = colors.muted_foreground;
         let mut nav = v_flex()
             .w_full()
             .min_w(px(160.))
@@ -999,7 +1000,7 @@ impl Desktop {
                             .child(NAME),
                     ),
             );
-        let shortcut = |index, folder: Folder, icon| {
+        let shortcut = |index, folder: Folder, icon, cx: &Context<Self>| {
             let count = self
                 .entries
                 .iter()
@@ -1008,8 +1009,8 @@ impl Desktop {
             self.nav_link(index, folder, icon, Some(count), cx)
         };
         nav = nav
-            .child(shortcut(0, Folder::All, Glyph::Notebook))
-            .child(shortcut(1, Folder::Pinned, Glyph::Pin));
+            .child(shortcut(0, Folder::All, Glyph::Notebook, cx))
+            .child(shortcut(1, Folder::Pinned, Glyph::Pin, cx));
         nav = nav.child(
             h_flex()
                 .px_3()
@@ -1028,6 +1029,9 @@ impl Desktop {
         if !self.folders.is_empty() {
             let mut list = v_flex()
                 .id("folders")
+                .on_drop(cx.listener(|this, drag: &FolderDrag, window, cx| {
+                    this.drop_folder(&drag.0, None, None, window, cx);
+                }))
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll();
@@ -1055,9 +1059,87 @@ impl Desktop {
                 };
                 let weak = cx.weak_entity();
                 let id = node.id.clone();
+                let source = node.id.clone();
+                let target = node.id.clone();
+                let hover = node.id.clone();
+                let parent = node.parent.clone();
+                let zone = self
+                    .folder_hover
+                    .as_ref()
+                    .filter(|(id, _)| cx.has_active_drag() && *id == node.id)
+                    .map(|(_, z)| *z);
+                let gap = gpui_kit::base::transition(
+                    (format!("folder-gap:{}", node.id), "space"),
+                    zone.unwrap_or_default() as f32,
+                    gpui_kit::base::Transition::new(motion::HOVER),
+                    window,
+                    cx,
+                );
+                let blue = rgb(0x1680ff);
                 list = list.child(
                     div()
                         .id(("folder-node", index))
+                        .test_support()
+                        .pt(px((-gap).max(0.) * 5.))
+                        .pb(px(gap.max(0.) * 5.))
+                        .when(zone == Some(-1), |r| r.border_t_2().border_color(blue))
+                        .when(zone == Some(1), |r| r.border_b_2().border_color(blue))
+                        .when(zone == Some(0), |r| r.bg(blue.opacity(0.12)))
+                        .on_drag(FolderDrag(source, node.name.clone()), |item, _, _, cx| {
+                            cx.new(|_| item.clone())
+                        })
+                        .on_drag_move(cx.listener(
+                            move |this, event: &DragMoveEvent<FolderDrag>, _, cx| {
+                                let pos = event.event.position;
+                                if event.bounds.contains(&pos) {
+                                    let y =
+                                        (pos.y - event.bounds.origin.y) / event.bounds.size.height;
+                                    let zone = if y < 0.27 {
+                                        -1
+                                    } else if y > 0.73 {
+                                        1
+                                    } else {
+                                        0
+                                    };
+                                    let next =
+                                        (event.drag(cx).0 != hover).then(|| (hover.clone(), zone));
+                                    if this.folder_hover != next {
+                                        this.folder_hover = next;
+                                        cx.notify();
+                                    }
+                                } else if this
+                                    .folder_hover
+                                    .as_ref()
+                                    .is_some_and(|(id, _)| id == &hover)
+                                {
+                                    this.folder_hover = None;
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                        .on_drop(cx.listener(move |this, drag: &FolderDrag, window, cx| {
+                            cx.stop_propagation();
+                            let zone = this
+                                .folder_hover
+                                .take()
+                                .filter(|(id, _)| id == &target)
+                                .map_or(0, |(_, z)| z);
+                            if target == drag.0 {
+                                cx.notify();
+                                return;
+                            }
+                            if zone == 0 {
+                                this.drop_folder(&drag.0, Some(target.clone()), None, window, cx);
+                            } else {
+                                this.drop_folder(
+                                    &drag.0,
+                                    parent.clone(),
+                                    Some((target.clone(), zone > 0)),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }))
                         .flex_shrink_0()
                         .pl(px(14. * node.path.matches('/').count().min(6) as f32))
                         .child(self.nav_link(index + 5, folder, icon, count, cx))
@@ -1093,7 +1175,7 @@ impl Desktop {
                         }),
                 );
             }
-            nav = nav.child(list);
+            nav = nav.child(list.child(div().h(px(26.)).flex_shrink_0()));
         }
         let mut tags = v_flex()
             .id("tags")
@@ -1161,7 +1243,7 @@ impl Desktop {
                         .flex_1()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.muted_foreground)
+                        .text_color(muted)
                         .child(tr("tags")),
                 )
                 .child(self.goto("new_tag", Glyph::Plus, Page::CreateTag(None), cx)),
@@ -1175,12 +1257,12 @@ impl Desktop {
             ),
         )
         .child(tags)
-        .child(shortcut(2, Folder::Archive, Glyph::Archive))
-        .child(shortcut(3, Folder::Trash, Glyph::Trash))
+        .child(shortcut(2, Folder::Archive, Glyph::Archive, cx))
+        .child(shortcut(3, Folder::Trash, Glyph::Trash, cx))
         .child(
             h_flex()
                 .border_t_1()
-                .border_color(colors.sidebar_border)
+                .border_color(cx.theme().sidebar_border)
                 .p_2()
                 .justify_between()
                 .child(
@@ -2258,6 +2340,50 @@ struct NoteDrag(String, String);
 impl Render for NoteDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div().bg(cx.theme().background).px_2().child(self.1.clone())
+    }
+}
+#[derive(Clone)]
+struct FolderDrag(String, String);
+impl Render for FolderDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().bg(cx.theme().background).px_2().child(self.1.clone())
+    }
+}
+impl Desktop {
+    fn drop_folder(
+        &mut self,
+        id: &str,
+        parent: Option<String>,
+        anchor: Option<(String, bool)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.folder_hover = None;
+        if self.busy || !self.flush(cx) {
+            return;
+        }
+        let id = id.to_owned();
+        self.work(
+            window,
+            cx,
+            "save_failed",
+            move |vault| {
+                vault
+                    .place_folder(
+                        &id,
+                        parent,
+                        anchor.as_ref().map(|(id, after)| (id.as_str(), *after)),
+                    )
+                    .map_err(|e| {
+                        if e.to_string() == "locked" {
+                            anyhow::anyhow!("folder_locked_move")
+                        } else {
+                            e
+                        }
+                    })
+            },
+            |this, (), _, cx| this.refresh(cx),
+        );
     }
 }
 #[derive(Clone)]

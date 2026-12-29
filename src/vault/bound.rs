@@ -257,14 +257,14 @@ impl Vault {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use device::DeviceSecurity;
     use std::time::{Duration, Instant};
 
     // Test only: exercise the storage boundary without requesting OS consent
     // or persisting a device private key in the user's keychain.
-    struct Fixture(Key);
+    pub(in crate::vault) struct Fixture(pub(in crate::vault) Key);
     impl Device for Fixture {
         fn security(&self) -> DeviceSecurity {
             DeviceSecurity::Native

@@ -210,6 +210,15 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.preview_file_with(file, false, window, cx);
+    }
+    pub(super) fn preview_file_with(
+        &mut self,
+        file: AttachmentRef,
+        system: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(draft) = &self.draft else {
             return;
         };
@@ -219,7 +228,7 @@ impl Desktop {
         let size = item.size;
         let note = draft.note.entry.id.clone();
         let password = Zeroizing::new(self.fields.password.read(cx).value().to_string());
-        if file.protected && password.is_empty() {
+        if !system && file.protected && password.is_empty() {
             self.problem("password_required", cx);
             return;
         }
@@ -232,11 +241,15 @@ impl Desktop {
             cx,
             "error_attachment",
             move |vault| {
-                let media = vault.open_media(
-                    &note,
-                    &file.id,
-                    file.protected.then_some(password.as_str()),
-                )?;
+                let media = if system {
+                    vault.open_media_system(&note, &file.id)?
+                } else {
+                    vault.open_media(
+                        &note,
+                        &file.id,
+                        file.protected.then_some(password.as_str()),
+                    )?
+                };
                 if image(&file.name) {
                     return Ok(Loaded::Image(render_image(media, size, 2048, svg)?));
                 }

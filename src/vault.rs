@@ -30,12 +30,14 @@ mod folders;
 mod inline;
 mod location;
 mod migration;
+mod system;
 mod tags;
 #[cfg(test)]
 use crate::store::HEAD;
 pub use codec::ExportedNote;
 pub use inline::{Media, PasteAt, PasteFile, reference, references};
 pub use migration::{MigrationPrompt, UpgradePassword};
+pub use system::SystemItem;
 pub use tags::{TagChange, TagInfo};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1167,7 +1169,16 @@ impl Vault {
         let key = row.key.unlock(&root, &note_context(id), password)?;
         drop(root);
         ensure!(!stopped(), "locked");
-        let text = codec::Reader::open(&self.storage_path(), &row, &key)?.text(&key, &stopped)?;
+        self.finish_read(id, row, key, &stopped)
+    }
+    fn finish_read(
+        &self,
+        id: &str,
+        row: Row,
+        key: Key,
+        stopped: &impl Fn() -> bool,
+    ) -> Result<Note> {
+        let text = codec::Reader::open(&self.storage_path(), &row, &key)?.text(&key, stopped)?;
         let mut guard = self.state()?;
         let room = guard.room()?;
         ensure!(!stopped(), "locked");
@@ -1601,29 +1612,9 @@ impl Vault {
             "invalid_target"
         );
         if room.v2() {
-            let row = room.catalog.rows.get(id).context("not_found")?.clone();
-            let key = loaded.key.clone();
-            let size = part.info.size;
-            let session = room.cancelled.clone();
             drop(guard);
-            ensure!(!dest.try_exists()?, "already_exists");
-            let mut out =
-                tempfile::NamedTempFile::new_in(dest.parent().context("invalid_target")?)?;
-            let stopped = || session.load(Ordering::Acquire) || transfer.cancelled();
-            codec::Reader::open(&self.storage_path(), &row, &key)?.attachment(
-                &key,
-                attachment,
-                password,
-                None,
-                &mut transfer.track(&mut out, size),
-                &stopped,
-            )?;
-            out.as_file().sync_all()?;
-            let _guard = self.state()?;
-            ensure!(!stopped(), "locked");
-            transfer.publish()?;
-            out.persist_noclobber(dest)?;
-            return Ok(());
+            let media = self.open_media(id, attachment, password)?;
+            return self.export_media(media, dest, transfer);
         }
         let context = file_context(part.owner(id), attachment);
         let key = part.key.unlock(&loaded.key, &context, password)?;

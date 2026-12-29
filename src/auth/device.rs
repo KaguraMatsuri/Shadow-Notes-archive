@@ -121,6 +121,10 @@ impl Device for System {
 }
 
 pub(crate) fn bind(dir: &Path, device: &dyn Device, id: &str, key: &Key) -> Result<()> {
+    crate::store::atomic(&dir.join(id), &wrap(device, id, key)?)
+}
+
+pub(crate) fn wrap(device: &dyn Device, id: &str, key: &Key) -> Result<Vec<u8>> {
     let (mut record, secret) = device.enroll()?;
     ensure!(
         (1..=MAX_HANDLE).contains(&record.len()) || record.len() == COMPAT_RECORD,
@@ -128,7 +132,7 @@ pub(crate) fn bind(dir: &Path, device: &dyn Device, id: &str, key: &Key) -> Resu
     );
     let mut bytes = crypto::seal(&secret, &context(id, &record), key.as_slice())?;
     bytes.append(&mut record);
-    crate::store::atomic(&dir.join(id), &bytes)
+    Ok(bytes)
 }
 
 pub(crate) fn release(dir: &Path, device: &dyn Device, id: &str) -> Result<Key> {
@@ -141,6 +145,10 @@ pub(crate) fn release(dir: &Path, device: &dyn Device, id: &str) -> Result<Key> 
         "invalid_data"
     );
     let record = std::fs::read(path)?;
+    unwrap_key(device, id, &record)
+}
+
+pub(crate) fn unwrap_key(device: &dyn Device, id: &str, record: &[u8]) -> Result<Key> {
     let (wrapped, handle) = record.split_at_checked(WRAPPED).context("invalid_data")?;
     let secret = device.open(handle)?;
     crypto::unkeyed_bytes(&crypto::open(&secret, &context(id, handle), wrapped)?)

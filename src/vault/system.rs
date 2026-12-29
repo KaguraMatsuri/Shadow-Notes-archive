@@ -1,0 +1,237 @@
+//! Per-item device authorizations stay in the local directory. Both the
+//! live parent and the hardware-protected key are required.
+use super::*;
+
+#[derive(Clone)]
+pub enum SystemItem {
+    Folder(String),
+    Note(String),
+    Attachment(String, String),
+}
+
+struct Access<'a> {
+    parent: &'a Key,
+    envelope: &'a Envelope,
+    context: String,
+    name: String,
+}
+
+impl SystemItem {
+    fn access<'a>(&self, room: &'a Room) -> Result<Access<'a>> {
+        ensure!(room.v2(), "unsupported");
+        let catalog = &room.catalog;
+        let (parent, envelope, context, scope) = match self {
+            Self::Folder(id) => {
+                let lock = catalog.locks.get(id).context("not_found")?;
+                (
+                    catalog.outer_key(&room.root, id)?,
+                    &lock.envelope,
+                    folders::context(id),
+                    format!("folder/{id}"),
+                )
+            }
+            Self::Note(id) => {
+                let row = catalog.rows.get(id).context("not_found")?;
+                (
+                    room.note_parent(row)?,
+                    &row.key,
+                    note_context(id),
+                    format!("note/{id}"),
+                )
+            }
+            Self::Attachment(id, file) => {
+                let loaded = room.cache.get(id).context("locked")?;
+                let part = loaded
+                    .text
+                    .files
+                    .iter()
+                    .find(|p| p.info.id == *file)
+                    .context("not_found")?;
+                (
+                    &loaded.key,
+                    &part.key,
+                    file_context(part.owner(id), file),
+                    format!("file/{id}/{file}"),
+                )
+            }
+        };
+        ensure!(envelope.protected(), "invalid_target");
+        let digest = store::digest(&serde_json::to_vec(envelope)?);
+        let name = store::digest(
+            format!("shadow/system/1/{}/{scope}/{digest}", room.header.id).as_bytes(),
+        );
+        Ok(Access {
+            parent,
+            envelope,
+            context,
+            name,
+        })
+    }
+}
+
+impl Vault {
+    pub fn system_enabled(&self, item: &SystemItem) -> bool {
+        self.state()
+            .and_then(|mut state| Ok(item.access(state.room()?)?.name))
+            .is_ok_and(|name| {
+                self.dir
+                    .join(name)
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file())
+            })
+    }
+
+    pub fn set_system_unlock(
+        &self,
+        item: &SystemItem,
+        password: &str,
+        enabled: bool,
+    ) -> Result<()> {
+        self.configure_system(item, password, enabled, &device::System)
+    }
+
+    fn configure_system(
+        &self,
+        item: &SystemItem,
+        password: &str,
+        enabled: bool,
+        device: &dyn device::Device,
+    ) -> Result<()> {
+        let mut guard = self.state()?;
+        let access = item.access(guard.room()?)?;
+        let key = access
+            .envelope
+            .unlock(access.parent, &access.context, Some(password))?;
+        let path = self.dir.join(&access.name);
+        if !enabled {
+            fs::remove_file(path)?;
+            return Ok(());
+        }
+        let wrapped = device::wrap(device, &access.name, &key)?;
+        store::atomic(&path, &crypto::seal(access.parent, &access.name, &wrapped)?)
+    }
+
+    // Authentication may outlive the window, the session or the original item.
+    pub(super) fn with_system<T>(
+        &self,
+        item: &SystemItem,
+        device: &dyn device::Device,
+        use_key: impl FnOnce(&mut Room, Key) -> Result<T>,
+    ) -> Result<T> {
+        let (session, name, path, record, wrapped) = {
+            let mut guard = self.state()?;
+            let room = guard.room()?;
+            let access = item.access(room)?;
+            let path = self.dir.join(&access.name);
+            let meta = path.symlink_metadata()?;
+            ensure!(meta.is_file() && meta.len() <= 16384, "invalid_data");
+            let record = fs::read(&path)?;
+            let wrapped = crypto::open(access.parent, &access.name, &record)?;
+            (room.cancelled.clone(), access.name, path, record, wrapped)
+        };
+        let key =
+            device::unwrap_key(device, &name, &wrapped).map_err(|_| anyhow!("system_failed"))?;
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        ensure!(
+            Arc::ptr_eq(&session, &room.cancelled)
+                && !session.load(Ordering::Acquire)
+                && item.access(room)?.name == name
+                && fs::read(path)? == record,
+            "conflict"
+        );
+        use_key(room, key)
+    }
+
+    pub fn unlock_folder_system(&self, id: &str) -> Result<()> {
+        self.with_system(
+            &SystemItem::Folder(id.into()),
+            &device::System,
+            |room, key| Self::expand_folder(room, id, key),
+        )
+    }
+
+    pub fn read_system(&self, id: &str) -> Result<Note> {
+        self.read_system_on(id, &device::System)
+    }
+    fn read_system_on(&self, id: &str, device: &dyn device::Device) -> Result<Note> {
+        let (row, session, key) =
+            self.with_system(&SystemItem::Note(id.into()), device, |room, key| {
+                Ok((room.catalog.rows[id].clone(), room.cancelled.clone(), key))
+            })?;
+        self.finish_read(id, row, key, &|| session.load(Ordering::Acquire))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::bound::tests::Fixture;
+    use super::*;
+    struct Relock<'a>(&'a Vault, &'a Fixture);
+    impl device::Device for Relock<'_> {
+        fn security(&self) -> device::DeviceSecurity {
+            self.1.security()
+        }
+        fn enroll(&self) -> Result<(Vec<u8>, Key)> {
+            unreachable!()
+        }
+        fn open(&self, handle: &[u8]) -> Result<Key> {
+            self.0.lock()?;
+            self.0.unlock("master")?;
+            self.1.open(handle)
+        }
+    }
+
+    #[test]
+    fn system_items_require_live_session_and_parent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let v = Vault::open(dir.path())?;
+        v.create("master", Tier::Low)?;
+        let device = Fixture(crypto::new_key());
+        let id = v
+            .save(&Note {
+                body: "hello".into(),
+                ..Default::default()
+            })?
+            .entry
+            .id;
+        let path = dir.path().join("fixture.txt");
+        fs::write(&path, b"payload")?;
+        let file = v.add_attachment(&id, &path, Some("secret"), Tier::Low)?;
+        let attachment = SystemItem::Attachment(id.clone(), file.id.clone());
+        v.protect(&id, None, None, Some("private"), Tier::Low)?;
+        v.read(&id, Some("private"))?;
+        let note = SystemItem::Note(id.clone());
+        assert!(!v.system_enabled(&note));
+        assert!(v.configure_system(&note, "wrong!", true, &device).is_err());
+        v.configure_system(&note, "private", true, &device)?;
+        v.configure_system(&attachment, "secret", true, &device)?;
+        v.change_folder(TagChange::Create {
+            name: "F".into(),
+            parent: None,
+        })?;
+        let f = v.folders()?[0].id.clone();
+        v.protect_folder(&f, None, Some("folder"), Tier::Low)?;
+        let folder = SystemItem::Folder(f.clone());
+        v.configure_system(&folder, "folder", true, &device)?;
+        v.lock()?;
+        assert!(v.read_system_on(&id, &device).is_err());
+        v.unlock("master")?;
+        assert!(v.read_system_on(&id, &Relock(&v, &device)).is_err());
+        assert!(v.media_on(&id, &file.id, &device).is_err());
+        v.with_system(&folder, &device, |room, key| {
+            Vault::expand_folder(room, &f, key)
+        })?;
+        assert_eq!(v.read_system_on(&id, &device)?.body, "hello");
+        let media = v.media_on(&id, &file.id, &device)?;
+        assert_eq!(media.read(0..7)?.as_slice(), b"payload");
+        let dest = dir.path().join("export");
+        v.export_media(media, &dest, &Default::default())?;
+        assert_eq!(fs::read(dest)?, b"payload");
+        v.configure_system(&attachment, "secret", false, &device)?;
+        assert!(!v.system_enabled(&attachment));
+        v.protect(&id, None, Some("private"), Some("changed"), Tier::Low)?;
+        assert!(!v.system_enabled(&note));
+        Ok(())
+    }
+}
