@@ -222,6 +222,23 @@ impl Vault {
 }
 
 impl Vault {
+    fn check_export_parent(&self, dest: &Path) -> Result<()> {
+        let parent = dest.parent().context("invalid_target")?.canonicalize()?;
+        ensure!(
+            !parent.starts_with(self.storage_path()) && !parent.starts_with(&self.dir),
+            "invalid_target"
+        );
+        Ok(())
+    }
+    pub fn export_open_media(
+        &self,
+        media: Media,
+        dest: &Path,
+        transfer: &store::AttachmentTransfer,
+    ) -> Result<()> {
+        self.check_export_parent(dest)?;
+        self.export_media(media, dest, transfer)
+    }
     pub fn export_attachment_system(
         &self,
         id: &str,
@@ -229,11 +246,7 @@ impl Vault {
         dest: &Path,
         transfer: &store::AttachmentTransfer,
     ) -> Result<()> {
-        let parent = dest.parent().context("invalid_target")?.canonicalize()?;
-        ensure!(
-            !parent.starts_with(self.storage_path()) && !parent.starts_with(&self.dir),
-            "invalid_target"
-        );
+        self.check_export_parent(dest)?;
         let media = self.open_media_system(id, file)?;
         self.export_media(media, dest, transfer)
     }

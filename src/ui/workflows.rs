@@ -138,7 +138,7 @@ pub(super) enum Picker {
     ImportFile,
     ImportDirectory,
     Restore,
-    Export(AttachmentRef, bool),
+    Export(AttachmentRef, Option<Box<shadow_notes::Media>>),
 }
 
 impl Desktop {
@@ -581,7 +581,7 @@ impl Desktop {
                 );
             }
             Page::Media(file) => self.preview_file(file, window, cx),
-            Page::Export(file) => self.pick(Picker::Export(file, false), window, cx),
+            Page::Export(file) => self.pick(Picker::Export(file, None), window, cx),
             Page::RemoveAttachment(file) => {
                 let Some(id) = self.active_id() else {
                     return;
@@ -759,9 +759,10 @@ impl Desktop {
     }
 
     pub(super) fn unlock_system(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.system_enabled || !self.unlocked {
+        if !self.system_enabled || !self.unlocked || self.busy {
             return;
         }
+        self.system_pending = true;
         match self.page.clone() {
             Page::UnlockFolder(id) => self.work(
                 window,
@@ -790,8 +791,24 @@ impl Desktop {
                 },
             ),
             Page::Media(file) => self.preview_file_with(file, true, window, cx),
-            Page::Export(file) => self.pick(Picker::Export(file, true), window, cx),
+            Page::Export(file) => {
+                if let Some(id) = self.active_id() {
+                    let part = file.id.clone();
+                    self.work(
+                        window,
+                        cx,
+                        "system_failed",
+                        move |v| v.open_media_system(&id, &part),
+                        move |this, media, window, cx| {
+                            this.pick(Picker::Export(file, Some(Box::new(media))), window, cx)
+                        },
+                    );
+                }
+            }
             _ => (),
+        }
+        if !self.busy {
+            self.system_pending = false;
         }
     }
 
@@ -1171,8 +1188,8 @@ impl Desktop {
                             window,
                             cx,
                             move |v, task| {
-                                if system {
-                                    return v.export_attachment_system(&id, &file.id, &path, task);
+                                if let Some(media) = system {
+                                    return v.export_open_media(*media, &path, task);
                                 }
                                 v.export_attachment_tracked(
                                     &id,

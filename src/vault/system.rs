@@ -129,8 +129,13 @@ impl Vault {
             let wrapped = crypto::open(access.parent, &access.name, &record)?;
             (room.cancelled.clone(), access.name, path, record, wrapped)
         };
-        let key =
-            device::unwrap_key(device, &name, &wrapped).map_err(|_| anyhow!("system_failed"))?;
+        let key = device::unwrap_key(device, &name, &wrapped).map_err(|e| {
+            if e.to_string() == "system_cancelled" {
+                e
+            } else {
+                anyhow!("system_failed")
+            }
+        })?;
         let mut guard = self.state()?;
         let room = guard.room()?;
         ensure!(
@@ -225,8 +230,19 @@ mod tests {
         assert_eq!(v.read_system_on(&id, &device)?.body, "hello");
         let media = v.media_on(&id, &file.id, &device)?;
         assert_eq!(media.read(0..7)?.as_slice(), b"payload");
-        let dest = dir.path().join("export");
-        v.export_media(media, &dest, &Default::default())?;
+        let blocked = dir.path().join("export");
+        assert!(
+            v.export_open_media(media, &blocked, &Default::default())
+                .is_err()
+        );
+        assert!(!blocked.exists());
+        let outside = tempfile::tempdir()?;
+        let dest = outside.path().join("export");
+        v.export_open_media(
+            v.media_on(&id, &file.id, &device)?,
+            &dest,
+            &Default::default(),
+        )?;
         assert_eq!(fs::read(dest)?, b"payload");
         v.configure_system(&attachment, "secret", false, &device)?;
         assert!(!v.system_enabled(&attachment));

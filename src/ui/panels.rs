@@ -197,6 +197,7 @@ impl Desktop {
         let auth = self.page == Page::Auth;
         let theme = cx.theme();
         let body = match &self.page {
+            _ if self.system_pending => v_flex().child(hint(tr("system_hint"), cx)),
             Page::Created => v_flex()
                 .gap_3()
                 .when_some(self.fields.created.as_ref(), |v, p| {

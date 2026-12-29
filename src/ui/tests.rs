@@ -2459,3 +2459,93 @@ fn folder_unlock_enrollment(cx: &mut TestAppContext) {
     assert!(vault.folders().unwrap()[0].locked);
     assert!(!vault.system_enabled(&shadow_notes::SystemItem::Folder(id)));
 }
+
+#[gpui_kit::test]
+fn system_prompt_cancel_returns_to_password(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable;
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.go(Page::UnlockFolder("fixture".into()), window, cx);
+            v.system_enabled = true;
+            v.system_pending = true;
+            v.work(
+                window,
+                cx,
+                "system_failed",
+                |_| anyhow::bail!("system_cancelled"),
+                |_, (), _, _| unreachable!(),
+            );
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let v = view.read(cx);
+        assert!(!v.busy && !v.system_pending && v.failure.is_none());
+        assert!(window.find("system-open").visible());
+        assert!(window.find("unlock").visible());
+        assert!(
+            v.fields
+                .password
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn system_prompt_on_entry(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    let file = super::AttachmentRef {
+        id: "absent".into(),
+        name: "test.png".into(),
+        protected: true,
+    };
+    cx.update(|cx| {
+        view.update(cx, |v, _| {
+            v.draft
+                .as_mut()
+                .unwrap()
+                .note
+                .attachments
+                .push(super::Attachment {
+                    id: file.id.clone(),
+                    name: file.name.clone(),
+                    size: 1,
+                    protected: true,
+                })
+        })
+    });
+    for page in [
+        Page::UnlockFolder("absent".into()),
+        Page::UnlockNote("absent".into()),
+        Page::Media(file.clone()),
+        Page::Export(file),
+    ] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.go(page.clone(), window, cx);
+                assert!(!v.system_pending);
+                // Simulate an enrollment disappearing between navigation and authentication.
+                v.system_enabled = true;
+                v.enter_page(window, cx);
+                assert!(v.system_pending && v.busy);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let v = view.read(cx);
+            assert!(v.page == page && !v.busy && !v.system_pending && v.failure.is_some());
+            assert!(window.find("system-open").visible());
+        })
+        .unwrap();
+    }
+}

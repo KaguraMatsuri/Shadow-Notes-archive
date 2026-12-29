@@ -102,6 +102,7 @@ impl Device for System {
         // the output buffer holds a full 256-bit shared secret.
         let ok =
             unsafe { shadow_mlkem1024_open(record.as_ptr(), record.len(), secret.as_mut_ptr()) };
+        ensure!(ok != -1, "system_cancelled");
         ensure!(ok == 1, "authentication_failed");
         Ok(secret)
     }

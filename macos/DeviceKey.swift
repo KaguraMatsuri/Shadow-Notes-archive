@@ -38,6 +38,20 @@ public func enroll(_ record: UnsafeMutablePointer<UInt8>, _ capacity: Int,
     } catch { return 0 }
 }
 
+// Keep user cancellation distinct from a failed device operation.
+private func openFailure(_ error: Error) -> Int32 {
+    var current: NSError? = error as NSError
+    for _ in 0..<8 {
+        guard let e = current else { break }
+        if (e.domain == LAError.errorDomain && e.code == LAError.Code.userCancel.rawValue)
+            || (e.domain == NSOSStatusErrorDomain && e.code == Int(errSecUserCanceled)) {
+            return -1
+        }
+        current = e.userInfo[NSUnderlyingErrorKey] as? NSError
+    }
+    return 0
+}
+
 @_cdecl("shadow_mlkem1024_open")
 public func openKey(_ record: UnsafePointer<UInt8>, _ length: Int,
                     _ secret: UnsafeMutablePointer<UInt8>) -> Int32 {
@@ -51,7 +65,7 @@ public func openKey(_ record: UnsafePointer<UInt8>, _ length: Int,
         guard shared.bitCount == 256 else { return 0 }
         shared.withUnsafeBytes { secret.update(from: $0.bindMemory(to: UInt8.self).baseAddress!, count: 32) }
         return 1
-    } catch { return 0 }
+    } catch { return openFailure(error) }
 }
 
 // Older devices keep the P-256 private key inside the Secure Enclave.
@@ -140,5 +154,5 @@ private func release(_ record: UnsafePointer<UInt8>, _ length: Int,
         guard clear.count == 64 else { return 0 }
         clear.copyBytes(to: seed, count: 64)
         return 1
-    } catch { return 0 }
+    } catch { return folder ? 0 : openFailure(error) }
 }

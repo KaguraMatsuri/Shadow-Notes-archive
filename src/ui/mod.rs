@@ -224,6 +224,7 @@ struct Desktop {
     moving_storage: bool,
     folder_hover: Option<(String, i8)>,
     system_enabled: bool,
+    system_pending: bool,
     folder_touch: bool,
     #[cfg(target_os = "macos")]
     touch_available: bool,
@@ -312,6 +313,7 @@ impl Desktop {
             moving_storage: false,
             folder_hover: None,
             system_enabled: false,
+            system_pending: false,
             folder_touch: false,
             #[cfg(target_os = "macos")]
             touch_available: false,
@@ -524,8 +526,17 @@ impl Desktop {
             .system_item(&page)
             .is_some_and(|item| self.vault.system_enabled(&item));
         self.page = page;
+        self.enter_page(window, cx);
+    }
+
+    fn enter_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         match &self.page {
+            Page::UnlockNote(_) | Page::UnlockFolder(_) | Page::Media(_) | Page::Export(_)
+                if self.system_enabled && self.unlocked =>
+            {
+                self.unlock_system(window, cx)
+            }
             Page::Media(file) if file.protected => {
                 self.fields
                     .password
@@ -707,6 +718,12 @@ impl Desktop {
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 this.moving_storage = false;
+                let system = std::mem::take(&mut this.system_pending);
+                if system && outcome.is_err() && this.unlocked {
+                    this.fields
+                        .password
+                        .update(cx, |input, cx| input.focus(window, cx));
+                }
                 let cancelled = this
                     .attachment_job
                     .take()
@@ -717,6 +734,7 @@ impl Desktop {
                 match outcome {
                     Ok(value) => done(this, value, window, cx),
                     Err(_) if cancelled => (),
+                    Err(error) if system && error.to_string() == "system_cancelled" => (),
                     Err(error) => {
                         if this.page == Page::ConfirmRecovery {
                             this.exists = this.vault.exists();

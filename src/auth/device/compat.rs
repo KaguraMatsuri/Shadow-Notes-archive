@@ -68,6 +68,7 @@ pub(super) fn release_seed(handle: &[u8]) -> Result<Seed> {
     // SAFETY: bridge receives a bounded slice and a 64-byte output buffer.
     // It writes only on successful user authorization and authenticated open.
     let result = unsafe { shadow_release_seed(handle.as_ptr(), handle.len(), seed.as_mut_ptr()) };
+    ensure!(result != -1, "system_cancelled");
     ensure!(result == 1, "authentication_failed");
     Ok(seed)
 }
