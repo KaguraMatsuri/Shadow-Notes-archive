@@ -76,6 +76,27 @@ fn event(s: &UnixStream, kind: u8, arg: impl Serialize) -> Result<Bytes> {
     Ok(b)
 }
 impl Vault {
+    pub fn rotate(
+        &self,
+        edit: &crate::Rotation,
+        recovery: Option<(&mut RecoverySetup, &[u8; 32])>,
+        mut ask: impl FnMut(UpgradePassword<'_>) -> Result<Zeroizing<String>>,
+    ) -> Result<()> {
+        let pending = match recovery {
+            Some((setup, key)) => Some((setup.0.for_worker(self)?, key)),
+            None => None,
+        };
+        self.request("rotate", (edit, pending), |kind, b| {
+            ensure!(kind == 6, "invalid_data");
+            let reply = match decode(b)? {
+                Prompt::Note(n) => ask(UpgradePassword::Note(&n)),
+                Prompt::Folder(n) => ask(UpgradePassword::Folder(&n)),
+                Prompt::Attachment(n, a) => ask(UpgradePassword::Attachment { note: &n, name: &a }),
+            }?;
+            encode(&*reply)
+        })?;
+        Ok(())
+    }
     fn lease(&self, id: u64) -> Lease {
         Lease {
             owner: self.clone(),
@@ -455,6 +476,29 @@ impl Worker {
                 let (id, p, t, k): (u64, Secret, Tier, Recovery) = decode(b)?;
                 self.take::<crate::RecoverySetup>(id)?
                     .create(&v, &p, t, &k)?;
+                encode(())
+            }
+            "rotate" => {
+                let (edit, pending): (crate::Rotation, Option<(u64, Recovery)>) = decode(b)?;
+                let mut setup = match pending {
+                    Some((id, k)) => Some((self.take::<crate::RecoverySetup>(id)?, k)),
+                    None => None,
+                };
+                v.rotate(
+                    &edit,
+                    setup.as_mut().map(|(s, k)| (&mut **s, &**k)),
+                    |req| {
+                        let prompt = match req {
+                            UpgradePassword::Note(n) => Prompt::Note(n.into()),
+                            UpgradePassword::Folder(n) => Prompt::Folder(n.into()),
+                            UpgradePassword::Attachment { note, name } => {
+                                Prompt::Attachment(note.into(), name.into())
+                            }
+                        };
+                        Ok(Zeroizing::new(decode(&event(s, 6, prompt)?)?))
+                    },
+                )?;
+                self.handles.lock().unwrap().clear();
                 encode(())
             }
             "upgrade" => {

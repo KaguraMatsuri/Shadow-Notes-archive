@@ -288,8 +288,9 @@ pub(super) mod tests {
 
     #[test]
     fn recovery_confirmation_precedes_device_enrollment_and_publication() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let vault = Vault::open(dir.path())?;
+        let sandbox = tempfile::tempdir()?;
+        let dir = sandbox.path().join("vault");
+        let vault = Vault::open(dir.as_path())?;
         let device = Fixture(crypto::new_key());
         let (mut setup, recovery) = RecoverySetup::generate()?;
         assert!(DeviceSecurity::Native.supports_bound());
@@ -303,16 +304,16 @@ pub(super) mod tests {
                 .is_err()
         );
         assert!(!vault.exists());
-        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        assert_eq!(fs::read_dir(dir.as_path())?.count(), 1);
         setup.create_on(&vault, "master", Tier::Low, &recovery, &device)?;
         assert!(setup.take_confirmed(&recovery).is_err());
         vault.lock()?;
-        let head = fs::read(dir.path().join("current"))?;
-        Binding::unlock(dir.path(), &device, &head, "master")?;
+        let head = fs::read(dir.as_path().join("current"))?;
+        Binding::unlock(dir.as_path(), &device, &head, "master")?;
         Binding::recover(&head, "master", &recovery)?;
         assert!(Binding::recover(&head, "master", &mismatch).is_err());
         assert!(Binding::recover(&head, "other", &recovery).is_err());
-        for item in fs::read_dir(dir.path())? {
+        for item in fs::read_dir(dir.as_path())? {
             let bytes = fs::read(item?.path())?;
             assert!(!bytes.windows(32).any(|v| v == recovery.as_slice()));
         }
@@ -740,7 +741,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn authenticated_backup_reopens_without_a_persistent_revision_floor() -> Result<()> {
+    fn explicit_restore_resets_local_checkpoint_but_replay_is_rejected() -> Result<()> {
         let device = Fixture(crypto::new_key());
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path().join("active");
@@ -764,7 +765,28 @@ pub(super) mod tests {
         assert_ne!(old, current);
         drop(v);
 
+        store::atomic(&path, &old)?;
+        let rolled = Vault::open(&dir)?;
+        assert!(
+            matches!(rolled.password_room(&old,"before",&device,&device),Err(e) if e.to_string()=="rollback_detected")
+        );
+        assert!(rolled.accept_history_on("wrong", &device, &device).is_err());
+        assert!(rolled.list().is_err());
+        rolled.accept_history_on("before", &device, &device)?;
+        assert!(rolled.list()?.is_empty());
+        drop(rolled);
+        let accepted = Vault::open(&dir)?;
+        accepted.password_room(&old, "before", &device, &device)?;
+        drop(accepted);
+        store::atomic(&path, &current)?;
         let reopened = Vault::open(&dir)?;
+        assert!(
+            reopened
+                .password_room(&current, "changed", &device, &device)
+                .is_err()
+        );
+        reopened.accept_history_on("changed", &device, &device)?;
+        reopened.lock()?;
         reopened.password_room(&current, "changed", &device, &device)?;
         let restore = || backup::Source::local_bound(&backup, &recovery);
         assert!(
@@ -883,9 +905,32 @@ pub(super) mod tests {
         assert_eq!(after.files, before.files);
         assert_eq!(obj.metadata()?.modified()?, meta.modified()?);
         assert!(v.dir.join(&after.body).metadata()?.len() < store::CHUNK as u64);
-        v.protect(&id, None, None, Some("note"), Tier::Low)?;
+        let ask = |req: UpgradePassword<'_>| {
+            Ok(Zeroizing::new(
+                match req {
+                    UpgradePassword::Note(_) => "note",
+                    _ => "attachment",
+                }
+                .to_owned(),
+            ))
+        };
+        let edit = Rotation::new(
+            Some(SystemItem::Note(id.clone())),
+            None,
+            Some("note"),
+            Tier::Low,
+        );
+        assert!(
+            v.rotate(&edit, None, |_| anyhow::bail!("cancelled"))
+                .is_err()
+        );
+        assert_eq!(row()?.body, after.body);
+        v.rotate(&edit, None, ask)?;
+        let rotated = row()?;
+        assert_ne!(rotated.files, after.files);
+        let obj = v.dir.join(&rotated.files[0]);
         let copy = tmp.path().join("portable");
-        v.export_note(&id, Some("note"), "output", Tier::Low, &copy)?;
+        v.export_note_with(&id, Some("note"), "output", Tier::Low, &copy, ask)?;
         let export = fs::read(&copy)?;
         assert_eq!(export.len() % store::CHUNK, 0);
         assert!(!export.windows(6).any(|b| b == b"SHADOW"));
@@ -914,7 +959,23 @@ pub(super) mod tests {
         );
         ciphertext[0] ^= 1;
         fs::write(&obj, &ciphertext)?;
-        v.protect_folder(&folder, None, Some("folder"), Tier::Low)?;
+        v.rotate(
+            &Rotation::new(
+                Some(SystemItem::Folder(folder.clone())),
+                None,
+                Some("folder"),
+                Tier::Low,
+            ),
+            None,
+            ask,
+        )?;
+        let objects = v.state()?.room()?.catalog.objects();
+        assert!(!objects.contains(&rotated.files[0]));
+        let hash = objects
+            .iter()
+            .find(|name| v.dir.join(name).metadata().unwrap().len() > store::CHUNK as u64)
+            .unwrap();
+        let ciphertext = fs::read(v.dir.join(hash))?;
         assert!(media.read(0..1).is_err());
         v.set_targets(Targets {
             folders: vec![cloud.path().to_owned()],
@@ -925,7 +986,7 @@ pub(super) mod tests {
         let backup = cloud.path().join(store::digest(&recovery[..]));
         assert!(!cloud.path().join("shadow-notes-v2").exists());
         assert!(!backup.join(binding_id).exists());
-        let replica = backup.join(&before.files[0]);
+        let replica = backup.join(hash);
         assert_eq!(fs::read(&replica)?, ciphertext);
         let mut damage = ciphertext.clone();
         damage[store::CHUNK] ^= 1;

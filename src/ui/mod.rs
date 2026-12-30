@@ -244,6 +244,7 @@ struct Desktop {
     #[cfg(target_os = "macos")]
     touch_available: bool,
     failure: Option<String>,
+    history_pending: bool,
     notice: Option<String>,
     preference: String,
     palette: Option<Entity<gpui_component::command::CommandState>>,
@@ -383,6 +384,7 @@ impl Desktop {
             #[cfg(target_os = "macos")]
             touch_available: false,
             failure: None,
+            history_pending: false,
             notice: None,
             preference,
             menu,
@@ -556,6 +558,9 @@ impl Desktop {
             }
             self.route = None;
         }
+        if self.page == Page::UpgradePassword && page != Page::Upgrading {
+            self.recovery.prompt.take();
+        }
         if self.unlocked && matches!(page, Page::Settings | Page::Shortcuts) {
             if self.draft.as_ref().is_some_and(|d| d.note.entry.protected)
                 && !self.close_editor(window, cx)
@@ -581,9 +586,16 @@ impl Desktop {
         self.failure = None;
         self.notice = None;
         self.fields = Fields::new(window, cx);
+        self.history_pending = false;
         self.recovery.transition(&page);
         self.transfer = Transfer::default();
-        self.tier = if self.unlocked {
+        // A factor prompt owns the worker request stream until answered.
+        self.tier = if matches!(
+            page,
+            Page::Upgrading | Page::UpgradePassword | Page::Verifying
+        ) {
+            self.tier
+        } else if self.unlocked {
             self.vault.tier().unwrap_or_default()
         } else {
             Tier::Medium
@@ -726,7 +738,7 @@ impl Desktop {
             | Page::Import => Page::Settings,
             Page::Restore => Page::Auth,
             Page::RestoreWebDav => Page::Restore,
-            Page::RestoreBound => Page::Restore,
+            Page::RestoreBound => Page::Auth,
             Page::RestoreBoundWebDav => Page::RestoreBound,
             Page::WebDav => Page::Backups,
             Page::RemoveAttachment(_)
@@ -870,10 +882,13 @@ impl Desktop {
     fn fail(&mut self, err: anyhow::Error, fallback: &str, cx: &mut Context<Self>) {
         self.retry = Default::default();
         let code = err.to_string();
+        self.history_pending |= code == "rollback_detected";
         let message = match code.as_str() {
             "locked"
             | "invalid_password"
             | "password_required"
+            | "legacy_vault"
+            | "rollback_detected"
             | "storage_offline"
             | "system_failed"
             | "folder_locked_move"

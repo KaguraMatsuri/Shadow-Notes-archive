@@ -1,4 +1,5 @@
 methods! {
+    checked accept_history(password:&str) -> Result<()> [Secret] => |v| v.accept_history(&password);
     checked purge(id: &str) -> Result<()> [String] => |v| v.purge(&id);
     checked change_notes(ids: &BTreeSet<String>, action: &NoteAction) -> Result<()> [BTreeSet<String>,NoteAction] => |v| v.change_notes(&ids,&action);
     plain exists() -> bool [] => |v| Ok(v.exists());

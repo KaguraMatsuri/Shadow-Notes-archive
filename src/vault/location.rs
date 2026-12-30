@@ -5,6 +5,7 @@ pub(super) struct Location {
     pub(super) path: Option<PathBuf>,
     lease: Option<File>,
     expected: Option<String>,
+    pub(super) checkpoint: checkpoint::Checkpoint,
 }
 
 impl Location {
@@ -23,11 +24,13 @@ impl Location {
         };
         Ok(Self {
             path,
+            checkpoint: checkpoint::Checkpoint::new(local)?,
             ..Default::default()
         })
     }
 
-    pub(super) fn check_known_head(&self, head: &[u8]) -> Result<()> {
+    pub(super) fn check_known_head(&mut self, head: &[u8]) -> Result<()> {
+        self.checkpoint.check(head)?;
         ensure!(
             self.expected
                 .as_ref()
@@ -41,17 +44,24 @@ impl Location {
         self.expected = Some(store::digest(head));
     }
 
-    pub(super) fn publish(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
-        self.publish_staged(path, bytes, &mut codec::Unpublished::default())
+    pub(super) fn publish(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        revision: Option<u64>,
+    ) -> Result<()> {
+        self.publish_staged(path, bytes, revision, &mut codec::Unpublished::default())
     }
 
     pub(super) fn publish_staged(
         &mut self,
         path: &Path,
         bytes: &[u8],
+        revision: Option<u64>,
         staged: &mut codec::Unpublished,
     ) -> Result<()> {
         ensure!(bytes.len() as u64 <= store::MAX_HEAD, "too_large");
+        let mark = revision.map(|r| checkpoint::Mark::new(bytes, r));
         store::atomic_checked(path, bytes, || {
             self.check().context("storage_offline")?;
             if let Some(expected) = &self.expected {
@@ -61,9 +71,15 @@ impl Location {
             }
             // From here on, a commit error may have happened after rename.
             // Retain the objects if the publication outcome is uncertain.
+            if let Some(m) = &mark {
+                self.checkpoint.prepare(m)?;
+            }
             staged.keep();
             Ok(())
         })?;
+        if let Some(m) = mark {
+            self.checkpoint.finish(m);
+        }
         self.remember(bytes);
         Ok(())
     }
@@ -182,9 +198,14 @@ impl Vault {
         );
         let mut next = Location {
             path: Some(path.clone()),
+            checkpoint: checkpoint::Checkpoint::new(&self.dir)?,
             expected: Some(store::digest(&head)),
             lease: None,
         };
+        if room.binding.is_some() {
+            next.checkpoint
+                .accept(checkpoint::Mark::new(&head, room.header.revision))?;
+        }
         next.check()?;
         File::open(&path)?.sync_all()?;
         File::open(&parent)?.sync_all()?;

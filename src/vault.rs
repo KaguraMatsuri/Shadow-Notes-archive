@@ -22,6 +22,15 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 mod app_unlock;
 mod bound;
+mod checkpoint;
+const LEGACY_FIXTURES: bool = cfg!(any(test, feature = "desktop-tests"));
+fn check_new_password(value: &str) -> Result<()> {
+    ensure!(
+        LEGACY_FIXTURES || (6..=256).contains(&value.chars().count()),
+        "invalid_password"
+    );
+    Ok(())
+}
 #[path = "codec/mod.rs"]
 mod codec;
 use auth::device;
@@ -32,7 +41,9 @@ mod inline;
 mod location;
 mod memory;
 mod migration;
+mod rotation;
 use memory::{SealedCache, SealedPause};
+pub use rotation::Rotation;
 mod system;
 mod tags;
 #[cfg(test)]
@@ -433,6 +444,7 @@ impl Room {
         }
     }
     fn decrypt(bytes: &[u8], secret: Unlock<'_>) -> Result<Self> {
+        ensure!(LEGACY_FIXTURES, "legacy_vault");
         let head: Head = serde_json::from_slice(bytes).context("invalid_data")?;
         ensure!(
             matches!(head.header.version, 1 | 2) && head.privacy.is_none(),
@@ -547,9 +559,12 @@ impl Room {
         let bytes = self.bytes(&catalog, &next)?;
         vault.location().check().context("storage_offline")?;
         let path = vault.storage_path().join(store::head(self.v2()));
-        vault
-            .location()
-            .publish_staged(&path, &bytes, &mut staged)?;
+        vault.location().publish_staged(
+            &path,
+            &bytes,
+            self.binding.as_ref().map(|_| next.revision),
+            &mut staged,
+        )?;
         let old = std::mem::replace(&mut self.catalog, catalog);
         let rotated = self.header.authorization_epoch != next.authorization_epoch;
         self.header = next;
@@ -1019,6 +1034,8 @@ impl Vault {
         recovery: Option<&Key>,
         bound: Option<(Binding, &dyn device::Device)>,
     ) -> Result<()> {
+        ensure!(bound.is_some() || LEGACY_FIXTURES, "legacy_vault");
+        check_new_password(password)?;
         let mut guard = self.state()?;
         ensure!(!self.exists(), "already_exists");
         let id = Uuid::new_v4();
@@ -1095,7 +1112,10 @@ impl Vault {
         full: bool,
     ) -> Result<()> {
         if room.binding.is_some() {
-            self.location().check_known_head(&bytes)?;
+            let mut loc = self.location();
+            loc.check_known_head(&bytes)?;
+            loc.checkpoint
+                .accept(checkpoint::Mark::new(&bytes, room.header.revision))?;
         }
         room.targets = self.load_targets(&room.root);
         if full {
@@ -1202,12 +1222,17 @@ impl Vault {
     pub fn change_password(&self, old: &str, new: &str, tier: Tier) -> Result<()> {
         let mut guard = self.state()?;
         let room = guard.room()?;
+        if room.binding.is_some() {
+            drop(guard);
+            return self.rotate(
+                &Rotation::new(None, Some(old), Some(new), tier),
+                None,
+                |_| anyhow::bail!("password_required"),
+            );
+        }
         let id = room.header.id.to_string();
         let root = room.header.master.unlock(&id, old)?;
         ensure!(root == *room.root, "invalid_password");
-        if room.binding.is_some() {
-            return self.rotate_password(room, new, tier, &device::System);
-        }
         // Legacy recovery envelopes directly wrap the root.
         let master = Master::new(&id, new, tier, &root)?;
         self.commit_password(room, master, &device::System)
@@ -1698,6 +1723,16 @@ impl Vault {
     ) -> Result<()> {
         let mut guard = self.state()?;
         let room = guard.room()?;
+        if room.binding.is_some() {
+            drop(guard);
+            let item = attachment.map_or_else(
+                || SystemItem::Note(id.into()),
+                |a| SystemItem::Attachment(id.into(), a.into()),
+            );
+            return self.rotate(&Rotation::new(Some(item), old, new, tier), None, |_| {
+                anyhow::bail!("password_required")
+            });
+        }
         let mut row = room.catalog.rows.get(id).context("not_found")?.clone();
         if let Some(file) = attachment {
             ensure!(!row.entry.read_only && !row.entry.trashed, "locked");
@@ -2047,6 +2082,10 @@ impl Vault {
     fn restore_source(&self, mut source: backup::Source, secret: Unlock<'_>) -> Result<usize> {
         let mut guard = self.state()?;
         ensure!(!self.exists(), "already_exists");
+        ensure!(
+            LEGACY_FIXTURES || matches!(secret, Unlock::Bound(..)),
+            "legacy_vault"
+        );
         let mut head = match secret {
             Unlock::Bound(..) => source.restore_bound_head()?,
             _ => source.restore_head()?,
@@ -2096,8 +2135,11 @@ impl Vault {
             let entry = entry?;
             fs::rename(entry.path(), self.dir.join(entry.file_name()))?;
         }
-        self.location()
-            .publish(&self.dir.join(store::head(room.v2())), &head)?;
+        self.location().publish(
+            &self.dir.join(store::head(room.v2())),
+            &head,
+            room.binding.as_ref().map(|_| room.header.revision),
+        )?;
         *guard = State::Active(Box::new(room));
         Ok(missing)
     }

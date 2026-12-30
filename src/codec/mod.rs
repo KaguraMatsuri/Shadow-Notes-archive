@@ -23,7 +23,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(super) use encoder::{Input, Unpublished, write, write_from};
+pub(super) use encoder::{Change, Input, Rewrite, Unpublished, write, write_from};
 pub(super) use reader::Reader;
 
 // A portable copy has its own wrapping key. It must never carry the root of
@@ -82,6 +82,7 @@ impl ExportedNote {
             );
             return Ok(Self { reader, key });
         }
+        ensure!(super::LEGACY_FIXTURES, "legacy_vault");
         let size = u64::from_le_bytes(locator[..8].try_into()?);
         ensure!(size <= 65536, "invalid_data");
         let end = end.checked_sub(size).context("invalid_data")?;
@@ -141,8 +142,22 @@ impl Vault {
         tier: Tier,
         dest: &Path,
     ) -> Result<()> {
+        self.export_note_with(id, note_password, password, tier, dest, |_| {
+            anyhow::bail!("password_required")
+        })
+    }
+    pub fn export_note_with(
+        &self,
+        id: &str,
+        note_password: Option<&str>,
+        password: &str,
+        tier: Tier,
+        dest: &Path,
+        mut ask: impl FnMut(super::UpgradePassword<'_>) -> Result<Zeroizing<String>>,
+    ) -> Result<()> {
         use sha2::{Digest, Sha256};
         use std::sync::atomic::Ordering;
+        super::check_new_password(password)?;
         let directory = dest.parent().context("invalid_target")?.canonicalize()?;
         ensure!(
             !directory.starts_with(&self.dir)
@@ -171,8 +186,15 @@ impl Vault {
         if row.opaque {
             let stopped = || session.load(Ordering::Acquire);
             let reader = Reader::open(&self.storage_path(), &row, &key)?;
-            let (mut out, index) =
-                encoder::portable(&reader, &key, &row.entry.tags, &directory, &stopped)?;
+            let fresh = crypto::new_key();
+            let (mut out, index) = Rewrite {
+                reader: &reader,
+                old: &key,
+                new: &fresh,
+                dir: &directory,
+                stopped: &stopped,
+            }
+            .portable(&row, &mut ask)?;
             let mut params = crypto::random::<17>();
             params[16] = (params[16] & 0xfc)
                 | match tier {
@@ -184,7 +206,7 @@ impl Vault {
             let access = Access {
                 id: id.to_owned(),
                 index,
-                key: Envelope::new(&parent, &note_context(id), note_password, tier, &key)?,
+                key: Envelope::new(&parent, &note_context(id), note_password, tier, &fresh)?,
             };
             let sealed = padding::seal_export_access(
                 &parent,
@@ -279,6 +301,47 @@ mod tests {
     use tempfile::tempdir;
 
     const MASTER: &str = "strong test phrase generated only for the fixture";
+    #[test]
+    fn independent_v3_exports_keep_no_shared_note_or_attachment_key() -> Result<()> {
+        use super::super::{Binding, bound::tests::Fixture};
+        let tmp = tempdir()?;
+        let device = Fixture(crypto::new_key());
+        let v = Vault::open(tmp.path().join("vault"))?;
+        v.initialize(
+            MASTER,
+            Tier::Low,
+            3,
+            None,
+            Some((Binding::new(&crypto::new_key())?, &device)),
+        )?;
+        let id = v.save(&sample())?.entry.id;
+        let file = tmp.path().join("image");
+        fs::write(&file, b"example")?;
+        let att = v.add_attachment(&id, &file, None, Tier::Low)?;
+        let src = row(&v, &id);
+        let source_key = v.state()?.room()?.cache[&id].key.clone();
+        let (_, source_part) =
+            Reader::open(&v.dir, &src, &source_key)?.open_part(&source_key, &att.id, None)?;
+        let mut previous = None;
+        for name in ["first", "second"] {
+            let path = tmp.path().join(name);
+            v.export_note(&id, None, "export", Tier::Low, &path)?;
+            let export = ExportedNote::open(&path, "export", None)?;
+            let (_, part) = export.reader.open_part(&export.key, &att.id, None)?;
+            assert!(export.key != **source_key && part != source_part);
+            if let Some((key, last)) = previous {
+                assert!(export.key != key && part != last);
+            }
+            assert_eq!(export.note()?.body, sample().body);
+            assert_eq!(
+                export.attachment_range(&att.id, None, 0..7)?.as_slice(),
+                b"example"
+            );
+            previous = Some((export.key, part));
+        }
+        assert_eq!(row(&v, &id).body, src.body);
+        Ok(())
+    }
     fn sample() -> Note {
         let mut n = Note::default();
         n.entry.title = "密文标题".into();

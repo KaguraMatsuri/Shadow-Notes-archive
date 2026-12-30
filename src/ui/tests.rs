@@ -1087,19 +1087,13 @@ fn recovery_actions_remain_reachable_at_minimum_size_in_every_locale(cx: &mut Te
             });
             window.render_frame(cx);
             let scroll = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App, amount| {
-                let target = [
-                    "device_bound",
-                    "password_only",
-                    "low",
-                    "create_vault",
-                    "restore_backup",
-                ]
-                .into_iter()
-                .find(|id| {
-                    let y = window.find(*id).bounds().center().y;
-                    y > px(20.) && y < px(560.)
-                })
-                .unwrap();
+                let target = ["device_bound", "low", "create_vault", "restore_backup"]
+                    .into_iter()
+                    .find(|id| {
+                        let y = window.find(*id).bounds().center().y;
+                        y > px(20.) && y < px(560.)
+                    })
+                    .unwrap();
                 window.scroll(target, ScrollDelta::Pixels(point(px(0.), px(amount))), cx);
             };
             scroll(window, cx, 1200.);
@@ -1113,7 +1107,7 @@ fn recovery_actions_remain_reachable_at_minimum_size_in_every_locale(cx: &mut Te
                 "{code}"
             );
             window.click("restore_backup", cx);
-            window.click("restore_bound", cx);
+            assert!(window.try_find("restore_bound").is_none());
             assert!(view.read(cx).page == Page::RestoreBound, "{code}");
             assert_eq!(
                 window.find("restore_and_bind").label(),
@@ -1184,7 +1178,7 @@ fn recovery_create_requires_matching_key_and_drops_the_display(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
-fn recovery_compatibility_consent_and_explicit_password_only(cx: &mut TestAppContext) {
+fn recovery_compatibility_consent_and_no_password_only(cx: &mut TestAppContext) {
     use super::gpui_component::WindowExt as _;
     use shadow_notes::DeviceSecurity;
     let dir = tempfile::tempdir().unwrap();
@@ -1234,17 +1228,13 @@ fn recovery_compatibility_consent_and_explicit_password_only(cx: &mut TestAppCon
     }
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("password_only", cx);
-        assert!(!view.read(cx).recovery.bound);
+        assert!(window.try_find("password_only").is_none());
         view.update(cx, |v, _| v.recovery.device = DeviceSecurity::Unavailable);
-        window.render_frame(cx);
-        window.click("device_bound", cx);
-        assert!(!view.read(cx).recovery.bound);
         fill(window, cx);
     })
     .unwrap();
     cx.run_until_parked();
-    assert!(!vault.is_bound().unwrap());
+    assert!(!vault.exists());
 }
 
 fn recovery_wait(view: &gpui_kit::Entity<Desktop>, cx: &mut TestAppContext) {
@@ -1379,7 +1369,7 @@ fn recovery_restore_requires_both_factors_and_binds_a_new_copy(cx: &mut TestAppC
     let (handle, view) = recovery_window(target.clone(), cx);
     cx.update_window(handle.into(), |_, window, cx| {
         window.click("restore_backup", cx);
-        window.click("restore_bound", cx);
+        assert!(window.try_find("restore_bound").is_none());
         window.click("webdav", cx);
         assert!(view.read(cx).page == Page::RestoreBoundWebDav);
         assert!(window.try_find("restore_and_bind").is_some());

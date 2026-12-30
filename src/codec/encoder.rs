@@ -260,47 +260,174 @@ pub(in crate::vault) fn write_from(
     Ok(staged)
 }
 
-// Portable exports reassemble all streams in a single file without decoding
-// ciphertext or requiring each protected attachment's password.
-pub(super) fn portable(
+// Rotate the authenticated compressed payload directly. Only one bounded block
+// is open at a time, including for external video streams.
+fn reseal(
     reader: &Reader,
-    key: &Key,
-    tags: &[String],
-    directory: &Path,
-    cancelled: &impl Fn() -> bool,
-) -> Result<(NamedTempFile, String)> {
-    let id = &reader.entry().id;
-    let mut encoder = Encoder::new(directory)?;
-    let mut main = Main {
-        data: reader.main.data.clone(),
-        note: reader.main.note.clone(),
-        pictures: reader.main.pictures.clone(),
-        video: reader.main.video.clone(),
-        other: reader.main.other.clone(),
-    };
-    main.data.entry.tags = tags.to_vec();
-    let mut copy = |stream: &mut Stream| -> Result<()> {
-        let external = reader.external(stream)?;
-        for block in &mut stream.blocks {
-            ensure!(!cancelled(), "locked");
-            let bytes = reader.block(external.as_ref(), block)?;
-            block.offset = encoder.offset;
-            encoder.emit(&bytes)?;
-        }
-        stream.object = None;
-        Ok(())
-    };
-    copy(&mut main.note)?;
-    for part in &main.data.files {
-        let id = &part.info.id;
-        copy(
-            main.pictures
-                .get_mut(id)
-                .or_else(|| main.video.get_mut(id))
-                .or_else(|| main.other.get_mut(id))
-                .context("invalid_data")?,
-        )?;
+    stream: &mut Stream,
+    identity: (&str, &str),
+    old: &Key,
+    new: &Key,
+    output: &mut Encoder,
+    stopped: &dyn Fn() -> bool,
+) -> Result<()> {
+    let external = reader.external(stream)?;
+    for (i, block) in stream.blocks.iter_mut().enumerate() {
+        ensure!(!stopped(), "locked");
+        let aad = context(identity.0, identity.1, stream.size, i, block.lz4);
+        let clear = crypto::open(old, &aad, &reader.block(external.as_ref(), block)?)?;
+        let encrypted = crypto::seal(new, &aad, &clear)?;
+        ensure!(encrypted.len() == block.stored as usize, "invalid_data");
+        block.offset = output.offset;
+        block.digest = Sha256::digest(&encrypted).into();
+        output.emit(&encrypted)?;
     }
-    let digest = encoder.directory(id, key, &main, PORTABLE_V3)?;
-    Ok((encoder.out, digest))
+    stream.object = None;
+    Ok(())
+}
+
+pub(in crate::vault) struct Rewrite<'a> {
+    pub reader: &'a Reader,
+    pub old: &'a Key,
+    pub new: &'a Key,
+    pub dir: &'a Path,
+    pub stopped: &'a dyn Fn() -> bool,
+}
+pub(in crate::vault) struct Change<'a> {
+    pub id: &'a str,
+    pub old: Option<&'a str>,
+    pub new: Option<&'a str>,
+    pub tier: Tier,
+}
+impl Rewrite<'_> {
+    fn streams(
+        &self,
+        row: &Row,
+        change: Option<Change<'_>>,
+        mut staged: Option<&mut Unpublished>,
+        ask: &mut dyn FnMut(super::super::UpgradePassword<'_>) -> Result<Zeroizing<String>>,
+    ) -> Result<(Encoder, Main)> {
+        use super::super::UpgradePassword;
+        let id = &row.entry.id;
+        let reader = self.reader;
+        let mut encoder = Encoder::new(self.dir)?;
+        let mut main = Main {
+            data: reader.main.data.clone(),
+            note: reader.main.note.clone(),
+            pictures: reader.main.pictures.clone(),
+            video: reader.main.video.clone(),
+            other: reader.main.other.clone(),
+        };
+        main.data.revision = main.data.revision.checked_add(1).context("too_large")?;
+        main.data.entry.protected = row.entry.protected;
+        if staged.is_none() {
+            main.data.entry.tags = row.entry.tags.clone();
+        }
+        let ctx = body_context(id);
+        let old = main.data.note_key.unlock(self.old, &ctx, None)?;
+        let key = crypto::new_key();
+        main.data.note_key = Envelope::new(self.new, &ctx, None, Tier::default(), &key)?;
+        reseal(
+            reader,
+            &mut main.note,
+            (id, "note"),
+            &old,
+            &key,
+            &mut encoder,
+            self.stopped,
+        )?;
+        let mut matched = false;
+        for part in &mut main.data.files {
+            ensure!(!(self.stopped)(), "locked");
+            let name = &part.info.id;
+            let owner = part.owner(id).to_owned();
+            let ctx = file_context(&owner, name);
+            let stream = main
+                .pictures
+                .get_mut(name)
+                .or_else(|| main.video.get_mut(name))
+                .or_else(|| main.other.get_mut(name))
+                .context("invalid_data")?;
+            let fresh = crypto::new_key();
+            let prev = if let Some(edit) = &change {
+                if name != edit.id {
+                    *stream = encoder.retain(reader, name)?;
+                    continue;
+                }
+                matched = true;
+                let old = part.key.unlock(self.old, &ctx, edit.old)?;
+                part.key = Envelope::new(self.new, &ctx, edit.new, edit.tier, &fresh)?;
+                part.info.protected = edit.new.is_some();
+                old
+            } else {
+                let secret = part
+                    .key
+                    .protected()
+                    .then(|| {
+                        ask(UpgradePassword::Attachment {
+                            note: &row.entry.title,
+                            name: &part.info.name,
+                        })
+                    })
+                    .transpose()?;
+                let pw = secret.as_ref().map(|s| s.as_str());
+                let old = part.key.unlock(self.old, &ctx, pw)?;
+                part.key = part.key.renew(self.new, &ctx, pw, &fresh)?;
+                old
+            };
+            if let Some(objects) = staged
+                .as_deref_mut()
+                .filter(|_| stream.size >= CHUNK as u64)
+            {
+                let mut blob = Encoder::new(self.dir)?;
+                reseal(
+                    reader,
+                    stream,
+                    (&owner, name),
+                    &prev,
+                    &fresh,
+                    &mut blob,
+                    self.stopped,
+                )?;
+                let pad = padding::padded(blob.offset)? - blob.offset;
+                blob.emit(&padding::noise(pad as usize))?;
+                stream.object = Some(blob.publish(self.dir, objects)?);
+            } else {
+                reseal(
+                    reader,
+                    stream,
+                    (&owner, name),
+                    &prev,
+                    &fresh,
+                    &mut encoder,
+                    self.stopped,
+                )?;
+            }
+        }
+        ensure!(change.is_none() || matched, "not_found");
+        Ok((encoder, main))
+    }
+    pub(in crate::vault) fn store(
+        &self,
+        row: &mut Row,
+        change: Option<Change<'_>>,
+        staged: &mut Unpublished,
+        ask: &mut dyn FnMut(super::super::UpgradePassword<'_>) -> Result<Zeroizing<String>>,
+    ) -> Result<()> {
+        let (mut encoder, main) = self.streams(row, change, Some(staged), ask)?;
+        row.index = Some(encoder.directory(&row.entry.id, self.new, &main, 0)?);
+        row.files = main.objects()?;
+        row.body = encoder.publish(self.dir, staged)?;
+        Reader::open(self.dir, row, self.new)?;
+        Ok(())
+    }
+    pub(super) fn portable(
+        &self,
+        row: &Row,
+        ask: &mut dyn FnMut(super::super::UpgradePassword<'_>) -> Result<Zeroizing<String>>,
+    ) -> Result<(NamedTempFile, String)> {
+        let (mut encoder, main) = self.streams(row, None, None, ask)?;
+        let digest = encoder.directory(&row.entry.id, self.new, &main, PORTABLE_V3)?;
+        Ok((encoder.out, digest))
+    }
 }

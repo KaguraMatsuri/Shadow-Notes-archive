@@ -25,6 +25,17 @@ fn secret(key: &str) -> Result<Zeroizing<String>> {
     ensure!(!password.is_empty(), "password_required");
     Ok(password)
 }
+fn recovery_input() -> Result<Zeroizing<[u8; 32]>> {
+    let raw = secret("recovery_key")?;
+    let compact = Zeroizing::new(
+        raw.chars()
+            .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+            .collect::<String>(),
+    );
+    let mut key = Zeroizing::new([0; 32]);
+    hex::decode_to_slice(compact.as_bytes(), &mut *key).context("recovery_mismatch")?;
+    Ok(key)
+}
 fn run() -> Result<()> {
     // Other providers must pass a hardware check before their ports can ship.
     ensure!(cfg!(target_os = "macos"), "unsupported");
@@ -99,12 +110,24 @@ fn run() -> Result<()> {
             let pw = secret("new_password")?;
             ensure!(pw == secret("confirm_password")?, "password_mismatch");
             ensure!(valid_new_password(&pw), "invalid_password");
-            vault.create(&pw, Tier::default())?;
+            use std::io::Write;
+            let (mut setup, key) = vault.generate_setup()?;
+            let mut tty = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/tty")
+                .context("unsupported")?;
+            writeln!(tty, "{}", tr("recovery_once"))?;
+            let digits = Zeroizing::new(hex::encode(key.as_slice()));
+            writeln!(tty, "{}", digits.as_str())?;
+            drop(digits);
+            drop(key);
+            setup.create(&vault, &pw, Tier::default(), &*recovery_input()?)?;
         }
         "restore" => {
-            let missing = vault.restore(
+            let missing = vault.restore_bound(
                 &PathBuf::from(argument.context("invalid_target")?),
                 &secret("app_password")?,
+                &*recovery_input()?,
             )?;
             if missing > 0 {
                 eprintln!("{} ({missing})", tr("import_missing_attachment"));
@@ -182,6 +205,9 @@ fn main() {
         let key = error.to_string();
         let key = match key.as_str() {
             "unsupported"
+            | "legacy_vault"
+            | "rollback_detected"
+            | "recovery_mismatch"
             | "already_exists"
             | "invalid_data"
             | "invalid_target"

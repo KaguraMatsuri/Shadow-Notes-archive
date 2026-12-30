@@ -180,6 +180,15 @@ impl Vault {
     ) -> Result<Room> {
         // Check before repairing or migrating device-local preferences.
         self.location().check_known_head(bytes)?;
+        self.authenticate_device(bytes, password, silent, presence)
+    }
+    pub(super) fn authenticate_device(
+        &self,
+        bytes: &[u8],
+        password: &str,
+        silent: &dyn Device,
+        presence: &dyn Device,
+    ) -> Result<Room> {
         let id = store::digest(bytes.get(..bound::PREFIX).context("invalid_data")?);
         let local = Local::new(&self.dir, &id);
         let outer = self.dir.join(&local.outer);
@@ -250,19 +259,17 @@ impl Vault {
         room.sealed.app = Some(session.clone());
         self.activate_room(&mut state, room, bytes, true)
     }
-    pub(super) fn rotate_password(
+    pub(super) fn publish_rotation(
         &self,
         room: &mut Room,
-        password: &str,
-        tier: Tier,
+        master: Master,
+        root: LockedKey,
+        catalog: Catalog,
+        objects: codec::Unpublished,
         device: &dyn Device,
     ) -> Result<()> {
         let binding = room.binding.as_ref().context("unsupported")?;
         let local = Local::new(&self.dir, &binding.id());
-        let root = LockedKey::from(crypto::new_key());
-        let master = Master::new(&room.header.id.to_string(), password, tier, &root)?;
-        let mut catalog = room.catalog.clone();
-        catalog.rebind_roots(&room.catalog, &room.root, &root)?;
         let settings = self.dir.join("destinations.snc");
         let staged = self.dir.join("destinations.snc.next");
         let migrate = settings.try_exists()?;
@@ -283,7 +290,7 @@ impl Vault {
                 .as_ref()
                 .map(|_| Session::new(room, &master, local.preference(room)?, device))
                 .transpose()?;
-            room.commit(self, catalog, Some(master))?;
+            room.commit_staged(self, catalog, Some(master), objects)?;
             Ok(next)
         })();
         let next = match commit {
@@ -486,23 +493,39 @@ mod tests {
         note.body = "fixture".into();
         let id = v.save(&note)?.entry.id;
         v.protect(&id, None, None, Some("private"), Tier::Low)?;
-        v.protect_folder(&folder, None, Some("inside"), Tier::Low)?;
+        v.rotate(
+            &Rotation::new(
+                Some(SystemItem::Folder(folder.clone())),
+                None,
+                Some("inside"),
+                Tier::Low,
+            ),
+            None,
+            |_| Ok(Zeroizing::new("private".into())),
+        )?;
         let path = v.head_path()?;
         let old_head = fs::read(&path)?;
         let old = Binding::recover(&old_head, "before", &recovery)?;
         let settings = dir.path().join("destinations.snc");
         let original = store::encode(&old.root, "shadow/1/destinations", &Targets::default())?;
         store::atomic(&settings, &original)?;
+        let edit = Rotation::new(None, Some("before"), Some("after!"), Tier::Low);
+        let prompt = |req: UpgradePassword<'_>| {
+            Ok(Zeroizing::new(
+                match req {
+                    UpgradePassword::Folder(_) => "inside",
+                    _ => "private",
+                }
+                .to_owned(),
+            ))
+        };
+        assert!(v.rotate_on(&edit, None, prompt, &Cancel).is_err());
+        assert_eq!(fs::read(&path)?, old_head);
+        assert!(*old.root == *v.state()?.room()?.root);
+        v.rotate_on(&edit, None, prompt, &presence)?;
         {
             let mut state = v.state()?;
             let room = state.room()?;
-            assert!(
-                v.rotate_password(room, "after!", Tier::Low, &Cancel)
-                    .is_err()
-            );
-            assert_eq!(fs::read(&path)?, old_head);
-            assert!(*old.root == *room.root);
-            v.rotate_password(room, "after!", Tier::Low, &presence)?;
             assert!(*old.root != *room.root);
             assert!(v.load_targets(&room.root).is_some());
             assert!(v.load_targets(&old.root).is_none());

@@ -226,9 +226,28 @@ mod tests {
         let path = tmp.path().join("attachment");
         fs::write(&path, b"payload")?;
         let file = v.add_attachment(&id, &path, Some("secret"), Tier::Low)?;
-        v.protect(&id, None, None, Some("private"), Tier::Low)?;
-        v.protect_folder(&child, None, Some("inside"), Tier::Low)?;
-        v.protect_folder(&parent, None, Some("outside"), Tier::Low)?;
+        let ask = |request: UpgradePassword<'_>| {
+            Ok(Zeroizing::new(
+                match request {
+                    UpgradePassword::Folder(name) if name.ends_with("child") => "inside",
+                    UpgradePassword::Folder(_) => "outside",
+                    UpgradePassword::Note(_) => "private",
+                    UpgradePassword::Attachment { .. } => "secret",
+                }
+                .to_owned(),
+            ))
+        };
+        for (item, password) in [
+            (SystemItem::Note(id.clone()), "private"),
+            (SystemItem::Folder(child.clone()), "inside"),
+            (SystemItem::Folder(parent.clone()), "outside"),
+        ] {
+            v.rotate(
+                &Rotation::new(Some(item), None, Some(password), Tier::Low),
+                None,
+                ask,
+            )?;
+        }
         let folder = SystemItem::Folder(child.clone());
         let note = SystemItem::Note(id.clone());
         let attachment = SystemItem::Attachment(id.clone(), file.id.clone());
@@ -248,7 +267,14 @@ mod tests {
         v.unlock_folder(&parent, "outside")?;
         assert!(v.system_enabled(&folder));
         v.leave_folders(None)?;
-        v.change_password("master", "changed", Tier::Low)?;
+        let edit = Rotation::new(None, Some("master"), Some("changed"), Tier::Low);
+        let original = v.active_head()?;
+        assert!(
+            v.rotate(&edit, None, |_| anyhow::bail!("cancelled"))
+                .is_err()
+        );
+        assert_eq!(v.active_head()?, original);
+        v.rotate(&edit, None, ask)?;
         drop(v);
         let v = Vault::open(tmp.path())?;
         let head = fs::read(v.head_path()?)?;

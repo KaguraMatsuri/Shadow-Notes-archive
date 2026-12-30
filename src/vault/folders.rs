@@ -6,7 +6,7 @@ use tags::Tag;
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct FolderLock {
     pub(super) envelope: Envelope,
-    contents: Vec<u8>,
+    pub(super) contents: Vec<u8>,
     pub objects: BTreeSet<String>,
     #[serde(skip)]
     pub(super) key: Option<Arc<LockedKey>>,
@@ -417,6 +417,14 @@ impl Vault {
         let mut guard = self.state()?;
         let room = guard.room()?;
         ensure!(room.v2(), "unsupported");
+        if room.binding.is_some() {
+            drop(guard);
+            return self.rotate(
+                &Rotation::new(Some(SystemItem::Folder(id.into())), old, new, tier),
+                None,
+                |_| anyhow::bail!("password_required"),
+            );
+        }
         let mut catalog = room.catalog.clone();
         let parent = catalog.outer_key(&room.root, id)?.clone();
         if let Some(lock) = catalog.locks.get(id) {

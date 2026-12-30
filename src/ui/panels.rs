@@ -138,7 +138,16 @@ impl Desktop {
             Page::SaveRecovery => "save_recovery_key",
             Page::ConfirmRecovery => "reenter_recovery_key",
             Page::Upgrade | Page::UpgradePassword | Page::Upgrading | Page::Verifying => {
-                "upgrade_vault"
+                if matches!(
+                    self.page,
+                    Page::UpgradePassword | Page::Upgrading | Page::Verifying
+                ) {
+                    "rotating_keys"
+                } else if self.recovery.bound {
+                    "rotate_recovery"
+                } else {
+                    "upgrade_vault"
+                }
             }
             Page::Migration(p) => {
                 if p.attachment.is_some() {
@@ -225,7 +234,11 @@ impl Desktop {
                 .child(self.field("recovery_key", &self.fields.password, true, cx))
                 .child(self.confirm(
                     if self.unlocked {
-                        "upgrade_vault"
+                        if self.recovery.bound {
+                            "rotate_recovery"
+                        } else {
+                            "upgrade_vault"
+                        }
                     } else {
                         "confirm_create"
                     },
@@ -233,16 +246,32 @@ impl Desktop {
                 )),
             Page::Upgrade => v_flex()
                 .gap_3()
-                .child(tr("upgrade_hint"))
-                .child(hint(tr("upgrade_space"), cx))
-                .child(hint(tr("upgrade_passwords"), cx))
+                .child(tr(if self.recovery.bound {
+                    "rotate_hint"
+                } else {
+                    "upgrade_hint"
+                }))
+                .when(self.recovery.bound, |v| {
+                    v.child(hint(tr("rotation_cost"), cx))
+                })
+                .when(!self.recovery.bound, |v| {
+                    v.child(hint(tr("upgrade_space"), cx))
+                        .child(hint(tr("upgrade_passwords"), cx))
+                })
                 .when(!self.recovery.device.supports_bound(), |v| {
                     v.child(tr("device_unavailable"))
                 })
                 .child(self.field("app_password", &self.fields.password, true, cx))
                 .child(
-                    self.confirm("upgrade_vault", cx)
-                        .disabled(self.busy || !self.recovery.device.supports_bound()),
+                    self.confirm(
+                        if self.recovery.bound {
+                            "rotate_recovery"
+                        } else {
+                            "upgrade_vault"
+                        },
+                        cx,
+                    )
+                    .disabled(self.busy || !self.recovery.device.supports_bound()),
                 ),
             Page::UpgradePassword => v_flex()
                 .gap_4()
@@ -255,7 +284,7 @@ impl Desktop {
                 v_flex().child(tr(if self.page == Page::Verifying {
                     "verifying_upgrade"
                 } else {
-                    "upgrading"
+                    "rotating_keys"
                 }))
             }
             Page::Migration(p) => v_flex()
@@ -553,37 +582,23 @@ impl Desktop {
 
     fn protection(&self, cx: &Context<Self>) -> Div {
         let available = self.recovery.device.supports_bound();
-        let mut choices = v_flex().gap_2().w_full().child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .child(tr("protection_method")),
-        );
-        for (bound, key, detail) in [
-            (
-                true,
-                "device_bound",
-                if available {
+        v_flex()
+            .gap_2()
+            .w_full()
+            .child(
+                gpui_component::radio::Radio::new("device_bound")
+                    .label(tr("device_bound"))
+                    .checked(true)
+                    .disabled(true),
+            )
+            .child(hint(
+                tr(if available {
                     "device_bound_hint"
                 } else {
                     "device_unavailable"
-                },
-            ),
-            (false, "password_only", "password_only_hint"),
-        ] {
-            choices = choices
-                .child(
-                    gpui_component::radio::Radio::new(key)
-                        .label(tr(key))
-                        .checked(self.recovery.bound == bound)
-                        .disabled(self.busy || (bound && !available))
-                        .on_change(cx.listener(move |this, _, _, cx| {
-                            this.recovery.bound = bound;
-                            cx.notify();
-                        })),
-                )
-                .child(hint(tr(detail), cx));
-        }
-        choices
+                }),
+                cx,
+            ))
     }
 
     fn save_recovery(&self, cx: &Context<Self>) -> Div {
@@ -661,6 +676,27 @@ impl Desktop {
                 ))
                 .child(self.field("app_password", &self.fields.password, true, cx))
                 .child(self.confirm("unlock", cx));
+            if self.history_pending {
+                content = content.child(
+                    Button::new("accept_history")
+                        .label(tr("accept_history"))
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let password = this.fields.value(cx);
+                            if password.is_empty() {
+                                this.problem("password_required", cx);
+                                return;
+                            }
+                            this.work(
+                                window,
+                                cx,
+                                "unlock_failed",
+                                move |v| v.accept_history(&password),
+                                |this, (), window, cx| this.enter(window, cx),
+                            );
+                        })),
+                );
+            }
             if self.app_system {
                 content = content.child(
                     Button::new("app-system-open")
@@ -683,10 +719,18 @@ impl Desktop {
                 .child(self.protection(cx))
                 .child(self.new_password("app_password", cx))
                 .child(hint(tr("password_no_recovery"), cx))
-                .child(self.confirm("create_vault", cx))
                 .child(
-                    self.goto("restore_backup", Glyph::CloudDownload, Page::Restore, cx)
-                        .label(tr("restore_backup")),
+                    self.confirm("create_vault", cx)
+                        .disabled(self.busy || !self.recovery.device.supports_bound()),
+                )
+                .child(
+                    self.goto(
+                        "restore_backup",
+                        Glyph::CloudDownload,
+                        Page::RestoreBound,
+                        cx,
+                    )
+                    .label(tr("restore_backup")),
                 );
         }
         content.child(
@@ -705,9 +749,11 @@ impl Desktop {
             ("backup", Glyph::CloudUpload, Page::Backups),
             ("import", Glyph::FileInput, Page::Import),
         ] {
-            if page == Page::Upgrade && !matches!(self.vault.is_bound(), Ok(false)) {
-                continue;
-            }
+            let key = if page == Page::Upgrade && self.recovery.bound {
+                "rotate_recovery"
+            } else {
+                key
+            };
             list = list.child(
                 (if self.page == Page::Settings {
                     self.goto(key, icon, page, cx)
@@ -720,7 +766,7 @@ impl Desktop {
                 .justify_start(),
             );
         }
-        if matches!(self.vault.is_bound(), Ok(true)) {
+        if self.recovery.bound {
             list = list.child(hint(tr("security"), cx)).child(
                 Checkbox::new("app-system-enable")
                     .label(tr("system_enable"))

@@ -20,7 +20,8 @@ pub use store::AttachmentTransfer;
 pub use vault::{
     Appearance, Attachment, CompatibilityWarning, CopyPermit, Entry, ExportedNote, ListPreferences,
     Media, MigrationPrompt, Note, NoteAction, NoteOrder, PasteAt, PasteFile, RecoverySetup,
-    SystemItem, TagChange, TagInfo, TrashPlan, UpgradePassword, Vault, reference, references,
+    Rotation, SystemItem, TagChange, TagInfo, TrashPlan, UpgradePassword, Vault, reference,
+    references,
 };
 
 pub fn data_dir() -> anyhow::Result<std::path::PathBuf> {

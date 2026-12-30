@@ -18,10 +18,31 @@ pub(super) struct Prompt {
     reply: Sender<Zeroizing<String>>,
 }
 
+fn ask_factor(events: &Sender<Event>, request: UpgradePassword<'_>) -> Result<Zeroizing<String>> {
+    let (label, name) = match request {
+        UpgradePassword::Folder(name) => ("password", name.to_owned()),
+        UpgradePassword::Note(name) => ("note_password", name.to_owned()),
+        UpgradePassword::Attachment { note, name } => {
+            ("attachment_password", format!("{note} · {name}"))
+        }
+    };
+    let (reply, answer) = unbounded();
+    events
+        .try_send(Event::Prompt(Prompt {
+            label,
+            name: Zeroizing::new(name),
+            reply,
+        }))
+        .map_err(|_| anyhow::anyhow!("locked"))?;
+    answer
+        .recv_blocking()
+        .map_err(|_| anyhow::anyhow!("locked"))
+}
 enum Event {
     Prompt(Prompt),
     Verifying,
     Finished(Result<Arc<Vault>>),
+    Rotated(Page, Result<()>),
 }
 
 pub(super) struct Recovery {
@@ -46,7 +67,7 @@ impl Recovery {
             #[cfg(target_os = "macos")]
             clip: None,
             device,
-            bound: device.supports_bound(),
+            bound: true,
             display: None,
             pending: None,
             prompt: None,
@@ -113,7 +134,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !(self.page == Page::Auth && !self.exists && self.recovery.bound
+        if !(self.page == Page::Auth && !self.exists
             || self.page == Page::Upgrade
             || self.page.bound_restore())
         {
@@ -178,7 +199,13 @@ impl Desktop {
             return;
         };
         if self.unlocked {
-            self.upgrade(pending, key, window, cx);
+            if matches!(self.vault.is_bound(), Ok(true)) {
+                let edit =
+                    shadow_notes::Rotation::new(None, Some(&pending.password), None, pending.tier);
+                self.rotate_keys(edit, Some((pending.setup, key)), window, cx);
+            } else {
+                self.upgrade(pending, key, window, cx);
+            }
         } else {
             self.fields = Fields::new(window, cx);
             self.work(
@@ -195,6 +222,35 @@ impl Desktop {
         }
     }
 
+    pub(super) fn rotate_keys(
+        &mut self,
+        edit: shadow_notes::Rotation,
+        mut recovery: Option<(RecoverySetup, Key)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let origin = self.page.clone();
+        self.go(Page::Upgrading, window, cx);
+        if self.page != Page::Upgrading {
+            return;
+        }
+        let source = self.vault.clone();
+        let (events, receiver) = unbounded();
+        let job = std::thread::Builder::new().spawn(move || {
+            let result = source.rotate(
+                &edit,
+                recovery.as_mut().map(|(s, k)| (s, &**k)),
+                |request| ask_factor(&events, request),
+            );
+            let _ = events.try_send(Event::Rotated(origin, result));
+        });
+        if job.is_err() {
+            self.go(Page::Settings, window, cx);
+            self.problem("save_failed", cx);
+            return;
+        }
+        self.observe_rotation(receiver, window, cx);
+    }
     fn upgrade(
         &mut self,
         mut pending: Pending,
@@ -215,26 +271,7 @@ impl Desktop {
                 &source,
                 &pending.password,
                 &key,
-                |request| {
-                    let (label, name) = match request {
-                        UpgradePassword::Folder(name) => ("password", name.to_owned()),
-                        UpgradePassword::Note(name) => ("note_password", name.to_owned()),
-                        UpgradePassword::Attachment { note, name } => {
-                            ("attachment_password", format!("{note} · {name}"))
-                        }
-                    };
-                    let (reply, answer) = unbounded();
-                    events
-                        .try_send(Event::Prompt(Prompt {
-                            label,
-                            name: Zeroizing::new(name),
-                            reply,
-                        }))
-                        .map_err(|_| anyhow::anyhow!("locked"))?;
-                    answer
-                        .recv_blocking()
-                        .map_err(|_| anyhow::anyhow!("locked"))
-                },
+                |request| ask_factor(&events, request),
                 || {
                     let _ = events.try_send(Event::Verifying);
                 },
@@ -246,6 +283,14 @@ impl Desktop {
             self.problem("upgrade_failed", cx);
             return;
         }
+        self.observe_rotation(receiver, window, cx);
+    }
+    fn observe_rotation(
+        &mut self,
+        receiver: gpui_kit::base::async_util::Receiver<Event>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.busy = true;
         self.recovery.task = Some(cx.spawn_in(window, async move |weak, cx| {
             loop {
@@ -253,7 +298,7 @@ impl Desktop {
                     .recv()
                     .await
                     .unwrap_or_else(|_| Event::Finished(Err(anyhow::anyhow!("upgrade_failed"))));
-                let last = matches!(event, Event::Finished(_));
+                let last = matches!(event, Event::Finished(_) | Event::Rotated(..));
                 if weak
                     .update_in(cx, |this, window, cx| this.upgrade_event(event, window, cx))
                     .is_err()
@@ -289,6 +334,43 @@ impl Desktop {
             Event::Verifying => {
                 self.page = Page::Verifying;
                 self.busy = true;
+            }
+            Event::Rotated(page, outcome) => {
+                let recovery = page == Page::ConfirmRecovery;
+                match outcome {
+                    Err(e) => {
+                        self.go(if recovery { Page::Upgrade } else { page }, window, cx);
+                        self.fail(e, "save_failed", cx);
+                    }
+                    Ok(()) => {
+                        match page {
+                            Page::NotePassword => self.reload_note(Page::Library, window, cx),
+                            Page::AttachmentPassword(_) => {
+                                self.reload_note(Page::Attachments, window, cx)
+                            }
+                            Page::FolderPassword(id) => {
+                                let parent = self
+                                    .folders
+                                    .iter()
+                                    .find(|f| f.id == id)
+                                    .and_then(|f| f.parent.clone());
+                                self.reset_folder_scope(window, cx);
+                                self.folder = parent.map_or(Folder::All, Folder::Directory);
+                                self.go(Page::Library, window, cx);
+                                self.refresh(cx);
+                            }
+                            _ => {
+                                self.clear_session(false, false, window, cx);
+                                self.enter(window, cx);
+                            }
+                        }
+                        self.notice = Some(tr(if recovery {
+                            "recovery_rotated"
+                        } else {
+                            "password_saved"
+                        }));
+                    }
+                }
             }
             Event::Finished(Ok(target)) => {
                 #[cfg(any(test, not(unix)))]

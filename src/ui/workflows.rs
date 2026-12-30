@@ -222,6 +222,7 @@ impl Desktop {
     }
 
     pub(super) fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recovery.bound = matches!(self.vault.is_bound(), Ok(true));
         self.exists = true;
         self.unlocked = true;
         self.quick = false;
@@ -290,7 +291,9 @@ impl Desktop {
         self.fields.clear_secrets(window, cx);
         self.focus.focus(window, cx);
         #[cfg(all(not(test), unix))]
-        if self.attachment_job.is_some() {
+        if self.attachment_job.is_some()
+            || matches!(self.page, Page::Upgrading | Page::UpgradePassword)
+        {
             self.lock(window, cx);
             return;
         }
@@ -309,6 +312,18 @@ impl Desktop {
         #[cfg(target_os = "macos")]
         self.recovery.clear_clipboard();
         if !self.unlocked && !self.cold_pending {
+            return;
+        }
+        #[cfg(all(not(test), unix))]
+        if matches!(self.page, Page::Upgrading | Page::UpgradePassword) {
+            self.recovery.prompt.take();
+            self.busy = false;
+            self.lock_pending = false;
+            match self.vault.interrupt_transfer(self.cold_pending) {
+                Ok((quick, system)) => self.clear_session(quick, system, window, cx),
+                Err(err) => self.fail(err, "lock_failed", cx),
+            }
+            cx.notify();
             return;
         }
         #[cfg(all(not(test), unix))]
@@ -590,16 +605,12 @@ impl Desktop {
                     );
                     return;
                 }
-                if create && self.recovery.bound {
+                if create {
+                    if !self.recovery.device.supports_bound() {
+                        self.problem("device_unavailable", cx);
+                        return;
+                    }
                     self.start_recovery(password, window, cx);
-                } else if create {
-                    self.work(
-                        window,
-                        cx,
-                        "unlock_failed",
-                        move |v| v.create(&password, tier).map(|_| None),
-                        Self::after_password,
-                    );
                 } else {
                     self.fields.clear_secrets(window, cx);
                     match self.vault.compatibility_warning() {
@@ -1063,6 +1074,44 @@ impl Desktop {
             };
             password
         };
+        if matches!(self.vault.is_bound(), Ok(true)) {
+            use shadow_notes::{Rotation, SystemItem};
+            let (item, protected) = match &self.page {
+                Page::FolderPassword(id) => (
+                    Some(SystemItem::Folder(id.clone())),
+                    self.folders.iter().any(|f| f.id == *id && f.protected),
+                ),
+                Page::MasterPassword if !remove => (None, true),
+                Page::AttachmentPassword(a) => {
+                    let Some(id) = self.active_id() else {
+                        return;
+                    };
+                    (Some(SystemItem::Attachment(id, a.id.clone())), a.protected)
+                }
+                Page::NotePassword => {
+                    let Some(draft) = &self.draft else {
+                        return;
+                    };
+                    (
+                        Some(SystemItem::Note(draft.note.entry.id.clone())),
+                        draft.note.entry.protected,
+                    )
+                }
+                _ => return,
+            };
+            if protected && old.is_empty() {
+                self.problem("password_required", cx);
+                return;
+            }
+            let edit = Rotation::new(
+                item,
+                protected.then_some(old.as_str()),
+                (!remove).then_some(new.as_str()),
+                tier,
+            );
+            self.rotate_keys(edit, None, window, cx);
+            return;
+        }
         if let Page::FolderPassword(id) = self.page.clone() {
             let protected = self.folders.iter().any(|f| f.id == id && f.protected);
             if protected && old.is_empty() {
@@ -1153,7 +1202,7 @@ impl Desktop {
         );
     }
 
-    fn reload_note(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn reload_note(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.active_id() else {
             return;
         };

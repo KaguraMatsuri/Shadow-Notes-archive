@@ -267,3 +267,57 @@ fn editor_ack_keeps_local_text_and_matches_published_rows() -> Result<()> {
     assert_eq!(v.read(&note.entry.id, None)?.body, old);
     Ok(())
 }
+
+#[test]
+fn bound_rotation_prompt_cancel_retry_and_recovery() -> Result<()> {
+    use shadow_notes::{DeviceSecurity, Rotation, SystemItem, UpgradePassword};
+    if !DeviceSecurity::current().supports_bound() {
+        eprintln!("Device-bound worker unavailable");
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let v = open(tmp.path())?;
+    let (mut setup, key) = v.generate_setup()?;
+    setup.create(&v, "fixture", Tier::Low, &key)?;
+    let mut note = Note {
+        body: "rotated through worker".into(),
+        ..Default::default()
+    };
+    note.entry.title = "private entry".into();
+    let id = v.save_while(&note, &|| false)?.entry.id;
+    v.rotate(
+        &Rotation::new(
+            Some(SystemItem::Note(id.clone())),
+            None,
+            Some("secret"),
+            Tier::Low,
+        ),
+        None,
+        |_| anyhow::bail!("unexpected"),
+    )?;
+    let edit = Rotation::new(None, Some("fixture"), Some("changed"), Tier::Low);
+    let head = v.storage_path().join("current");
+    let original = std::fs::read(&head)?;
+    assert!(
+        v.rotate(&edit, None, |_| anyhow::bail!("cancelled"))
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&head)?, original);
+    let ask = |request: UpgradePassword<'_>| {
+        assert!(matches!(request, UpgradePassword::Note("private entry")));
+        Ok(Zeroizing::new("secret".to_owned()))
+    };
+    v.rotate(&edit, None, ask)?;
+    assert_ne!(std::fs::read(&head)?, original);
+    assert_eq!(v.read(&id, Some("secret"))?.body, note.body);
+    let (mut replacement, next) = v.generate_setup()?;
+    v.rotate(
+        &Rotation::new(None, Some("changed"), None, Tier::Low),
+        Some((&mut replacement, &next)),
+        ask,
+    )?;
+    assert!(v.read(&id, None).is_err());
+    assert_eq!(v.read(&id, Some("secret"))?.body, note.body);
+    v.cold_lock()?;
+    Ok(())
+}

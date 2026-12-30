@@ -211,9 +211,11 @@ impl RecoverySetup {
             }
             #[cfg(unix)]
             File::open(&target.dir)?.sync_all()?;
-            target
-                .location()
-                .publish(&target.dir.join(store::head(true)), &bytes)
+            target.location().publish(
+                &target.dir.join(store::head(true)),
+                &bytes,
+                Some(checked.header.revision),
+            )
         })();
         if let Err(err) = publish {
             for path in installed {
