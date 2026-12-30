@@ -183,6 +183,7 @@ impl SealedDraft {
             Zeroizing::new(String::new()),
             Zeroizing::new(String::new()),
         ];
+        let mut buf = Zeroizing::new(Vec::new());
         for (slot, chunks) in self.fields.iter().enumerate() {
             fields[slot].reserve(
                 chunks
@@ -192,7 +193,7 @@ impl SealedDraft {
             );
             for (index, chunk) in chunks.iter().enumerate() {
                 ensure!(!cancelled(), "conflict");
-                let mut buf = Zeroizing::new(chunk.ciphertext.clone());
+                buf.extend_from_slice(&chunk.ciphertext);
                 cipher
                     .decrypt_in_place(
                         XNonce::from_slice(&chunk.nonce),
@@ -201,6 +202,8 @@ impl SealedDraft {
                     )
                     .map_err(|_| anyhow!("invalid_data"))?;
                 fields[slot].push_str(std::str::from_utf8(&buf)?);
+                zeroize::Zeroize::zeroize(buf.as_mut_slice());
+                buf.clear();
             }
         }
         ensure!(!cancelled(), "conflict");
@@ -214,7 +217,7 @@ impl SealedDraft {
     }
 }
 
-// The first edit after saving has no ciphertext to reuse. Borrow the Rope
+// The first edit without a snapshot has no ciphertext to reuse. Borrow the Rope
 // slices until all workers join. Keep the original indices for authentication.
 fn first_body<'a>(
     parts: &[&'a str],

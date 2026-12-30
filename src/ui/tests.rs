@@ -62,7 +62,8 @@ fn unlock_edit_search_and_lock(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_millis(705));
     cx.run_until_parked();
     assert_eq!(vault.read(&id, None).unwrap().body, BODY);
-    assert!(snapshot.upgrade().is_none());
+    // Saving keeps the current encrypted snapshot until another edit or lock.
+    assert!(snapshot.upgrade().is_some());
 
     cx.update_window(handle.into(), |_, window, cx| {
         // Apply the same live language update as the picker without persisting a preference.
@@ -91,6 +92,21 @@ fn unlock_edit_search_and_lock(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(vault.read(&id, None).unwrap().entry.title.is_empty());
 
+    assert!(snapshot.upgrade().is_none());
+    let latest = cx
+        .update_window(handle.into(), |_, _, cx| {
+            Arc::downgrade(
+                desktop
+                    .read(cx)
+                    .draft
+                    .as_ref()
+                    .unwrap()
+                    .snapshot
+                    .as_ref()
+                    .unwrap(),
+            )
+        })
+        .unwrap();
     // Lock before the debounce deadline. The title must be durable on disk.
     cx.update_window(handle.into(), |_, window, cx| {
         window.click("lock", cx);
@@ -102,6 +118,7 @@ fn unlock_edit_search_and_lock(cx: &mut TestAppContext) {
         assert!(window.find("unlock").visible());
     })
     .unwrap();
+    assert!(latest.upgrade().is_none());
     assert!(vault.list().is_err());
     vault.unlock("fixture").unwrap();
     let note = vault.read(&id, None).unwrap();

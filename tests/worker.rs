@@ -237,3 +237,33 @@ fn old_plan_cannot_select_a_new_workers_first_lease() -> Result<()> {
     assert_eq!(next.empty_trash(current)?, 1);
     Ok(())
 }
+
+#[test]
+fn editor_ack_keeps_local_text_and_matches_published_rows() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let v = open(temp.path())?;
+    v.create("fixture", Tier::Low)?;
+    let mut note = v.save(&Note::default())?;
+    for text in ["a\0\n📝", "文字\r\n", "", "тест"] {
+        note.body = text.repeat(5000);
+        note.remarks = if text.is_empty() {
+            "备注".into()
+        } else {
+            String::new()
+        };
+        let ptr = note.body.as_ptr();
+        v.save_editor(&mut note, &|| false)?;
+        assert_eq!(note.body.as_ptr(), ptr);
+        let loaded = v.read(&note.entry.id, None)?;
+        assert_eq!(loaded.body, note.body);
+        assert_eq!(loaded.remarks, note.remarks);
+        for preview in [true, false] {
+            assert!(note.display_entry(preview) == v.list_for_display(preview)?[0]);
+        }
+    }
+    let old = note.body.clone();
+    note.body.push('!');
+    assert!(v.save_editor(&mut note, &|| true).is_err());
+    assert_eq!(v.read(&note.entry.id, None)?.body, old);
+    Ok(())
+}

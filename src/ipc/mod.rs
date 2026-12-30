@@ -24,6 +24,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 mod special;
+mod text;
 pub use special::*;
 // Temporary decoded credentials must not be retained by the allocator.
 #[derive(Deserialize, zeroize::ZeroizeOnDrop)]
@@ -45,6 +46,7 @@ impl std::ops::Deref for Recovery {
     }
 }
 type Bytes = Zeroizing<Vec<u8>>;
+const NOTE_METADATA: u8 = 8;
 const LIMIT: usize = 512 * 1024 * 1024;
 fn encode(value: impl Serialize) -> Result<Bytes> {
     let mut bytes = Zeroizing::new(Vec::new());
@@ -55,22 +57,32 @@ fn encode(value: impl Serialize) -> Result<Bytes> {
 fn decode<T: DeserializeOwned>(b: &[u8]) -> Result<T> {
     serde_json::from_slice(b).context("invalid_data")
 }
-fn send(mut s: &UnixStream, kind: u8, b: &[u8]) -> Result<()> {
-    ensure!(b.len() <= LIMIT, "invalid_data");
+fn send(s: &UnixStream, kind: u8, b: &[u8]) -> Result<()> {
+    send_parts(s, kind, b, &[])
+}
+fn send_parts(mut s: &UnixStream, kind: u8, b: &[u8], body: &[u8]) -> Result<()> {
+    let length = b.len().checked_add(body.len()).context("invalid_data")?;
+    ensure!(length <= LIMIT, "invalid_data");
     let mut header = [kind; 5];
-    header[1..].copy_from_slice(&(b.len() as u32).to_le_bytes());
+    header[1..].copy_from_slice(&(length as u32).to_le_bytes());
     s.write_all(&header)?;
     s.write_all(b)?;
+    s.write_all(body)?;
     Ok(())
 }
-fn recv(mut s: &UnixStream) -> Result<(u8, Bytes)> {
+fn recv(s: &UnixStream) -> Result<(u8, Bytes)> {
+    let mut b = Bytes::default();
+    let kind = recv_into(s, &mut b)?;
+    Ok((kind, b))
+}
+fn recv_into(mut s: &UnixStream, b: &mut Bytes) -> Result<u8> {
     let mut h = [0; 5];
     s.read_exact(&mut h)?;
     let len = u32::from_le_bytes(h[1..].try_into()?) as usize;
     ensure!(len <= LIMIT, "invalid_data");
-    let mut b = Zeroizing::new(vec![0; len]);
-    s.read_exact(&mut b)?;
-    Ok((h[0], b))
+    b.resize(len, 0);
+    s.read_exact(b)?;
+    Ok(h[0])
 }
 pub(crate) mod entry {
     use super::*;
@@ -157,6 +169,16 @@ impl Vault {
         &self,
         name: &str,
         args: impl Serialize,
+        event: impl FnMut(u8, &[u8]) -> Result<Bytes>,
+    ) -> Result<Bytes> {
+        self.request_parts(name, args, None, None, event)
+    }
+    fn request_parts(
+        &self,
+        name: &str,
+        args: impl Serialize,
+        body: Option<&str>,
+        mut metadata: Option<&mut Bytes>,
         mut event: impl FnMut(u8, &[u8]) -> Result<Bytes>,
     ) -> Result<Bytes> {
         // A request starting during revocation must wait for its acknowledgement.
@@ -171,7 +193,12 @@ impl Vault {
         buf.extend(name.as_bytes());
         buf.push(0);
         serde_json::to_writer(&mut *buf, &args)?;
-        send(&s, 0, &buf)?;
+        // JSON metadata cannot contain a literal NUL. The rest of this
+        // bounded frame is verbatim UTF-8, including any embedded NULs.
+        if body.is_some() {
+            buf.push(0);
+        }
+        send_parts(&s, 0, &buf, body.unwrap_or_default().as_bytes())?;
         drop(buf);
         loop {
             let (kind, b) = recv(&s).context("locked")?;
@@ -181,6 +208,11 @@ impl Vault {
                     return Ok(b);
                 }
                 1 => bail!("{}", std::str::from_utf8(&b)?),
+                NOTE_METADATA => {
+                    // Both parts belong to this request. The final frame is
+                    // still checked against the lock epoch before returning.
+                    *metadata.take().context("invalid_data")? = b;
+                }
                 _ => match event(kind, &b) {
                     Ok(reply) => send(&s, 0, &reply)?,
                     Err(_) => send(&s, 1, &[])?,
@@ -225,7 +257,7 @@ macro_rules! methods {
                 wrap!($kind, self.call(stringify!($name), ($($arg,)*)))
             })*
         }
-        fn dispatch(w:&mut Worker, s:&UnixStream, name:&str, b:&[u8], epoch:u64) -> Result<Bytes> {
+        fn dispatch(w:&mut Worker, s:&UnixStream, name:&str, b:&[u8], epoch:u64, reply_body:&mut Option<Zeroizing<String>>) -> Result<Bytes> {
             match name {
                 $(stringify!($name) => {
                     let ($($arg,)*):($($wire,)*) = decode(b)?;
@@ -233,7 +265,7 @@ macro_rules! methods {
                     let result:Result<_> = $body;
                     encode(result?)
                 },)*
-                _ => w.special(s, name, b, epoch)
+                _ => w.special(s, name, b, epoch,reply_body)
             }
         }
     };
@@ -298,8 +330,9 @@ pub fn serve() -> Result<()> {
         std::process::exit(0);
     })?;
     send(&data, 0, b"null")?;
+    let mut frame = Bytes::default();
     loop {
-        let (kind, frame) = recv(&data)?;
+        let kind = recv_into(&data, &mut frame)?;
         ensure!(kind == 0, "invalid_data");
         ensure!(frame.len() > 8, "invalid_data");
         let id = u64::from_le_bytes(frame[..8].try_into()?);
@@ -309,12 +342,19 @@ pub fn serve() -> Result<()> {
             .context("invalid_data")?
             + 8;
         let name = std::str::from_utf8(&frame[8..end])?;
+        let mut reply_body = None;
         let result = if w.epoch.load(Ordering::SeqCst) == id {
-            dispatch(&mut w, &data, name, &frame[end + 1..], id)
+            dispatch(&mut w, &data, name, &frame[end + 1..], id, &mut reply_body)
         } else {
             Err(anyhow!("locked"))
         };
-        drop(frame);
+        // Keep only a wiped, bounded allocation across requests.
+        if frame.capacity() > 2 * 1024 * 1024 {
+            frame = Bytes::default();
+        } else {
+            zeroize::Zeroize::zeroize(frame.as_mut_slice());
+            frame.clear();
+        }
         let mut live = active.lock().unwrap();
         let stale = w.epoch.load(Ordering::SeqCst) != id;
         if stale {
@@ -329,7 +369,14 @@ pub fn serve() -> Result<()> {
         drop(live);
         match result {
             _ if stale => send(&data, 1, b"locked")?,
-            Ok(bytes) => send(&data, 0, &bytes)?,
+            Ok(bytes) => {
+                if let Some(body) = reply_body {
+                    send(&data, NOTE_METADATA, &bytes)?;
+                    send(&data, 0, body.as_bytes())?;
+                } else {
+                    send(&data, 0, &bytes)?
+                }
+            }
             Err(err) => {
                 let code = err.to_string();
                 let safe = if code.len() < 80

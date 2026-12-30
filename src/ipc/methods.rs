@@ -9,10 +9,8 @@ methods! {
     checked change_password(old: &str, new: &str, tier: Tier) -> Result<()> [Secret,Secret,Tier] => |v| v.change_password(&old,&new,tier);
     plain list_preferences() -> ListPreferences [] => |v| Ok(v.list_preferences());
     checked save_list_preferences(preferences: &ListPreferences) -> Result<()> [ListPreferences] => |v| v.save_list_preferences(&preferences);
-    checked read(id: &str, password: Option<&str>) -> Result<Note> [String,Option<Secret>] => |v| v.read(&id,password.as_deref());
     plain cached(id: &str) -> bool [String] => |v| Ok(v.cached(&id));
     checked set_created(id: &str, created: i64) -> Result<Note> [String,i64] => |v| v.set_created(&id,created);
-    checked save(note: &Note) -> Result<Note> [Note] => |v| v.save(&note);
     checked protect(id: &str, attachment: Option<&str>, old: Option<&str>, new: Option<&str>, tier: Tier) -> Result<()> [String,Option<String>,Option<Secret>,Option<Secret>,Tier] => |v| v.protect(&id,attachment.as_deref(),old.as_deref(),new.as_deref(),tier);
     checked remove_attachment(id: &str, attachment: &str) -> Result<()> [String,String] => |v| v.remove_attachment(&id,&attachment);
     checked targets() -> Result<Targets> [] => |v| v.targets();
@@ -31,7 +29,6 @@ methods! {
     plain system_enabled(item: &SystemItem) -> bool [SystemItem] => |v| Ok(v.system_enabled(&item));
     checked set_system_unlock(item: &SystemItem, password: &str, enabled: bool) -> Result<()> [SystemItem,Secret,bool] => |v| v.set_system_unlock(&item,&password,enabled);
     checked unlock_folder_system(id: &str) -> Result<()> [String] => |v| v.unlock_folder_system(&id);
-    checked read_system(id: &str) -> Result<Note> [String] => |v| v.read_system(&id);
     checked restore_bound(folder: &Path, password: &str, recovery: &[u8; 32]) -> Result<usize> [PathBuf,Secret,Recovery] => |v| v.restore_bound(&folder,&password,&recovery);
     checked restore_webdav_bound(webdav: &WebDav, password: &str, recovery: &[u8; 32]) -> Result<usize> [WebDav,Secret,Recovery] => |v| v.restore_webdav_bound(&webdav,&password,&recovery);
     plain app_unlock_enabled() -> bool [] => |v| Ok(v.app_unlock_enabled());

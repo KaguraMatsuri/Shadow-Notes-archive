@@ -310,11 +310,39 @@ impl Drop for Room {
         self.revoke_media(None, None);
     }
 }
+impl Note {
+    /// Match list_for_display without reloading unrelated rows and trees.
+    pub fn display_entry(&self, show_preview: bool) -> Entry {
+        let mut entry = self.entry.clone();
+        entry.preview.zeroize();
+        if show_preview {
+            entry.preview = snippet_from(&self.body, &self.remarks, |id| {
+                self.attachments
+                    .iter()
+                    .find(|f| f.id == id)
+                    .map(|f| f.name.as_str())
+            });
+        }
+        entry
+    }
+}
 fn snippet(text: &Text) -> String {
-    let body = if text.remarks.trim().is_empty() {
-        &text.body
+    snippet_from(&text.body, &text.remarks, |id| {
+        text.files
+            .iter()
+            .find(|p| p.info.id == id)
+            .map(|f| f.info.name.as_str())
+    })
+}
+fn snippet_from<'a>(
+    body: &str,
+    remarks: &str,
+    file_name: impl Fn(&str) -> Option<&'a str>,
+) -> String {
+    let body = if remarks.trim().is_empty() {
+        body
     } else {
-        &text.remarks
+        remarks
     };
     let mut display = Zeroizing::new(String::new());
     let mut start = 0;
@@ -322,9 +350,9 @@ fn snippet(text: &Text) -> String {
         if range.start.saturating_sub(start) >= 480 {
             break;
         }
-        if let Some(file) = text.files.iter().find(|p| p.info.id == id) {
+        if let Some(name) = file_name(id) {
             display.push_str(&body[start..range.start]);
-            display.push_str(&file.info.name);
+            display.push_str(name);
             start = range.end;
             if display.len() >= 480 {
                 break;
@@ -1480,6 +1508,12 @@ impl Vault {
     }
     pub fn save(&self, note: &Note) -> Result<Note> {
         self.save_while(note, &|| false)
+    }
+    pub fn save_editor(&self, note: &mut Note, cancelled: &impl Fn() -> bool) -> Result<()> {
+        let saved = self.save_while(note, cancelled)?;
+        note.zeroize();
+        *note = saved;
+        Ok(())
     }
     pub fn save_while(&self, note: &Note, cancelled: &impl Fn() -> bool) -> Result<Note> {
         let mut guard = self.state()?;

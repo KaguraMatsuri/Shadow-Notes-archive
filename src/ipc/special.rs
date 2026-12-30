@@ -101,17 +101,6 @@ impl Vault {
             Ok(Bytes::default())
         })?)
     }
-    pub fn read_while(
-        &self,
-        id: &str,
-        password: Option<&str>,
-        stop: &impl Fn() -> bool,
-    ) -> Result<Note> {
-        self.cancellable("load", (id, password), stop)
-    }
-    pub fn save_while(&self, note: &Note, stop: &impl Fn() -> bool) -> Result<Note> {
-        self.cancellable("commit", note, stop)
-    }
     pub fn search_ids_while(
         &self,
         q: &str,
@@ -355,6 +344,7 @@ impl Worker {
         name: &str,
         b: &[u8],
         epoch: u64,
+        reply_body: &mut Option<Zeroizing<String>>,
     ) -> Result<Bytes> {
         let v = self.vault.clone();
         let last = std::cell::Cell::new(None::<Instant>);
@@ -380,9 +370,15 @@ impl Worker {
             ),
             "load" => {
                 let (id, p): (String, Option<Secret>) = decode(b)?;
-                encode(v.read_while(&id, p.as_deref(), &stop)?)
+                text::pack(v.read_while(&id, p.as_deref(), &stop)?, reply_body)
             }
-            "commit" => encode(v.save_while(&decode(b)?, &stop)?),
+            "load_system" => text::pack(v.read_system(&decode::<String>(b)?)?, reply_body),
+            "commit" => {
+                let note = Zeroizing::new(text::unpack(b)?);
+                let mut saved = Zeroizing::new(v.save_while(&note, &stop)?);
+                let entry = Row(std::mem::take(&mut saved.entry));
+                encode((entry, &saved.attachments))
+            }
             "search" => {
                 let (q, scope): (Secret, HashSet<String>) = decode(b)?;
                 encode(v.search_ids_while(&q, &scope, &stop)?)

@@ -255,17 +255,42 @@ fn sort_entries(entries: &mut [Entry], o: ListPreferences) {
             titles.insert(e.id.clone(), e.title.to_lowercase());
         }
     }
-    entries.sort_by(|a, b| {
-        let cmp = match o.order {
-            NoteOrder::Modified => b.updated.cmp(&a.updated),
-            NoteOrder::Created => b.created.cmp(&a.created),
-            NoteOrder::Title => titles[&a.id].cmp(&titles[&b.id]),
-        };
-        b.pinned
-            .cmp(&a.pinned)
-            .then(if o.reverse { cmp.reverse() } else { cmp })
-            .then(a.id.cmp(&b.id))
+    entries.sort_by(|a, b| compare_entries(a, b, o, || titles[&a.id].cmp(&titles[&b.id])));
+}
+
+fn compare_entries(
+    a: &Entry,
+    b: &Entry,
+    o: ListPreferences,
+    title: impl FnOnce() -> std::cmp::Ordering,
+) -> std::cmp::Ordering {
+    let cmp = match o.order {
+        NoteOrder::Modified => b.updated.cmp(&a.updated),
+        NoteOrder::Created => b.created.cmp(&a.created),
+        NoteOrder::Title => title(),
+    };
+    b.pinned
+        .cmp(&a.pinned)
+        .then(if o.reverse { cmp.reverse() } else { cmp })
+        .then(a.id.cmp(&b.id))
+}
+
+fn replace_entry(entries: &mut Vec<Entry>, entry: Entry, o: ListPreferences) -> bool {
+    let Some(index) = entries.iter().position(|e| e.id == entry.id) else {
+        return false;
+    };
+    entries.remove(index).zeroize();
+    let title = (o.order == NoteOrder::Title).then(|| Zeroizing::new(entry.title.to_lowercase()));
+    let dest = entries.partition_point(|other| {
+        compare_entries(other, &entry, o, || {
+            Zeroizing::new(other.title.to_lowercase())
+                .as_str()
+                .cmp(title.as_deref().unwrap().as_str())
+        })
+        .is_lt()
     });
+    entries.insert(dest, entry);
+    true
 }
 impl Desktop {
     fn display_button(&self, cx: &Context<Self>) -> AnyElement {
@@ -593,6 +618,7 @@ impl Draft {
     }
 
     pub(super) fn mark_body_reloaded(&mut self, cx: &App) {
+        self.snapshot = None;
         self.sealed_revisions.0 = self.body.read(cx).document_revision();
     }
 
@@ -635,6 +661,17 @@ fn debounce(elapsed: Duration) -> Duration {
 impl Desktop {
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_moving(Duration::ZERO, cx);
+    }
+
+    // Text edits cannot change the folder or tag trees. Reapply the
+    // current search and filters after repositioning only the saved row.
+    fn refresh_edited(&mut self, entry: Entry, cx: &mut Context<Self>) {
+        if replace_entry(&mut self.entries, entry, self.list_options) {
+            self.refresh_filter(cx);
+            cx.notify();
+        } else {
+            self.refresh(cx);
+        }
     }
 
     fn refresh_moving(&mut self, duration: Duration, cx: &mut Context<Self>) {
@@ -1146,7 +1183,8 @@ impl Desktop {
                         .upgrade()
                         .ok_or_else(|| anyhow::anyhow!("conflict"))?
                         .restore(&mut note, &cancelled)?;
-                    vault.save_while(&note, &cancelled).map(Zeroizing::new)
+                    vault.save_editor(&mut note, &cancelled)?;
+                    Ok(note)
                 })
                 .await;
             let _ = weak.update(cx, |this, cx| {
@@ -1160,15 +1198,17 @@ impl Desktop {
                 {
                     return;
                 };
-                draft.snapshot = None;
+                // Retain only the current editor's sealed chunks for the next edit.
+                draft.pending = None;
                 match result {
                     Ok(mut note) if note.entry.id == draft.note.entry.id => {
+                        let entry = note.display_entry(!this.list_options.hide_preview);
                         draft.note.zeroize();
                         draft.note = std::mem::take(&mut *note);
                         draft.minimize(this.preview);
                         draft.dirty_since = None;
                         this.failure = None;
-                        this.refresh(cx);
+                        this.refresh_edited(entry, cx);
                     }
                     Ok(_) => (),
                     Err(error) => this.fail(error, "save_failed", cx),
@@ -1203,17 +1243,21 @@ impl Desktop {
         // Synchronous flush has no waiting period. Read the live fields so
         // offline lock also preserves any IME commit not yet delivered.
         draft.pending = None;
-        draft.snapshot = None;
-        let live = draft.live_note(cx);
-        match self.vault.save(&live) {
-            Ok(note) => {
+        // A queued IME event or silent replacement may invalidate the snapshot.
+        if draft.revisions(cx) != draft.sealed_revisions {
+            draft.snapshot = None;
+        }
+        let mut live = draft.live_note(cx);
+        match self.vault.save_editor(&mut live, &|| false) {
+            Ok(()) => {
+                let entry = live.display_entry(!self.list_options.hide_preview);
                 draft.note.zeroize();
-                draft.note = note;
+                draft.note = std::mem::take(&mut *live);
                 draft.minimize(self.preview);
                 draft.sealed_revisions = draft.revisions(cx);
                 draft.dirty_since = None;
                 self.failure = None;
-                self.refresh(cx);
+                self.refresh_edited(entry, cx);
                 true
             }
             Err(error) => {
@@ -2677,6 +2721,45 @@ mod tests {
 #[cfg(test)]
 mod option_tests {
     use super::{BTreeSet, Entry, Filters, Folder, ListPreferences, NoteOrder, sort_entries};
+    #[test]
+    fn edited_row_matches_full_sort() {
+        for order in [NoteOrder::Title, NoteOrder::Created, NoteOrder::Modified] {
+            for reverse in [true, false] {
+                let options = ListPreferences {
+                    order,
+                    reverse,
+                    ..Default::default()
+                };
+                let mut entries = (0..30)
+                    .map(|i| Entry {
+                        id: i.to_string(),
+                        title: format!("A{}", i % 4),
+                        pinned: i % 3 == 0,
+                        updated: i % 6,
+                        created: i % 7,
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>();
+                sort_entries(&mut entries, options);
+                for id in 0..30 {
+                    let mut expected = entries.clone();
+                    let changed = expected
+                        .iter_mut()
+                        .find(|e| e.id == id.to_string())
+                        .unwrap();
+                    changed.title = if id % 2 == 0 {
+                        "a2".into()
+                    } else {
+                        "标题".into()
+                    };
+                    changed.updated = 42;
+                    assert!(super::replace_entry(&mut entries, changed.clone(), options));
+                    sort_entries(&mut expected, options);
+                    assert!(entries == expected);
+                }
+            }
+        }
+    }
     #[test]
     fn order_and_filters_preserve_scopes() {
         let mut entries = [
