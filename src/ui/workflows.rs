@@ -265,7 +265,7 @@ impl Desktop {
         } else {
             let Some(draft) = &self.draft else { return };
             self.vault
-                .pause_editor(&draft.note, &(&self.folder, self.preview))
+                .pause_editor(&draft.live_note(cx), &(&self.folder, self.preview))
         };
         if let Err(error) = result {
             self.fail(error, "lock_failed", cx);
@@ -427,6 +427,7 @@ impl Desktop {
                         if let Some(draft) = this.draft.as_mut() {
                             draft.note.zeroize();
                             draft.note = note;
+                            draft.minimize(this.preview);
                         }
                         this.refresh(cx);
                         this.back(window, cx);
@@ -462,7 +463,7 @@ impl Desktop {
                             if let Some(draft) = &mut this.draft {
                                 draft.dirty_since = Some(std::time::Instant::now());
                             }
-                            this.preview = preview;
+                            this.set_preview(preview, cx);
                             this.refresh(cx);
                             if this.flush(cx) {
                                 this.prepare_system_session(window, cx);
@@ -1041,7 +1042,7 @@ impl Desktop {
         match self.vault.read(&id, None) {
             Ok(note) => {
                 if let Some(draft) = &mut self.draft {
-                    if draft.note.body != note.body {
+                    if draft.body.read(cx).text() != note.body.as_str() {
                         // An explicit deletion must also invalidate stale undo entries.
                         draft.body.update(cx, |body, cx| {
                             body.set_value(
@@ -1050,9 +1051,11 @@ impl Desktop {
                                 cx,
                             );
                         });
+                        draft.mark_body_reloaded(cx);
                     }
                     draft.note.zeroize();
                     draft.note = note;
+                    draft.minimize(self.preview);
                 }
                 self.go(page, window, cx);
                 self.refresh(cx);

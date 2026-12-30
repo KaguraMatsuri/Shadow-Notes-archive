@@ -1971,7 +1971,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         cx.emit(InputEditsEvent {
             revision: self.document_revision,
-            edits: self.last_input_edits.clone(),
+            edits: if self.undo_manager.encoder.is_some() {
+                // Protected editors only need the snapshot for event delivery.
+                std::mem::take(&mut self.last_input_edits)
+            } else {
+                self.last_input_edits.clone()
+            },
         });
         cx.emit(InputEvent::Change);
     }

@@ -340,12 +340,23 @@ impl Desktop {
         )
         .into_any_element()
     }
-    fn apply_list(&mut self, next: ListPreferences, cx: &mut Context<Self>) {
+    pub(super) fn apply_list(&mut self, next: ListPreferences, cx: &mut Context<Self>) {
         if let Err(err) = self.vault.save_list_preferences(&next) {
             self.fail(err, "save_failed", cx);
             return;
         }
+        let preview_changed = self.list_options.hide_preview != next.hide_preview;
         self.list_options = next;
+        if preview_changed {
+            if next.hide_preview {
+                for entry in &mut self.entries {
+                    entry.preview.zeroize();
+                }
+            } else {
+                self.refresh(cx);
+                return;
+            }
+        }
         sort_entries(&mut self.entries, next);
         self.refresh_filter(cx);
         cx.notify();
@@ -537,7 +548,7 @@ pub(super) struct Draft {
     // Only the open draft keeps the history key alive, never an input widget.
     _history: std::rc::Rc<std::cell::OnceCell<Result<shadow_notes::BlockHistory>>>,
     pub(super) snapshot: Option<Arc<SealedDraft>>,
-    body_revision: u64,
+    sealed_revisions: (u64, u64),
     pending: Option<Pending>,
     _events: [Subscription; 3],
 }
@@ -546,7 +557,8 @@ impl Draft {
     fn seal(&mut self, event: Option<&InputEditsEvent>, cx: &App) -> Result<Arc<SealedDraft>> {
         let body = self.body.read(cx);
         let revision = body.document_revision();
-        let previous = std::mem::replace(&mut self.body_revision, revision);
+        let previous = self.sealed_revisions.0;
+        self.sealed_revisions = self.revisions(cx);
         if let (Some(snapshot), Some(event)) = (&self.snapshot, event)
             && event.document_revision() == revision
             && previous.checked_add(1) == Some(revision)
@@ -569,6 +581,34 @@ impl Draft {
             body.text().chunks(),
         )
         .map(Arc::new)
+    }
+
+    pub(super) fn minimize(&mut self, preview: bool) {
+        self.note.entry.preview.zeroize();
+        self.note.remarks.zeroize();
+        // Checklist/Markdown rendering and inline tokens consume the saved body.
+        if !preview && self.note.attachments.is_empty() {
+            self.note.body.zeroize();
+        }
+    }
+
+    pub(super) fn mark_body_reloaded(&mut self, cx: &App) {
+        self.sealed_revisions.0 = self.body.read(cx).document_revision();
+    }
+
+    fn revisions(&self, cx: &App) -> (u64, u64) {
+        (
+            self.body.read(cx).document_revision(),
+            self.remarks.read(cx).document_revision(),
+        )
+    }
+
+    pub(super) fn live_note(&self, cx: &App) -> Zeroizing<Note> {
+        let mut note = self.metadata();
+        note.entry.title = self.title.read(cx).text().to_string();
+        note.body = self.body.read(cx).text().to_string();
+        note.remarks = self.remarks.read(cx).text().to_string();
+        note
     }
 
     fn metadata(&self) -> Zeroizing<Note> {
@@ -600,7 +640,7 @@ impl Desktop {
     fn refresh_moving(&mut self, duration: Duration, cx: &mut Context<Self>) {
         match self
             .vault
-            .list()
+            .list_for_display(!self.list_options.hide_preview)
             .and_then(|entries| Ok((entries, self.vault.tags()?, self.vault.folders()?)))
         {
             Ok((entries, tree, folders)) => {
@@ -901,7 +941,22 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(super) fn focus_note(&mut self, note: Note, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn set_preview(&mut self, preview: bool, cx: &App) {
+        self.preview = preview;
+        if let Some(draft) = &mut self.draft {
+            if preview && draft.note.body.is_empty() {
+                draft.note.body = draft.body.read(cx).text().to_string();
+            }
+            draft.minimize(preview);
+        }
+    }
+
+    pub(super) fn focus_note(
+        &mut self,
+        mut note: Note,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.loading = None;
         self.media.clear(window);
         self.task_target = None;
@@ -941,7 +996,13 @@ impl Desktop {
                 .smooth_caret(motion::movement)
                 .placeholder(tr("body"))
                 .soft_wrap(true)
-                .default_value(note.body.clone())
+                .default_value(
+                    if note.attachments.is_empty() && note.entry.format != "checklist" {
+                        std::mem::take(&mut note.body)
+                    } else {
+                        note.body.clone()
+                    },
+                )
         });
         if !note.attachments.is_empty() {
             body.update(cx, |state, cx| {
@@ -955,7 +1016,7 @@ impl Desktop {
                 .soft_wrap(true)
                 .auto_grow(1, 6)
                 .placeholder(tr("remarks"))
-                .default_value(note.remarks.clone())
+                .default_value(std::mem::take(&mut note.remarks))
         });
         let _events = [
             cx.subscribe_in(&remarks, window, |this, _, event, _, cx| {
@@ -998,19 +1059,24 @@ impl Desktop {
             self.focus.focus(window, cx);
         }
         let desktop = cx.weak_entity();
-        self.draft = Some(Draft {
+        let mut draft = Draft {
+            sealed_revisions: (
+                body.read(cx).document_revision(),
+                remarks.read(cx).document_revision(),
+            ),
             status: cx.new(|_| SaveStatus(desktop)),
             remarks,
             note,
             title,
             body,
             dirty_since: None,
-            body_revision: 0,
             _history: history,
             snapshot: None,
             pending: None,
             _events,
-        });
+        };
+        draft.minimize(self.preview);
+        self.draft = Some(draft);
         self.failure = None;
         self.notice = None;
         cx.notify();
@@ -1086,6 +1152,7 @@ impl Desktop {
                     Ok(mut note) if note.entry.id == draft.note.entry.id => {
                         draft.note.zeroize();
                         draft.note = std::mem::take(&mut *note);
+                        draft.minimize(this.preview);
                         draft.dirty_since = None;
                         this.failure = None;
                         this.refresh(cx);
@@ -1115,9 +1182,8 @@ impl Desktop {
         };
         // A paste can follow an IME commit before the queued Change event.
         if draft.dirty_since.is_none()
-            && draft.body.read(cx).text() == draft.note.body.as_str()
+            && draft.revisions(cx) == draft.sealed_revisions
             && draft.title.read(cx).text() == draft.note.entry.title.as_str()
-            && draft.remarks.read(cx).text() == draft.note.remarks.as_str()
         {
             return true;
         }
@@ -1125,16 +1191,13 @@ impl Desktop {
         // offline lock also preserves any IME commit not yet delivered.
         draft.pending = None;
         draft.snapshot = None;
-        draft.note.entry.title.zeroize();
-        draft.note.body.zeroize();
-        draft.note.remarks.zeroize();
-        draft.note.entry.title = draft.title.read(cx).text().to_string();
-        draft.note.body = draft.body.read(cx).text().to_string();
-        draft.note.remarks = draft.remarks.read(cx).text().to_string();
-        match self.vault.save(&draft.note) {
+        let live = draft.live_note(cx);
+        match self.vault.save(&live) {
             Ok(note) => {
                 draft.note.zeroize();
                 draft.note = note;
+                draft.minimize(self.preview);
+                draft.sealed_revisions = draft.revisions(cx);
                 draft.dirty_since = None;
                 self.failure = None;
                 self.refresh(cx);
@@ -1243,7 +1306,7 @@ impl Desktop {
         let Some(draft) = self.draft.as_mut() else {
             return false;
         };
-        let mut changed = Zeroizing::new(draft.note.clone());
+        let mut changed = draft.live_note(cx);
         change(&mut changed.entry);
         match self.vault.save(&changed) {
             Ok(note) => {
@@ -1258,6 +1321,7 @@ impl Desktop {
                 };
                 draft.note.zeroize();
                 draft.note = note;
+                draft.minimize(self.preview);
                 if moved {
                     self.close_editor(window, cx);
                 }
@@ -1863,11 +1927,6 @@ impl Desktop {
     fn note_card(&self, note: &Entry, active: f32, cx: &Context<Self>) -> Div {
         let colors = cx.theme();
         let title = Self::row_title(note);
-        let preview = if note.protected && note.preview.is_empty() {
-            tr("note_locked")
-        } else {
-            note.preview.lines().next().unwrap_or_default().to_string()
-        };
         v_flex()
             .w_full()
             .h(px(self.row_height()))
@@ -1901,6 +1960,12 @@ impl Desktop {
                     }),
             )
             .when(!self.list_options.hide_preview, |row| {
+                let preview = if note.protected && note.preview.is_empty() {
+                    tr("note_locked")
+                } else {
+                    note.preview.lines().next().unwrap_or_default().to_string()
+                };
+
                 row.child(
                     div()
                         .h(px(18.))
@@ -2132,7 +2197,7 @@ impl Desktop {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.update_entry(|e| e.format = value.to_owned(), window, cx) {
                             this.task_target = None;
-                            this.preview = value == "checklist";
+                            this.set_preview(value == "checklist", cx);
                             if this.preview {
                                 this.focus.focus(window, cx);
                             }
@@ -2152,7 +2217,7 @@ impl Desktop {
                     icon,
                     tool(key, icon, cx).on_click(cx.listener(|this, _, window, cx| {
                         if this.flush(cx) {
-                            this.preview = !this.preview;
+                            this.set_preview(!this.preview, cx);
                             this.task_target = None;
                             if this.preview {
                                 this.focus.focus(window, cx);

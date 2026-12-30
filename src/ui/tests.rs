@@ -203,7 +203,16 @@ fn app_password_does_not_open_a_protected_note(cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, _, cx| {
         let view = desktop.read(cx);
         assert!(matches!(view.page, Page::Library));
-        assert_eq!(view.draft.as_ref().unwrap().note.body, note.body);
+        assert_eq!(
+            view.draft
+                .as_ref()
+                .unwrap()
+                .body
+                .read(cx)
+                .text()
+                .to_string(),
+            note.body
+        );
     })
     .unwrap();
 }
@@ -602,6 +611,44 @@ fn appearance_and_palette(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn preview_copies_follow_visibility_and_silent_edits(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let draft = v.draft.as_ref().unwrap();
+            let id = draft.note.entry.id.clone();
+            draft
+                .body
+                .update(cx, |body, cx| body.set_value("正文", window, cx));
+            draft
+                .remarks
+                .update(cx, |remarks, cx| remarks.set_value("备注", window, cx));
+            assert!(v.flush(cx));
+            let saved = v.vault.read(&id, None).unwrap();
+            assert_eq!(saved.body, "正文");
+            assert_eq!(saved.remarks, "备注");
+            v.set_preview(true, cx);
+            assert_eq!(v.draft.as_ref().unwrap().note.body, "正文");
+            v.set_preview(false, cx);
+            assert!(v.draft.as_ref().unwrap().note.body.is_empty());
+            for hide_preview in [true, false] {
+                let mut options = v.list_options;
+                options.hide_preview = hide_preview;
+                v.apply_list(options, cx);
+                v.refresh(cx);
+                let entry = v.entries.iter().find(|e| e.id == id).unwrap();
+                assert_eq!(entry.preview, if hide_preview { "" } else { "备注" });
+            }
+            assert_eq!(
+                v.draft.as_ref().unwrap().body.read(cx).text().to_string(),
+                "正文"
+            );
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn remarks_follow_the_note_and_save_independently(cx: &mut TestAppContext) {
     let tmp = tempfile::tempdir().unwrap();
     let vault = Arc::new(Vault::open(tmp.path()).unwrap());
@@ -654,6 +701,20 @@ fn remarks_follow_the_note_and_save_independently(cx: &mut TestAppContext) {
         "first second"
     );
     cx.update_window(handle.into(), |_, window, cx| {
+        let draft = desktop.read(cx).draft.as_ref().unwrap();
+        assert!(
+            draft.note.remarks.is_empty()
+                && draft.note.body.is_empty()
+                && draft.note.entry.preview.is_empty()
+        );
+        assert_eq!(draft.remarks.read(cx).text().to_string(), "first\nsecond");
+        assert!(
+            vault
+                .list_for_display(false)
+                .unwrap()
+                .iter()
+                .all(|e| e.preview.is_empty())
+        );
         desktop.update(cx, |v, cx| v.focus_note(saved.clone(), window, cx));
         window.render_frame(cx);
         let field = desktop.read(cx).draft.as_ref().unwrap().remarks.clone();
@@ -2141,7 +2202,10 @@ fn folder_lock_context_menu_unlock_and_leave(cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let v = view.read(cx);
-        assert_eq!(v.draft.as_ref().unwrap().note.body, "secret");
+        assert_eq!(
+            v.draft.as_ref().unwrap().body.read(cx).text().to_string(),
+            "secret"
+        );
         let search = v.search.entity_id();
         window.click(("input", search), cx);
         window.input("secret", cx);
@@ -2342,7 +2406,17 @@ fn offline_lock_and_retry_keep_the_current_draft(cx: &mut TestAppContext) {
     .unwrap();
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, _, cx| {
-        assert_eq!(d.read(cx).draft.as_ref().unwrap().note.body, "unsaved");
+        assert_eq!(
+            d.read(cx)
+                .draft
+                .as_ref()
+                .unwrap()
+                .body
+                .read(cx)
+                .text()
+                .to_string(),
+            "unsaved"
+        );
         assert!(d.read(cx).failure.is_none());
     })
     .unwrap();

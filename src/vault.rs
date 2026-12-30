@@ -1177,12 +1177,29 @@ impl Vault {
         self.search_while(query, &|| false)
     }
     pub fn search_while(&self, query: &str, cancelled: &impl Fn() -> bool) -> Result<Vec<Entry>> {
+        self.collect_entries(query, cancelled, true)
+    }
+
+    pub fn list_for_display(&self, show_preview: bool) -> Result<Vec<Entry>> {
+        self.collect_entries("", &|| false, show_preview)
+    }
+
+    fn collect_entries(
+        &self,
+        query: &str,
+        cancelled: &impl Fn() -> bool,
+        show_preview: bool,
+    ) -> Result<Vec<Entry>> {
         let mut results = Vec::new();
         self.scan(query, None, cancelled, |row, cached| {
             let mut entry = row.entry.clone();
             entry.created = row.created;
-            entry.preview =
-                cached.map_or_else(|| row.snippet.clone(), |loaded| snippet(&loaded.text));
+            if show_preview {
+                entry.preview =
+                    cached.map_or_else(|| row.snippet.clone(), |loaded| snippet(&loaded.text));
+            } else {
+                entry.preview.zeroize();
+            }
             results.push(entry);
         })?;
         results.sort_by(|a, b| {

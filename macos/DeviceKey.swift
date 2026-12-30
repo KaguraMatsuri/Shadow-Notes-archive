@@ -14,10 +14,12 @@ public func disableCore() -> Int32 {
 @_cdecl("shadow_key_page")
 public func keyPage() -> UnsafeMutableRawPointer? {
     let size = Int(getpagesize())
-    guard let page = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0),
-          page != MAP_FAILED else { return nil }
-    guard mlock(page, size) == 0 else {
-        munmap(page, size)
+    guard let mapping = mmap(nil, size * 3, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0),
+          mapping != MAP_FAILED else { return nil }
+    // Leave an inaccessible guard page on either side of the locked page.
+    let page = mapping.advanced(by: size)
+    guard mprotect(page, size, PROT_READ | PROT_WRITE) == 0, mlock(page, size) == 0 else {
+        munmap(mapping, size * 3)
         return nil
     }
     return page
@@ -28,7 +30,7 @@ public func freeKeyPage(_ page: UnsafeMutableRawPointer) {
     let size = Int(getpagesize())
     // The caller has already zeroized the key before the page can be swapped.
     munlock(page, size)
-    munmap(page, size)
+    munmap(page.advanced(by: -size), size * 3)
 }
 
 // Capability detection never uses an existing user's key, and failures of a

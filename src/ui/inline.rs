@@ -155,11 +155,12 @@ impl Desktop {
         } else {
             PasteAt::Selection(draft.body.read(cx).selected_range())
         };
+        let old_len = draft.body.read(cx).text().len();
         let range = match &at {
             PasteAt::Selection(range) => range.clone(),
-            _ => 0..draft.note.body.len(),
+            _ => 0..old_len,
         };
-        let note = Zeroizing::new(draft.note.clone());
+        let note = draft.live_note(cx);
         self.loading = None;
         self.paste_focus = window.focused(cx);
         self.focus.focus(window, cx);
@@ -174,10 +175,11 @@ impl Desktop {
                 let Some(draft) = this.draft.as_mut() else {
                     return;
                 };
-                let new_len = saved.body.len() - (draft.note.body.len() - range.len());
+                let new_len = saved.body.len() - (old_len - range.len());
                 let inserted = saved.body[range.start..range.start + new_len].to_owned();
                 draft.note.zeroize();
                 draft.note = std::mem::take(&mut *saved);
+                draft.minimize(this.preview);
                 draft.body.update(cx, |body, cx| {
                     body.set_selected_range(range, cx);
                     body.replace(inserted, window, cx);
