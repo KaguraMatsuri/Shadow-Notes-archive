@@ -6,6 +6,8 @@ mod library;
 mod media;
 mod motion;
 mod panels;
+#[cfg(all(target_os = "macos", not(test)))]
+mod privacy;
 mod recovery;
 #[cfg(all(test, feature = "desktop-tests"))]
 mod tests;
@@ -221,6 +223,8 @@ struct Desktop {
     trash_plan: Option<shadow_notes::TrashPlan>,
     copy_permit: Option<shadow_notes::CopyPermit>,
     lock_pending: bool,
+    cold_pending: bool,
+    picker_task: Option<Task<()>>,
     busy: bool,
     attachment_job: Option<Arc<shadow_notes::AttachmentTransfer>>,
     moving_storage: bool,
@@ -279,6 +283,8 @@ impl Desktop {
     ) -> Self {
         let (tag_query, tag_listener) = Self::make_tag_query(window, cx);
         let (search, search_listener) = Self::make_search(window, cx);
+        #[cfg(all(target_os = "macos", not(test)))]
+        privacy::install(window, cx);
         let fields = Fields::new(window, cx);
         let menu = AppMenuBar::new(cx);
         let list_options = vault.list_preferences();
@@ -313,6 +319,8 @@ impl Desktop {
             trash_plan: None,
             copy_permit: None,
             lock_pending: false,
+            cold_pending: false,
+            picker_task: None,
             busy: false,
             attachment_job: None,
             moving_storage: false,
@@ -748,6 +756,11 @@ impl Desktop {
                 this.busy = false;
                 this.moving_storage = false;
                 let system = std::mem::take(&mut this.system_pending);
+                if this.cold_pending && system {
+                    // A late system authorization must not reopen any page.
+                    this.finish_pending_lock(window, cx);
+                    return;
+                }
                 if system && outcome.is_err() && (this.unlocked || this.page == Page::Auth) {
                     this.fields
                         .password
@@ -829,7 +842,7 @@ impl Desktop {
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.lock_pending {
+        if self.lock_pending || self.cold_pending {
             return v_flex().size_full().bg(cx.theme().background);
         }
         let page = if self.unlocked {

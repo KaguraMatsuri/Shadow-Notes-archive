@@ -3215,3 +3215,83 @@ fn caret_draws_between_positions_without_delaying_text(cx: &mut TestAppContext) 
     assert_eq!(text, "W");
     assert!((target - immediate).abs() <= 1.0);
 }
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn suspend_flushes_edits_and_revokes_manual_unlock(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            let draft = v.draft.as_ref().unwrap();
+            let id = draft.note.entry.id.clone();
+            draft
+                .body
+                .update(cx, |s, cx| s.set_value("最后一行", window, cx));
+            v.suspend_session(window, cx);
+            assert!(v.page == Page::Auth && v.draft.is_none() && !v.unlocked);
+            assert!(!v.app_system && !v.quick && !v.cold_pending);
+            assert!(v.vault.list().is_err() && v.vault.quick_unlock().is_err());
+            v.vault.unlock("fixture").unwrap();
+            assert_eq!(v.vault.read(&id, None).unwrap().body, "最后一行");
+            v.enter(window, cx);
+            v.lock(window, cx);
+            v.fields
+                .password
+                .update(cx, |s, cx| s.set_value("partial", window, cx));
+            v.suspend_session(window, cx);
+            assert!(v.fields.value(cx).is_empty());
+            assert!(v.vault.quick_unlock().is_err() && v.vault.unlock_app_system().is_err());
+        });
+    })
+    .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn suspend_during_work_finishes_cold(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.work(window, cx, "storage_error", |_| Ok(()), |_, (), _, _| {});
+            v.suspend_session(window, cx);
+            assert!(v.cold_pending && v.lock_pending);
+        });
+    })
+    .unwrap();
+    recovery_wait(&view, cx);
+    cx.update(|cx| {
+        let v = view.read(cx);
+        assert!(!v.unlocked && !v.quick && !v.app_system && !v.cold_pending);
+        assert!(v.vault.quick_unlock().is_err() && v.vault.list().is_err());
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn suspend_discards_pending_picker_and_late_system_authorization(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.busy = true;
+            v.picker_task = Some(cx.spawn(async |_, _| std::future::pending().await));
+            v.suspend_session(window, cx);
+            assert!(v.picker_task.is_none() && !v.busy && !v.unlocked);
+            v.system_pending = true;
+            v.work(
+                window,
+                cx,
+                "unlock_failed",
+                |vault| vault.unlock("fixture"),
+                |_, (), _, _| panic!("stale system authorization"),
+            );
+            v.suspend_session(window, cx);
+        });
+    })
+    .unwrap();
+    recovery_wait(&view, cx);
+    cx.update(|cx| {
+        let v = view.read(cx);
+        assert!(!v.cold_pending && !v.unlocked && !v.system_pending);
+        assert!(v.vault.list().is_err());
+    });
+}

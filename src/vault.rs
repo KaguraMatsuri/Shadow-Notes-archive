@@ -1116,6 +1116,17 @@ impl Vault {
         let key = auth::pin::release(&head.header.pin_account()?, pin)?;
         self.activate(&mut guard, Unlock::Session(key), true)
     }
+    /// Revoke both active keys and any manual-lock system unlock ticket.
+    /// A sealed offline draft already requires the application password.
+    pub fn cold_lock(&self) -> Result<()> {
+        let mut state = self.state()?;
+        if !matches!(*state, State::Paused(_)) {
+            *state = State::Cold;
+        }
+        self.replicas.disconnect();
+        Ok(())
+    }
+
     pub fn lock(&self) -> Result<()> {
         let mut guard = self.state()?;
         *guard = if guard.room()?.v2() {

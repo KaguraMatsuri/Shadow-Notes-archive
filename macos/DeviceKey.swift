@@ -211,3 +211,17 @@ private func release(_ record: UnsafePointer<UInt8>, _ length: Int,
         return 1
     } catch { return folder ? 0 : openFailure(error) }
 }
+
+// Verify the current executable and sealed resources before opening any vault.
+// Local ad-hoc signatures check consistency, not publisher identity.
+@_cdecl("shadow_check_bundle")
+public func checkBundle() -> Int32 {
+    var running: SecCode?
+    var disk: SecStaticCode?
+    let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckNestedCode)
+    guard SecCodeCopySelf([], &running) == errSecSuccess, let running,
+          SecCodeCheckValidity(running, [], nil) == errSecSuccess,
+          SecCodeCopyStaticCode(running, [], &disk) == errSecSuccess, let disk,
+          SecStaticCodeCheckValidity(disk, flags, nil) == errSecSuccess else { return 0 }
+    return 1
+}

@@ -84,7 +84,7 @@ impl Fields {
         let url = field(false);
         let username = field(false);
         let credential = field(true);
-        let _events = [&name, &password, &confirm, &credential]
+        let _events: Vec<Subscription> = [&name, &password, &confirm, &credential]
             .into_iter()
             .map(|field| {
                 cx.subscribe_in(field, window, |this, field, event, window, cx| {
@@ -105,6 +105,30 @@ impl Fields {
                 })
             })
             .collect();
+        #[cfg(all(target_os = "macos", not(test)))]
+        let _events = {
+            let mut events = _events;
+            privacy::input(false);
+            let sync = |this: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>| {
+                let fields = &this.fields;
+                privacy::input(
+                    [
+                        &fields.old,
+                        &fields.password,
+                        &fields.confirm,
+                        &fields.credential,
+                    ]
+                    .iter()
+                    .any(|field| field.read(cx).focus_handle(cx).is_focused(window)),
+                );
+            };
+            for field in [&old, &password, &confirm, &credential] {
+                let handle = field.read(cx).focus_handle(cx);
+                events.push(cx.on_focus(&handle, window, sync));
+                events.push(cx.on_blur(&handle, window, sync));
+            }
+            events
+        };
         Self {
             created: None,
             name,
@@ -209,7 +233,7 @@ impl Desktop {
 
     fn prepare_system_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.app_system = self.vault.app_unlock_enabled();
-        if !self.app_system && matches!(self.vault.is_bound(), Ok(true)) {
+        if !self.cold_pending && !self.app_system && matches!(self.vault.is_bound(), Ok(true)) {
             self.work(
                 window,
                 cx,
@@ -242,6 +266,25 @@ impl Desktop {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn suspend_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A native picker can wait indefinitely and own decrypted export media.
+        if self.picker_task.take().is_some() {
+            self.busy = false;
+        }
+        self.loading = None;
+        self.filtering = None;
+        if let Some(job) = &self.attachment_job {
+            job.cancel();
+        }
+        self.cold_pending = true;
+        self.lock_pending = true;
+        self.fields.clear_secrets(window, cx);
+        self.focus.focus(window, cx);
+        self.finish_pending_lock(window, cx);
+        cx.notify();
+    }
+
     pub(super) fn finish_pending_lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.busy && std::mem::take(&mut self.lock_pending) {
             self.lock(window, cx);
@@ -250,7 +293,7 @@ impl Desktop {
     }
 
     pub(super) fn lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.unlocked {
+        if !self.unlocked && !self.cold_pending {
             return;
         }
         if self.busy {
@@ -260,7 +303,9 @@ impl Desktop {
             return;
         }
         let saved = self.flush(cx);
-        let result = if saved {
+        let result = if saved && self.cold_pending {
+            self.vault.cold_lock()
+        } else if saved {
             self.vault.lock()
         } else {
             let Some(draft) = &self.draft else { return };
@@ -294,6 +339,12 @@ impl Desktop {
         (self.tag_query, self._tag_listener) = Self::make_tag_query(window, cx);
         (self.search, self._search_listener) = Self::make_search(window, cx);
         self.app_system = saved && self.vault.app_unlock_enabled();
+        if self.cold_pending {
+            self.exists = self.vault.exists();
+            self.cold_pending = false;
+            #[cfg(all(target_os = "macos", not(test)))]
+            privacy::finish(window);
+        }
         self.go(Page::Auth, window, cx);
     }
 
@@ -1174,7 +1225,7 @@ impl Desktop {
         }
         self.busy = true;
         cx.notify();
-        cx.spawn_in(window, async move |weak, cx| {
+        let picker_task = cx.spawn_in(window, async move |weak, cx| {
             let picker = rfd::AsyncFileDialog::new();
             let file = match &task {
                 Picker::RecoveryKey => {
@@ -1197,6 +1248,7 @@ impl Desktop {
                 Picker::AddFile | Picker::ImportFile => picker.pick_file().await,
             };
             let _ = weak.update_in(cx, |this, window, cx| {
+                this.picker_task = None;
                 this.busy = false;
                 cx.notify();
                 if this.lock_pending {
@@ -1276,8 +1328,8 @@ impl Desktop {
                     }
                 }
             });
-        })
-        .detach();
+        });
+        self.picker_task = Some(picker_task);
     }
 
     pub(super) fn fill_webdav(&mut self, window: &mut Window, cx: &mut Context<Self>) {

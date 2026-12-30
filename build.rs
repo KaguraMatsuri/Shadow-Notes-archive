@@ -4,6 +4,7 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=macos/DeviceKey.swift");
+    println!("cargo:rerun-if-changed=macos/Privacy.swift");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -32,6 +33,7 @@ fn main() {
             "-module-name",
             "ShadowDeviceKey",
             "macos/DeviceKey.swift",
+            "macos/Privacy.swift",
             "-o",
         ])
         .arg(out.join("libShadowDeviceKey.a"))
@@ -48,4 +50,6 @@ fn main() {
     println!("cargo:rustc-link-lib=framework=LocalAuthentication");
     println!("cargo:rustc-link-lib=framework=Security");
     println!("cargo:rustc-link-lib=framework=Foundation");
+    println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-lib=framework=Carbon");
 }

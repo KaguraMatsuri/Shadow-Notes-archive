@@ -31,11 +31,14 @@ fn run() -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         unsafe extern "C" {
+            fn shadow_check_bundle() -> i32;
             fn shadow_disable_core() -> i32;
             fn shadow_native_ready() -> i32;
         }
         // SAFETY: no arguments, callbacks or retained pointers.
         ensure!(unsafe { shadow_disable_core() } == 0, "storage_error");
+        // SAFETY: Security.framework checks this process without retaining Rust pointers.
+        ensure!(unsafe { shadow_check_bundle() } == 1, "invalid_data");
         // SAFETY: the synchronous probe owns its ephemeral test key.
         ensure!(unsafe { shadow_native_ready() } == 1, "unsupported");
     }

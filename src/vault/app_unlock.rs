@@ -368,6 +368,11 @@ mod tests {
         v.lock()?;
         v.unlock_app_on(&silent, &presence)?;
         v.lock()?;
+        assert!(v.app_unlock_enabled());
+        v.cold_lock()?;
+        assert!(!v.app_unlock_enabled());
+        assert!(v.unlock_app_on(&silent, &presence).is_err());
+        assert!(matches!(*v.state()?, State::Cold));
         drop(v);
         let output = std::process::Command::new(std::env::current_exe()?)
             .args([
