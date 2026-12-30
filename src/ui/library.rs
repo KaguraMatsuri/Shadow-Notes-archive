@@ -958,6 +958,11 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.loading = None;
+        if let Err(error) = self.vault.retain_editor(&note.entry.id) {
+            note.zeroize();
+            self.fail(error, "error_open", cx);
+            return;
+        }
         self.media.clear(window);
         self.task_target = None;
         if self
@@ -983,9 +988,15 @@ impl Desktop {
                     .ok()?;
                 Some(std::rc::Rc::new(history.seal_edit(old, new, tokens).ok()?))
             });
+        #[cfg(target_os = "macos")]
+        let writer: Option<fn(&str) -> bool> =
+            Some(|text| recovery::clipboard::write(text).is_some());
+        #[cfg(not(target_os = "macos"))]
+        let writer = None;
         let title = cx.new(|cx| {
             InputState::new(window, cx)
                 .protected_history(encoder.clone())
+                .clipboard_writer(writer)
                 .smooth_caret(motion::movement)
                 .placeholder(tr("title"))
                 .default_value(note.entry.title.clone())
@@ -993,6 +1004,7 @@ impl Desktop {
         let body = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .protected_history(encoder.clone())
+                .clipboard_writer(writer)
                 .smooth_caret(motion::movement)
                 .placeholder(tr("body"))
                 .soft_wrap(true)
@@ -1012,6 +1024,7 @@ impl Desktop {
         let remarks = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .protected_history(encoder.clone())
+                .clipboard_writer(writer)
                 .smooth_caret(motion::movement)
                 .soft_wrap(true)
                 .auto_grow(1, 6)

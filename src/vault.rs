@@ -522,7 +522,11 @@ impl Room {
             .location()
             .publish_staged(&path, &bytes, &mut staged)?;
         let old = std::mem::replace(&mut self.catalog, catalog);
+        let rotated = self.header.authorization_epoch != next.authorization_epoch;
         self.header = next;
+        if rotated {
+            self.discard_closed();
+        }
         vault.schedule(self, bytes, false);
         let retained = self.catalog.objects();
         // Old immutable objects are garbage only after the new head is durable.
@@ -883,7 +887,7 @@ enum State {
     Active(Box<Room>),
     Paused(Box<SealedPause>),
     Migrating(Box<migration::Migration>),
-    Locked(auth::Ticket),
+    Locked(Arc<auth::Ticket>),
 }
 impl State {
     fn room(&mut self) -> Result<&mut Room> {
@@ -927,12 +931,7 @@ impl Vault {
         let directory = File::open(&dir)?;
         #[cfg(unix)]
         directory.try_lock().context("busy")?;
-        let lease = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(dir.join("writer.lock"))?;
+        let lease = store::lease(dir.join("writer.lock"))?;
         lease.try_lock().map_err(|_| anyhow!("busy"))?;
         Ok(Self {
             location: Mutex::new(location::Location::load(&dir)?),
@@ -1041,7 +1040,7 @@ impl Vault {
     }
     fn activate(&self, guard: &mut State, secret: Unlock<'_>, full: bool) -> Result<()> {
         ensure!(!matches!(guard, State::Paused(_)), "conflict");
-        let bytes = fs::read(self.head_path()?)?;
+        let bytes = store::read_head(self.head_path()?)?;
         let room = match secret {
             Unlock::Password(password) if !Binding::legacy(&self.dir, &bytes)? => {
                 self.password_room(&bytes, password, &device::Silent, &device::System)?
@@ -1112,7 +1111,7 @@ impl Vault {
     pub fn unlock_pin(&self, pin: &str) -> Result<()> {
         let mut guard = self.state()?;
         ensure!(matches!(*guard, State::Cold), "conflict");
-        let head: Head = serde_json::from_slice(&fs::read(self.head_path()?)?)?;
+        let head: Head = serde_json::from_slice(&store::read_head(self.head_path()?)?)?;
         let key = auth::pin::release(&head.header.pin_account()?, pin)?;
         self.activate(&mut guard, Unlock::Session(key), true)
     }
@@ -1137,7 +1136,7 @@ impl Vault {
                 .take()
                 .map_or(State::Cold, State::AppLocked)
         } else {
-            State::Locked(auth::Ticket::new(&guard.room()?.root)?)
+            State::Locked(Arc::new(auth::Ticket::new(&guard.room()?.root)?))
         };
         self.replicas.disconnect();
         Ok(())
@@ -1146,11 +1145,17 @@ impl Vault {
         self.state().is_ok_and(|s| matches!(*s, State::Locked(_))) && auth::available()
     }
     pub fn quick_unlock(&self) -> Result<()> {
-        let mut guard = self.state()?;
-        let State::Locked(ticket) = &*guard else {
-            return Err(anyhow!("locked"));
+        let pending = match &*self.state()? {
+            State::Locked(ticket) => Arc::downgrade(ticket),
+            _ => return Err(anyhow!("locked")),
         };
-        let key = ticket.release()?;
+        let key = auth::Ticket::release(&pending)?;
+        let mut guard = self.state()?;
+        ensure!(
+            matches!(&*guard, State::Locked(ticket)
+            if pending.ptr_eq(&Arc::downgrade(ticket))),
+            "locked"
+        );
         self.activate(&mut guard, Unlock::Session(key), false)
     }
     pub fn tier(&self) -> Result<Tier> {

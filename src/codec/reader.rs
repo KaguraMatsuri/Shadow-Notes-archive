@@ -30,8 +30,7 @@ pub(in crate::vault) struct Reader {
 impl Reader {
     pub(in crate::vault) fn open(dir: &Path, row: &Row, key: &Key) -> Result<Self> {
         let path = store::object_path(dir, &row.body, true)?;
-        ensure!(path.symlink_metadata()?.is_file(), "invalid_data");
-        let file = File::open(path)?;
+        let file = store::open_regular(path)?;
         let end = file.metadata()?.len();
         if row.opaque {
             let mut reader = Self::opaque(
@@ -88,8 +87,7 @@ impl Reader {
         };
         let dir = self.directory.as_deref().context("invalid_data")?;
         let path = store::object_path(dir, hash, true)?;
-        ensure!(path.symlink_metadata()?.is_file(), "invalid_data");
-        let file = File::open(path)?;
+        let file = store::open_regular(path)?;
         let last = stream.blocks.last().context("invalid_data")?;
         let len = last
             .offset

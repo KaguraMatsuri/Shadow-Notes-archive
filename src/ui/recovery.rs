@@ -54,6 +54,14 @@ impl Recovery {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn clear_clipboard(&mut self) {
+        if let Some(change) = self.clip.take() {
+            clipboard::clear(change);
+        }
+        self.copied = false;
+    }
+
     pub fn transition(&mut self, page: &Page) {
         if *page != Page::SaveRecovery {
             self.display = None;
@@ -354,6 +362,14 @@ pub(super) mod clipboard {
         }
     }
 
+    thread_local! {
+        static LAST_WRITE: std::cell::Cell<Option<isize>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub fn owns(change: isize) -> bool {
+        LAST_WRITE.get() == Some(change)
+    }
+
     pub fn write(text: &str) -> Option<isize> {
         let board = board();
         let value = NSString::from_str(text);
@@ -362,7 +378,9 @@ pub(super) mod clipboard {
         unsafe {
             let change: isize = msg_send![&*board, prepareForNewContentsWithOptions: 1usize];
             let ok: Bool = msg_send![&*board, setString: &*value, forType: &*kind];
-            ok.as_bool().then_some(change)
+            let owned = ok.as_bool().then_some(change);
+            LAST_WRITE.set(owned);
+            owned
         }
     }
 
@@ -396,10 +414,17 @@ impl Desktop {
     #[cfg(target_os = "macos")]
     pub(super) fn watch_copy(&self, window: &Window, cx: &mut Context<Self>) {
         let before = clipboard::change();
-        cx.defer_in(window, move |_, _, cx| {
+        cx.defer_in(window, move |this, _, cx| {
             let change = clipboard::change();
             if before.checked_add(1) != Some(change) {
                 return;
+            }
+            if clipboard::owns(change) {
+                if !this.unlocked || this.lock_pending || this.cold_pending {
+                    clipboard::clear(change);
+                    return;
+                }
+                this.recovery.clip = Some(change);
             }
             cx.spawn(async move |_, cx| {
                 cx.background_executor()
@@ -444,8 +469,6 @@ impl Desktop {
 #[cfg(target_os = "macos")]
 impl Drop for Recovery {
     fn drop(&mut self) {
-        if let Some(change) = self.clip.take() {
-            clipboard::clear(change);
-        }
+        self.clear_clipboard();
     }
 }

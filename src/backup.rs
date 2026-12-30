@@ -13,7 +13,7 @@ use reqwest::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -32,7 +32,7 @@ const FOLDER_V2: &str = "shadow-notes-v2";
 fn folder_name(v2: bool) -> &'static str {
     if v2 { FOLDER_V2 } else { FOLDER }
 }
-const MAX_HEAD: u64 = 128 * 1024 * 1024;
+use crate::store::MAX_HEAD;
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WebDav {
@@ -355,7 +355,7 @@ impl Dav {
                 let result = self
                     .request(Method::PUT, name)?
                     .header(IF_MATCH, etag)
-                    .body(Body::sized(File::open(path)?, size))
+                    .body(Body::sized(store::open_regular(path)?, size))
                     .send()?;
                 ensure!(result.status().is_success(), "conflict");
             }
@@ -370,7 +370,7 @@ impl Dav {
     fn put_object(&self, name: &str, path: &Path, digest: &str) -> Result<()> {
         let temp = format!(".{}.part", Uuid::new_v4());
         let result = (|| {
-            let file = File::open(path)?;
+            let file = store::open_regular(path)?;
             let size = file.metadata()?.len();
             let response = self
                 .request(Method::PUT, &temp)?
@@ -519,10 +519,7 @@ impl Source {
                 if !file.try_exists()? {
                     return Ok(None);
                 }
-                ensure!(file.symlink_metadata()?.is_file(), "invalid_data");
-                File::open(file)?
-                    .take(MAX_HEAD + 1)
-                    .read_to_end(&mut head)?;
+                head = store::read_head(file)?;
             }
             Self::Remote(dav) => {
                 let response = dav.request(Method::GET, store::head(self.v2()))?.send()?;
@@ -554,8 +551,7 @@ impl Source {
                 if !source.try_exists()? {
                     return Ok(false);
                 }
-                ensure!(source.symlink_metadata()?.is_file(), "invalid_data");
-                io::copy(&mut File::open(source)?, &mut tmp)?;
+                io::copy(&mut store::open_regular(source)?, &mut tmp)?;
             }
             Self::Remote(dav) => {
                 let mut response = dav
@@ -647,16 +643,10 @@ fn push(dir: &Path, target: &Destination, s: &Snapshot, verify: bool) -> Result<
         };
         store::atomic(&receipt, &bytes)
     };
-    let lease = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(receipt.with_extension("lease"))?;
+    let lease = store::lease(receipt.with_extension("lease"))?;
     lease.try_lock().context("busy")?;
     let mut ack: Receipt = if receipt.try_exists()? {
-        ensure!(receipt.symlink_metadata()?.is_file(), "invalid_data");
-        let data = fs::read(&receipt)?;
+        let data = store::read_bounded(&receipt, MAX_HEAD)?;
         match &key {
             Some(k) => store::decode(k, &context, &data)?,
             None => serde_json::from_slice(&data)?,
@@ -706,7 +696,7 @@ fn push(dir: &Path, target: &Destination, s: &Snapshot, verify: bool) -> Result<
                     }
                 }
                 let mut tmp = NamedTempFile::new_in(root)?;
-                io::copy(&mut File::open(&source)?, &mut tmp)?;
+                io::copy(&mut store::open_regular(&source)?, &mut tmp)?;
                 tmp.flush()?;
                 tmp.as_file().sync_all()?;
                 ensure!(store::file_digest(tmp.path())? == *hash, "invalid_data");
@@ -733,6 +723,14 @@ fn push(dir: &Path, target: &Destination, s: &Snapshot, verify: bool) -> Result<
         dest.commit(current.as_ref(), &s.head)?;
     }
     if verify {
+        ensure!(dest.head()? == s.head, "conflict");
+    }
+    // A second writer may have advanced a previously matching replica while
+    // objects were being checked. Recheck it before removing any stale object.
+    if !verify
+        && actual.as_deref() == Some(&expected)
+        && ack.owned.difference(&s.objects).next().is_some()
+    {
         ensure!(dest.head()? == s.head, "conflict");
     }
     for stale in ack.owned.difference(&s.objects) {

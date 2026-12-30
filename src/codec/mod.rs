@@ -54,8 +54,7 @@ pub struct ExportedNote {
 }
 impl ExportedNote {
     pub fn open(path: &Path, password: &str, note_password: Option<&str>) -> Result<Self> {
-        ensure!(path.symlink_metadata()?.is_file(), "invalid_data");
-        let mut file = File::open(path)?;
+        let mut file = store::open_regular(path)?;
         let end = file.seek(SeekFrom::End(-16))?;
         let mut locator = [0; 16];
         file.read_exact(&mut locator)?;
@@ -103,14 +102,14 @@ impl ExportedNote {
         Ok(Self { reader, key })
     }
     pub fn note(&self) -> Result<Note> {
-        let text = self.reader.text(&self.key, &|| false)?;
+        let mut text = self.reader.text(&self.key, &|| false)?;
         Ok(Note {
             entry: Entry {
                 created: self.reader.main.data.created,
                 ..self.reader.entry().clone()
             },
-            body: text.body.clone(),
-            remarks: text.remarks.clone(),
+            body: std::mem::take(&mut text.body),
+            remarks: std::mem::take(&mut text.remarks),
             attachments: text.files.iter().map(|p| p.info.clone()).collect(),
         })
     }
@@ -216,8 +215,7 @@ impl Vault {
         })?;
         let mut out = tempfile::NamedTempFile::new_in(directory)?;
         let path = store::object_path(&self.storage_path(), &row.body, true)?;
-        ensure!(path.symlink_metadata()?.is_file(), "invalid_data");
-        let mut input = File::open(path)?;
+        let mut input = store::open_regular(path)?;
         let mut locator = [0; 16];
         let end = input.seek(SeekFrom::End(-16))?;
         input.read_exact(&mut locator)?;

@@ -175,7 +175,7 @@ pub(crate) fn release_record(dir: &Path, device: &dyn Device, id: &str) -> Resul
                 || meta.len() == COMPAT_FILE),
         "invalid_data"
     );
-    let record = std::fs::read(path)?;
+    let record = crate::store::read_bounded(path, COMPAT_FILE.max((MAX_HANDLE + WRAPPED) as u64))?;
     Ok((unwrap_key(device, id, &record)?, record))
 }
 

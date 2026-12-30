@@ -277,8 +277,16 @@ impl Desktop {
         if let Some(job) = &self.attachment_job {
             job.cancel();
         }
+        self.recovery.clear_clipboard();
+        self.media.clear(window);
         self.cold_pending = true;
         self.lock_pending = true;
+        if self.system_pending && !self.unlocked {
+            // Revoke the ticket now, even if the authentication dialog is still visible.
+            if let Err(error) = self.vault.cold_lock() {
+                self.fail(error, "lock_failed", cx);
+            }
+        }
         self.fields.clear_secrets(window, cx);
         self.focus.focus(window, cx);
         self.finish_pending_lock(window, cx);
@@ -293,6 +301,8 @@ impl Desktop {
     }
 
     pub(super) fn lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        self.recovery.clear_clipboard();
         if !self.unlocked && !self.cold_pending {
             return;
         }
@@ -349,9 +359,10 @@ impl Desktop {
     }
 
     pub(super) fn quick_unlock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.page != Page::Auth || !self.quick {
+        if self.busy || self.page != Page::Auth || !self.quick {
             return;
         }
+        self.system_pending = true;
         self.work(
             window,
             cx,

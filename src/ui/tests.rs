@@ -3295,3 +3295,30 @@ fn suspend_discards_pending_picker_and_late_system_authorization(cx: &mut TestAp
         assert!(v.vault.list().is_err());
     });
 }
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn note_copy_is_local_and_lock_only_clears_our_copy(cx: &mut TestAppContext) {
+    use super::recovery::clipboard;
+    for replace in [false, true] {
+        let (_dir, handle, view) = motion_window(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            let body = view.read(cx).draft.as_ref().unwrap().body.clone();
+            window.click(("input", body.entity_id()), cx);
+            window.input("sample", cx);
+            window.press("cmd-a", cx);
+            window.press("cmd-c", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(clipboard::text().as_deref(), Some("sample"));
+        if replace {
+            clipboard::write("later").unwrap();
+        }
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| v.lock(window, cx));
+        })
+        .unwrap();
+        assert_eq!(clipboard::text().as_deref(), replace.then_some("later"));
+    }
+}

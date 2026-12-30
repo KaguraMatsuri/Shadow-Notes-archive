@@ -97,7 +97,7 @@ impl Local {
     fn read(&self) -> Result<Vec<u8>> {
         let meta = self.quick.symlink_metadata()?;
         ensure!(meta.is_file() && meta.len() <= 16384, "invalid_data");
-        Ok(fs::read(&self.quick)?)
+        store::read_bounded(&self.quick, 16384)
     }
 }
 
@@ -219,12 +219,12 @@ impl Vault {
         self.unlock_app_on(&device::Silent, &device::System)
     }
     fn unlock_app_on(&self, silent: &dyn Device, presence: &dyn Device) -> Result<()> {
-        let mut state = self.state()?;
+        let state = self.state()?;
         // Fail before opening files or requesting authentication in BFU.
         let State::AppLocked(session) = &*state else {
             anyhow::bail!("locked")
         };
-        let bytes = fs::read(self.head_path()?)?;
+        let bytes = store::read_head(self.head_path()?)?;
         let id = store::digest(bytes.get(..bound::PREFIX).context("invalid_data")?);
         let local = Local::new(&self.dir, &id);
         ensure!(local.read()? == session.preference, "conflict");
@@ -232,9 +232,17 @@ impl Vault {
         let (head, binding) = Binding::decode_head(&bytes, key)?;
         let context = Local::context(&binding, &head.header.master)?;
         let wrapped = crypto::open(&session.key, &context, &session.wrapped)?;
+        // No strong session reference or vault mutex while the prompt is open.
+        let pending = Arc::downgrade(session);
+        drop(state);
         let root = device::unwrap_key(presence, &context, &wrapped)?;
+        let mut state = self.state()?;
+        let State::AppLocked(session) = &*state else {
+            anyhow::bail!("locked")
+        };
+        ensure!(pending.ptr_eq(&Arc::downgrade(session)), "locked");
         ensure!(
-            session.preference == local.read()? && bytes == fs::read(self.head_path()?)?,
+            session.preference == local.read()? && bytes == store::read_head(self.head_path()?)?,
             "conflict"
         );
         let mut room = Room::from_head(head, Unlock::Session(root), Some(binding))?;
@@ -330,6 +338,49 @@ mod tests {
         fn open(&self, _: &[u8]) -> Result<Key> {
             anyhow::bail!("system_cancelled")
         }
+    }
+
+    #[test]
+    fn cold_lock_during_prompt_destroys_ticket_and_rejects_late_success() -> Result<()> {
+        struct Suspend<'a>(&'a Vault, &'a Fixture, std::sync::Weak<Session>);
+        impl Device for Suspend<'_> {
+            fn security(&self) -> device::DeviceSecurity {
+                self.1.security()
+            }
+            fn enroll(&self) -> Result<(Vec<u8>, Key)> {
+                self.1.enroll()
+            }
+            fn open(&self, handle: &[u8]) -> Result<Key> {
+                assert!(self.0.state.try_lock().is_ok());
+                self.0.cold_lock()?;
+                assert!(self.2.upgrade().is_none());
+                self.1.open(handle)
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let v = Vault::open(dir.path())?;
+        let silent = Fixture(crypto::new_key());
+        let presence = Fixture(crypto::new_key());
+        v.initialize(
+            "fixture",
+            Tier::Low,
+            3,
+            None,
+            Some((Binding::new(&crypto::new_key())?, &presence)),
+        )?;
+        v.configure_app(Some(true), &silent, &presence)?;
+        v.lock()?;
+        let ticket = match &*v.state()? {
+            State::AppLocked(session) => Arc::downgrade(session),
+            _ => anyhow::bail!("locked"),
+        };
+        let suspend = Suspend(&v, &presence, ticket);
+        assert_eq!(
+            v.unlock_app_on(&silent, &suspend).unwrap_err().to_string(),
+            "locked"
+        );
+        assert!(matches!(*v.state()?, State::Cold));
+        Ok(())
     }
 
     #[test]

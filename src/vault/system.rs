@@ -129,7 +129,7 @@ impl Vault {
             let path = self.dir.join(&access.name);
             let meta = path.symlink_metadata()?;
             ensure!(meta.is_file() && meta.len() <= 16384, "invalid_data");
-            let record = fs::read(&path)?;
+            let record = store::read_bounded(&path, 16384)?;
             let wrapped = crypto::open(access.parent, &access.name, &record)?;
             (room.cancelled.clone(), access.name, path, record, wrapped)
         };
@@ -146,7 +146,7 @@ impl Vault {
             Arc::ptr_eq(&session, &room.cancelled)
                 && !session.load(Ordering::Acquire)
                 && item.access(room)?.name == name
-                && fs::read(path)? == record,
+                && store::read_bounded(path, 16384)? == record,
             "conflict"
         );
         use_key(room, key)

@@ -488,6 +488,7 @@ pub struct InputBaseState<M: InputModeKind> {
     /// The display rows version the spacer provider was last asked at, `None`
     /// when it must be asked again.
     pub(super) spacers_asked: Option<usize>,
+    clipboard_writer: Option<fn(&str) -> bool>,
     pub(super) undo_manager: UndoManager,
     pub(super) inline_tokens: Option<Box<super::inline_tokens::InlineTokenStore>>,
     pub(super) pending_token: Option<super::InlineToken>,
@@ -1119,6 +1120,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             scroll_beyond_last_line: None,
             cursor_surrounding_lines: None,
             blink_cursor,
+            clipboard_writer: None,
             undo_manager,
             inline_tokens: None,
             pending_token: None,
@@ -1300,6 +1302,12 @@ impl<M: InputModeKind> InputBaseState<M> {
             })
             .map_or(0, |(_, _, ms)| ms);
         Some((motion.transition.clone(), (motion.policy)(ms)))
+    }
+
+    /// Use an application-owned clipboard. A failed write must not delete a cut selection.
+    pub fn clipboard_writer(mut self, writer: Option<fn(&str) -> bool>) -> Self {
+        self.clipboard_writer = writer;
+        self
     }
 
     /// Shadow Notes: supply protected storage before the first user edit.
@@ -3807,6 +3815,18 @@ impl<M: InputModeKind> InputBaseState<M> {
             .collect()
     }
 
+    fn copy_selection(&self, cx: &mut Context<Self>) -> bool {
+        let texts = self.selected_texts();
+        if let Some(write) = self.clipboard_writer {
+            return match texts.as_slice() {
+                [single] => write(single),
+                _ => write(&texts.join("\n")),
+            };
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(texts.join("\n")));
+        true
+    }
+
     pub(super) fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if self.selections.iter().all(|sel| sel.is_empty()) {
             // Nothing selected here: let Root copy the window's text selection.
@@ -3817,9 +3837,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
-        let texts = self.selected_texts();
-
-        cx.write_to_clipboard(ClipboardItem::new_string(texts.join("\n")));
+        self.copy_selection(cx);
     }
 
     pub(super) fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
@@ -3827,9 +3845,9 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
 
-        let texts = self.selected_texts();
-
-        cx.write_to_clipboard(ClipboardItem::new_string(texts.join("\n")));
+        if !self.copy_selection(cx) {
+            return;
+        }
 
         self.undo_manager.set_pending_intent(EditIntent::Atomic);
         self.replace_text_in_range_silent(None, "", window, cx);

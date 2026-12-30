@@ -200,7 +200,11 @@ impl Desktop {
             let (note, id, image) = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 this.media.loading = None;
-                if !this.unlocked || this.active_id().as_ref() != Some(&note) {
+                if !this.unlocked
+                    || this.lock_pending
+                    || this.cold_pending
+                    || this.active_id().as_ref() != Some(&note)
+                {
                     if let Some(image) = image {
                         let _ = window.drop_image(image);
                     }
@@ -267,6 +271,7 @@ impl Desktop {
                 anyhow::bail!("unsupported")
             },
             |this, loaded, window, cx| match loaded {
+                _ if this.cold_pending || this.lock_pending => (),
                 Loaded::Image(image) => this.media.current = Some(Preview::Image(image)),
                 #[cfg(target_os = "macos")]
                 Loaded::Video(media, size, ty) => {

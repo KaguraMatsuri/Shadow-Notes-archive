@@ -14,6 +14,8 @@ use std::{
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
+pub(crate) const MAX_HEAD: u64 = 128 * 1024 * 1024;
+
 pub(crate) const HEAD: &str = "current.snh";
 pub(crate) fn head(v2: bool) -> &'static str {
     if v2 { "current" } else { HEAD }
@@ -161,9 +163,72 @@ pub(crate) fn atomic_checked(
 pub(crate) fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
+/// Open an existing object without following a substituted final component.
+/// Validate the descriptor too, so a race cannot redirect I/O to a FIFO.
+pub(crate) fn open_regular(path: impl AsRef<Path>) -> Result<File> {
+    let path = path.as_ref();
+    let before = path.symlink_metadata()?;
+    ensure!(before.is_file(), "invalid_data");
+    let file = regular_options().read(true).open(path)?;
+    let after = file.metadata()?;
+    ensure!(after.is_file(), "invalid_data");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            (before.dev(), before.ino()) == (after.dev(), after.ino()),
+            "conflict"
+        );
+    }
+    Ok(file)
+}
+
+pub(crate) fn lease(path: impl AsRef<Path>) -> Result<File> {
+    let path = path.as_ref();
+    if let Ok(meta) = path.symlink_metadata() {
+        ensure!(meta.is_file(), "invalid_data");
+    }
+    let file = regular_options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    ensure!(file.metadata()?.is_file(), "invalid_data");
+    Ok(file)
+}
+
+fn regular_options() -> fs::OpenOptions {
+    #[allow(unused_mut)]
+    let mut options = File::options();
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Darwin sys/fcntl.h: O_NOFOLLOW | O_NONBLOCK.
+        options.custom_flags(0x100 | 0x4);
+    }
+    options
+}
+
+pub(crate) fn read_bounded(path: impl AsRef<Path>, limit: u64) -> Result<Vec<u8>> {
+    let input = open_regular(path)?;
+    let len = input.metadata()?.len();
+    ensure!(len <= limit, "too_large");
+    let mut bytes = Vec::with_capacity(usize::try_from(len)?);
+    input
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= limit, "too_large");
+    ensure!(bytes.len() as u64 == len, "conflict");
+    Ok(bytes)
+}
+
+pub(crate) fn read_head(path: impl AsRef<Path>) -> Result<Vec<u8>> {
+    read_bounded(path, MAX_HEAD)
+}
+
 pub(crate) fn file_digest(path: &Path) -> Result<String> {
-    ensure!(path.symlink_metadata()?.is_file(), "invalid_data");
-    let mut input = File::open(path)?;
+    let mut input = open_regular(path)?;
     let mut hash = Sha256::new();
     std::io::copy(&mut input, &mut hash)?;
     Ok(hex::encode(hash.finalize()))
@@ -206,8 +271,8 @@ pub(crate) fn put(root: &Path, bytes: &[u8]) -> Result<String> {
 }
 pub(crate) fn get(root: &Path, hash: &str) -> Result<Vec<u8>> {
     let file = path(root, hash)?;
-    ensure!(file.symlink_metadata()?.is_file(), "invalid_data");
-    let bytes = fs::read(file)?;
+    let mut bytes = Vec::new();
+    open_regular(file)?.read_to_end(&mut bytes)?;
     ensure!(digest(&bytes) == hash, "invalid_data");
     Ok(bytes)
 }
@@ -263,7 +328,7 @@ pub(crate) fn export_attachment(
     transfer: &AttachmentTransfer,
 ) -> Result<()> {
     // Verify each authenticated chunk before exposing a user-selected export.
-    let mut input = File::open(source)?;
+    let mut input = open_regular(source)?;
     ensure!(!dest.try_exists()?, "already_exists");
     let mut out = NamedTempFile::new_in(dest.parent().ok_or_else(|| anyhow!("invalid_target"))?)?;
     let mut writer = transfer.track(&mut out, size);
@@ -286,6 +351,22 @@ pub(crate) fn export_attachment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_reads_reject_links_directories_and_large_inputs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("current");
+        fs::write(&path, b"abcd")?;
+        assert_eq!(read_bounded(&path, 4)?, b"abcd");
+        assert!(read_bounded(&path, 3).is_err());
+        let link = root.path().join("alias");
+        std::os::unix::fs::symlink(&path, &link)?;
+        assert!(lease(&link).is_err());
+        assert!(read_head(link).is_err());
+        assert!(open_regular(root.path()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn cancel_stops_io_and_prevents_publication() -> Result<()> {

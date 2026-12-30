@@ -51,6 +51,7 @@ impl Location {
         bytes: &[u8],
         staged: &mut codec::Unpublished,
     ) -> Result<()> {
+        ensure!(bytes.len() as u64 <= store::MAX_HEAD, "too_large");
         store::atomic_checked(path, bytes, || {
             self.check().context("storage_offline")?;
             if let Some(expected) = &self.expected {
@@ -104,8 +105,7 @@ impl Vault {
     // Only back up the exact head whose object set we have in memory.
     pub(super) fn active_head(&self) -> Result<Vec<u8>> {
         let path = self.head_path()?;
-        ensure!(path.symlink_metadata()?.is_file(), "invalid_data");
-        let head = fs::read(path)?;
+        let head = store::read_head(path)?;
         ensure!(
             self.location().expected.as_ref() == Some(&store::digest(&head)),
             "conflict"
@@ -165,9 +165,9 @@ impl Vault {
         }
         let dest = path.join("current");
         store::atomic(&dest, &head)?;
-        let copied = fs::read(&dest)?;
+        let copied = store::read_head(&dest)?;
         ensure!(
-            copied == head && fs::read(self.head_path()?)? == head,
+            copied == head && store::read_head(self.head_path()?)? == head,
             "conflict"
         );
         let verified = match &room.binding {
@@ -213,8 +213,8 @@ impl Vault {
         self.replicas.disconnect();
         // Keep both copies if durability or either location is uncertain.
         let durable = File::open(&self.dir).and_then(|f| f.sync_all()).is_ok()
-            && fs::read(&dest).is_ok_and(|bytes| bytes == head)
-            && fs::read(source.join("current")).is_ok_and(|bytes| bytes == head);
+            && store::read_head(&dest).is_ok_and(|bytes| bytes == head)
+            && store::read_head(source.join("current")).is_ok_and(|bytes| bytes == head);
         self.schedule(room, head, false);
         // After publication never roll back or recursively delete a user directory.
         ensure!(durable, "storage_error");

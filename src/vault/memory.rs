@@ -70,6 +70,19 @@ impl Room {
 }
 
 impl Vault {
+    /// Keep full plaintext only for the editor the desktop actually displayed.
+    /// Batch operations and legacy catalogs have separate cache requirements.
+    pub fn retain_editor(&self, id: &str) -> Result<()> {
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        if room.v2() {
+            room.cache.retain(|key, _| key == id);
+            room.recent
+                .retain(|key| key == id || room.sealed.entries.contains_key(key));
+        }
+        Ok(())
+    }
+
     /// Desktop transition after a successful flush. A new session token
     /// prevents an old asynchronous read from repopulating the editor.
     pub fn leave_editor(&self) -> Result<bool> {
@@ -272,6 +285,27 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_keeps_only_the_selected_plaintext() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let vault = Vault::open(temp.path())?;
+        vault.create("fixture", Tier::Low)?;
+        let a = vault.save(&Note {
+            body: "a".into(),
+            ..Default::default()
+        })?;
+        let b = vault.save(&Note {
+            body: "b".into(),
+            ..Default::default()
+        })?;
+        vault.retain_editor(&b.entry.id)?;
+        assert!(!vault.cached(&a.entry.id) && vault.cached(&b.entry.id));
+        assert_eq!(vault.read(&a.entry.id, None)?.body, "a");
+        vault.cold_lock()?;
+        assert!(vault.retain_editor(&b.entry.id).is_err());
+        Ok(())
+    }
 
     #[test]
     fn only_unprotected_text_is_parked_and_a_bad_cache_is_disposable() -> Result<()> {

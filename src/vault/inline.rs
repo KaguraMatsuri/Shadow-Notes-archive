@@ -366,6 +366,28 @@ impl Media {
 mod tests {
     use super::*;
     #[test]
+    fn password_change_revokes_open_media_only_after_commit() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let vault = Vault::open(temp.path().join("vault"))?;
+        vault.create("fixture", Tier::Low)?;
+        let id = vault.save(&Note::default())?.entry.id;
+        let input = temp.path().join("file");
+        fs::write(&input, b"sample")?;
+        let file = vault.add_attachment(&id, &input, None, Tier::Low)?.id;
+        let media = vault.open_media(&id, &file, None)?;
+        assert!(
+            vault
+                .change_password("incorrect", "changed", Tier::Low)
+                .is_err()
+        );
+        assert_eq!(&*media.read(0..6)?, b"sample");
+        vault.change_password("fixture", "changed", Tier::Low)?;
+        assert!(media.read(0..1).is_err());
+        assert_eq!(&*vault.open_media(&id, &file, None)?.read(0..6)?, b"sample");
+        Ok(())
+    }
+
+    #[test]
     fn old_media_loses_access_to_removed_files_only() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let vault = Vault::open(temp.path().join("vault"))?;

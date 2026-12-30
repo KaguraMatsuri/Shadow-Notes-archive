@@ -366,7 +366,7 @@ impl Vault {
             self.activate(&mut guard, Unlock::Password(password), true)?;
             return Ok(None);
         }
-        let original = fs::read(self.dir.join(store::HEAD))?;
+        let original = store::read_head(self.dir.join(store::HEAD))?;
         let mut room = Room::decrypt(&original, Unlock::Password(password))?;
         ensure!(!room.v2(), "invalid_data");
         // An incomplete V1 restore remains readable in its original format.
@@ -490,7 +490,7 @@ impl Migration {
         let old_head = dir.join(store::HEAD);
         let current = dir.join(store::head(true));
         ensure!(
-            fs::read(&old_head)? == self.original && !current.try_exists()?,
+            store::read_head(&old_head)? == self.original && !current.try_exists()?,
             "conflict"
         );
         let room = &mut self.room;
@@ -532,7 +532,7 @@ impl Migration {
         #[cfg(unix)]
         File::open(dir)?.sync_all()?;
         ensure!(
-            fs::read(&old_head)? == self.original && !current.try_exists()?,
+            store::read_head(&old_head)? == self.original && !current.try_exists()?,
             "conflict"
         );
         let _backup = backup.keep();

@@ -20,9 +20,12 @@ impl Ticket {
         let sealed = crypto::seal(&key, "shadow/1/session", root.as_slice())?;
         Ok(Self { key, sealed })
     }
-    pub fn release(&self) -> Result<Key> {
+    pub fn release(ticket: &std::sync::Weak<Self>) -> Result<Key> {
         ensure!(available() && platform::verify(), "authentication_failed");
-        self.decrypted()
+        ticket
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("locked"))?
+            .decrypted()
     }
     #[cfg(test)]
     pub(crate) fn simulated_success(&self) -> Result<Key> {
