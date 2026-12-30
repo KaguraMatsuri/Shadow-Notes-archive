@@ -162,6 +162,10 @@ impl RecoverySetup {
 }
 
 impl Vault {
+    pub fn generate_setup(&self) -> Result<(RecoverySetup, Key)> {
+        RecoverySetup::generate()
+    }
+
     /// Returns the independent recovery secret once. It must be kept offline.
     pub fn create_bound(&self, password: &str, tier: Tier) -> Result<Key> {
         self.create_on(&device::System, password, tier)

@@ -4,7 +4,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 
-#[derive(Clone, PartialEq, Eq, Zeroize)]
+#[derive(Clone, PartialEq, Eq, Zeroize, serde::Serialize, serde::Deserialize)]
 #[zeroize(drop)]
 pub struct MigrationPrompt {
     pub title: String,

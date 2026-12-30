@@ -7,6 +7,8 @@ mod draft;
 pub use draft::{BlockHistory, SealedDraft};
 pub mod i18n;
 pub mod import;
+#[cfg(unix)]
+pub mod ipc;
 mod store;
 mod vault;
 pub use auth::device::DeviceSecurity;

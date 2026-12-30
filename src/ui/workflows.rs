@@ -169,7 +169,7 @@ pub(super) enum Picker {
     ImportFile,
     ImportDirectory,
     Restore,
-    Export(AttachmentRef, Option<Box<shadow_notes::Media>>),
+    Export(AttachmentRef, Option<Box<Media>>),
 }
 
 impl Desktop {
@@ -289,6 +289,11 @@ impl Desktop {
         }
         self.fields.clear_secrets(window, cx);
         self.focus.focus(window, cx);
+        #[cfg(all(not(test), unix))]
+        if self.attachment_job.is_some() {
+            self.lock(window, cx);
+            return;
+        }
         self.finish_pending_lock(window, cx);
         cx.notify();
     }
@@ -304,6 +309,20 @@ impl Desktop {
         #[cfg(target_os = "macos")]
         self.recovery.clear_clipboard();
         if !self.unlocked && !self.cold_pending {
+            return;
+        }
+        #[cfg(all(not(test), unix))]
+        if let Some(job) = self.attachment_job.take() {
+            // All transfer entry points flush the editor before taking focus.
+            job.cancel();
+            self.paste_focus = None;
+            self.busy = false;
+            self.lock_pending = false;
+            match self.vault.interrupt_transfer(self.cold_pending) {
+                Ok((quick, system)) => self.clear_session(quick, system, window, cx),
+                Err(err) => self.fail(err, "lock_failed", cx),
+            }
+            cx.notify();
             return;
         }
         if self.busy {
@@ -329,6 +348,23 @@ impl Desktop {
         if !saved {
             self.paused = Some(());
         }
+        if self.cold_pending {
+            self.exists = self.vault.exists();
+        }
+        self.clear_session(
+            self.vault.quick_available(),
+            saved && self.vault.app_unlock_enabled(),
+            window,
+            cx,
+        );
+    }
+    pub(super) fn clear_session(
+        &mut self,
+        quick: bool,
+        system: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.media.clear(window);
         self.palette = None;
         self.unlocked = false;
@@ -336,7 +372,7 @@ impl Desktop {
         self.selected.clear();
         self.filtering = None;
         self.loading = None;
-        self.quick = self.vault.quick_available();
+        self.quick = quick;
         self.entries.zeroize();
         self.folders.zeroize();
         self.tree.zeroize();
@@ -348,9 +384,8 @@ impl Desktop {
         // Replace the search editor too: merely setting an empty value can leave undo history.
         (self.tag_query, self._tag_listener) = Self::make_tag_query(window, cx);
         (self.search, self._search_listener) = Self::make_search(window, cx);
-        self.app_system = saved && self.vault.app_unlock_enabled();
+        self.app_system = system;
         if self.cold_pending {
-            self.exists = self.vault.exists();
             self.cold_pending = false;
             #[cfg(all(target_os = "macos", not(test)))]
             privacy::finish(window);
@@ -388,7 +423,7 @@ impl Desktop {
 
     fn continue_empty_trash(
         &mut self,
-        plan: shadow_notes::TrashPlan,
+        plan: TrashPlan,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -418,7 +453,7 @@ impl Desktop {
 
     fn unlock_after_warning(
         &mut self,
-        approval: Option<shadow_notes::CompatibilityWarning>,
+        approval: Option<CompatibilityWarning>,
         password: Zeroizing<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -447,6 +482,27 @@ impl Desktop {
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
+        }
+        #[cfg(all(not(test), unix))]
+        if self.worker_lost {
+            let mut open = || -> Result<Arc<Vault>> {
+                let vault = Arc::new(Vault::open_active(data_dir()?)?);
+                Self::watch_worker(&vault, window, cx)?;
+                Ok(vault)
+            };
+            match open() {
+                Ok(vault) => {
+                    self.vault = vault;
+                    self.worker_lost = false;
+                    let exists = self.vault.exists();
+                    if self.exists != exists {
+                        self.exists = exists;
+                        self.go(Page::Auth, window, cx);
+                        return;
+                    }
+                }
+                Err(err) => return self.fail(err, "storage_error", cx),
+            }
         }
         if self.device_confirmation(window, cx) {
             return;
@@ -1163,7 +1219,7 @@ impl Desktop {
                 window,
                 cx,
                 "import_failed",
-                move |_| import::preview(&path, &password, dir.as_deref()),
+                move |v| v.preview_import(&path, &password, dir.as_deref()),
                 |this, preview, window, cx| {
                     // The source credential is not the new note credential.
                     this.fields = Fields::new(window, cx);

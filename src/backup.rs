@@ -105,14 +105,14 @@ impl Targets {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum BackupState {
     Pending,
     Writing,
     Saved,
     Failed,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct BackupStatus {
     pub target: String,
     pub state: BackupState,

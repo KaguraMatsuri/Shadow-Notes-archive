@@ -13,7 +13,7 @@ impl Drop for Tag {
     }
 }
 
-#[derive(Clone, Zeroize)]
+#[derive(Clone, Zeroize, serde::Serialize, serde::Deserialize)]
 pub struct TagInfo {
     pub id: String,
     pub name: String,
@@ -23,6 +23,7 @@ pub struct TagInfo {
     pub locked: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum TagChange {
     Create {
         parent: Option<String>,

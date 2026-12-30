@@ -24,14 +24,40 @@ pub(crate) const CHUNK: usize = 1024 * 1024;
 
 /// Per-operation progress. A cancellation and the final publication race for
 /// the same state so an accepted cancellation cannot later report success.
+type ProgressHook = Box<dyn Fn((u64, u64), bool) -> bool + Send + Sync>;
 #[derive(Default)]
 pub struct AttachmentTransfer {
+    hook: Option<ProgressHook>,
     state: AtomicU8,
     total: AtomicU64,
     completed: AtomicU64,
 }
 
 impl AttachmentTransfer {
+    #[cfg(unix)]
+    pub(crate) fn observed(hook: ProgressHook) -> Self {
+        Self {
+            hook: Some(hook),
+            ..Self::default()
+        }
+    }
+    #[cfg(unix)]
+    pub(crate) fn report(&self, (done, total): (u64, u64), publish: bool) -> Result<()> {
+        self.completed.store(done, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+        ensure!(self.cancellable(), "cancelled");
+        if publish {
+            self.publish()?;
+        }
+        Ok(())
+    }
+    fn poll(&self, publish: bool) -> bool {
+        self.cancellable()
+            && self
+                .hook
+                .as_ref()
+                .is_none_or(|f| f(self.progress(), publish))
+    }
     const RUNNING: u8 = 0;
     const CANCELLED: u8 = 1;
     const PUBLISHING: u8 = 2;
@@ -59,6 +85,7 @@ impl AttachmentTransfer {
             .is_ok()
     }
     pub(crate) fn publish(&self) -> Result<()> {
+        ensure!(self.poll(true), "cancelled");
         ensure!(
             self.state
                 .compare_exchange(
@@ -97,7 +124,7 @@ impl<T> Tracked<'_, T> {
 }
 impl<R: Read> Read for Tracked<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if !self.transfer.cancellable() {
+        if !self.transfer.poll(false) {
             return Err(io::Error::other("cancelled"));
         }
         if self
@@ -116,7 +143,7 @@ impl<R: Read> Read for Tracked<'_, R> {
 }
 impl<W: Write> Write for Tracked<'_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if !self.transfer.cancellable() {
+        if !self.transfer.poll(false) {
             return Err(io::Error::other("cancelled"));
         }
         let n = self.stream.write(buf)?;

@@ -2,7 +2,7 @@
 //! the display key or a reply channel for a protected item.
 use super::*;
 use gpui_kit::base::async_util::{Sender, unbounded};
-use shadow_notes::{DeviceSecurity, RecoverySetup, UpgradePassword};
+use shadow_notes::{DeviceSecurity, UpgradePassword};
 
 type Key = Zeroizing<[u8; 32]>;
 
@@ -147,7 +147,7 @@ impl Desktop {
             self.problem("password_required", cx);
             return;
         }
-        let (setup, key) = match RecoverySetup::generate() {
+        let (setup, key) = match self.vault.generate_setup() {
             Ok(result) => result,
             Err(err) => return self.fail(err, "error_open", cx),
         };
@@ -291,8 +291,16 @@ impl Desktop {
                 self.busy = true;
             }
             Event::Finished(Ok(target)) => {
+                #[cfg(any(test, not(unix)))]
                 self.lock(window, cx);
-                self.vault = target;
+                #[cfg(all(not(test), unix))]
+                self.clear_session(false, false, window, cx);
+                #[cfg(any(test, not(unix)))]
+                {
+                    self.vault = target;
+                }
+                #[cfg(all(not(test), unix))]
+                debug_assert!(target.same_worker(&self.vault));
                 self.enter(window, cx);
                 self.notice = Some(tr("upgrade_success"));
             }

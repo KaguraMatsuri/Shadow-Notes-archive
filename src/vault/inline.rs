@@ -31,6 +31,7 @@ pub enum PasteFile {
     },
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum PasteAt {
     Selection(Range<usize>),
     Task(usize),

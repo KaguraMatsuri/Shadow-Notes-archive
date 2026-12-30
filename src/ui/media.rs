@@ -1,6 +1,6 @@
+use super::Media;
 use super::*;
 use anyhow::ensure;
-use shadow_notes::Media;
 use std::collections::HashMap;
 
 #[derive(Default)]

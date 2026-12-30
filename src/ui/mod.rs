@@ -35,10 +35,17 @@ use gpui_kit::{
 };
 use library::{Draft, Folder};
 use panels::tool;
+#[cfg(all(not(test), unix))]
+use shadow_notes::ipc::{
+    CompatibilityWarning, CopyPermit, Media, RecoverySetup, TrashPlan, Vault, import,
+};
 use shadow_notes::{
-    Attachment, BackupState, Entry, Note, Tier, Vault, WebDav, data_dir,
+    Attachment, BackupState, Entry, Note, Tier, WebDav, data_dir,
     i18n::{self, format_date, tr, tr_count},
-    import,
+};
+#[cfg(any(test, not(unix)))]
+use shadow_notes::{
+    CompatibilityWarning, CopyPermit, Media, RecoverySetup, TrashPlan, Vault, import,
 };
 use std::{
     path::PathBuf,
@@ -212,6 +219,8 @@ impl From<&Attachment> for AttachmentRef {
 }
 
 struct Desktop {
+    #[cfg(all(not(test), unix))]
+    worker_lost: bool,
     vault: Arc<Vault>,
     #[cfg(target_os = "macos")]
     _titlebar: Option<titlebar::Monitor>,
@@ -220,8 +229,8 @@ struct Desktop {
     quick: bool,
     app_system: bool,
     page: Page,
-    trash_plan: Option<shadow_notes::TrashPlan>,
-    copy_permit: Option<shadow_notes::CopyPermit>,
+    trash_plan: Option<TrashPlan>,
+    copy_permit: Option<CopyPermit>,
     lock_pending: bool,
     cold_pending: bool,
     picker_task: Option<Task<()>>,
@@ -275,6 +284,43 @@ struct Desktop {
 }
 
 impl Desktop {
+    #[cfg(all(not(test), unix))]
+    fn watch_worker(vault: &Arc<Vault>, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let (tx, rx) = gpui_kit::base::async_util::unbounded();
+        let watched = Arc::downgrade(vault);
+        vault.watch(move || {
+            let _ = tx.try_send(());
+        })?;
+        cx.spawn_in(window, async move |weak, cx| {
+            if rx.recv().await.is_err() {
+                return;
+            }
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if !watched
+                    .upgrade()
+                    .is_some_and(|v| v.same_worker(&this.vault))
+                {
+                    return;
+                }
+                this.busy = false;
+                this.picker_task = None;
+                this.attachment_job = None;
+                this.paste_focus = None;
+                this.system_pending = false;
+                this.moving_storage = false;
+                this.paused = None;
+                this.lock_pending = false;
+                this.worker_lost = true;
+                #[cfg(target_os = "macos")]
+                this.recovery.clear_clipboard();
+                this.clear_session(false, false, window, cx);
+                this.problem("storage_error", cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
     fn new(
         vault: Arc<Vault>,
         preference: String,
@@ -300,7 +346,13 @@ impl Desktop {
             }
         })
         .detach();
+        #[cfg(all(not(test), unix))]
+        if Self::watch_worker(&vault, window, cx).is_err() {
+            cx.quit();
+        }
         let this = Self {
+            #[cfg(all(not(test), unix))]
+            worker_lost: false,
             palette: None,
             paste_focus: None,
             task_target: None,
@@ -749,10 +801,25 @@ impl Desktop {
         self.notice = None;
         cx.notify();
         let vault = self.vault.clone();
+        #[cfg(all(not(test), unix))]
+        let origin = vault.clone();
+        let transfer = self.attachment_job.clone();
         let task = cx.background_executor().spawn(async move { job(vault) });
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
+                #[cfg(all(not(test), unix))]
+                if this.worker_lost || !origin.same_worker(&this.vault) {
+                    return;
+                }
+                if let Some(job) = transfer
+                    && !this
+                        .attachment_job
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &job))
+                {
+                    return;
+                }
                 this.busy = false;
                 this.moving_storage = false;
                 let system = std::mem::take(&mut this.system_pending);

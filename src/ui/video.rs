@@ -1,5 +1,6 @@
 //! Native macOS playback. AVFoundation receives only the requested byte ranges
 //! from the authenticated resource. No file URL or plaintext temporary file.
+use super::Media;
 use super::*;
 use anyhow::{Context as _, ensure};
 use objc2::{
@@ -8,7 +9,6 @@ use objc2::{
     runtime::{AnyClass, AnyObject, Bool},
 };
 use objc2_foundation::{NSData, NSError, NSObject, NSString, NSURL};
-use shadow_notes::Media;
 use std::{
     ffi::c_void,
     ptr::NonNull,

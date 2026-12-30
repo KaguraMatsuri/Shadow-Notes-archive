@@ -102,8 +102,9 @@ pub struct Attachment {
     pub size: u64,
     pub protected: bool,
 }
-#[derive(Default, Clone, Zeroize)]
+#[derive(Default, Clone, Zeroize, serde::Serialize, serde::Deserialize)]
 pub struct Note {
+    #[cfg_attr(unix, serde(with = "crate::ipc::entry"))]
     pub entry: Entry,
     pub body: String,
     pub remarks: String,
@@ -614,6 +615,15 @@ struct AttachmentEdit {
 }
 
 impl Vault {
+    pub fn preview_import(
+        &self,
+        path: &Path,
+        password: &str,
+        dir: Option<&Path>,
+    ) -> Result<Preview> {
+        crate::import::preview(path, password, dir)
+    }
+
     fn attachment_edit(&self, id: &str) -> Result<AttachmentEdit> {
         let mut guard = self.state()?;
         let room = guard.room()?;
@@ -674,7 +684,7 @@ impl Vault {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum NoteAction {
     Folder(Option<String>),
     Pin(bool),

@@ -2,7 +2,7 @@
 //! live parent and the hardware-protected key are required.
 use super::*;
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum SystemItem {
     Folder(String),
     Note(String),

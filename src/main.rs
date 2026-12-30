@@ -43,6 +43,14 @@ fn run() -> Result<()> {
         ensure!(unsafe { shadow_native_ready() } == 1, "unsupported");
     }
     let mut args = std::env::args_os().skip(1).peekable();
+    #[cfg(unix)]
+    if args.peek().is_some_and(|arg| arg == "--vault-worker") {
+        std::process::exit(if shadow_notes::ipc::serve().is_ok() {
+            0
+        } else {
+            1
+        });
+    }
     #[cfg(feature = "desktop")]
     if args.peek().is_none()
         || args
