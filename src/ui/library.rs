@@ -575,6 +575,7 @@ pub(super) struct Draft {
     pub(super) snapshot: Option<Arc<SealedDraft>>,
     sealed_revisions: (u64, u64),
     pending: Option<Pending>,
+    markdown: Option<std::rc::Rc<std::cell::RefCell<super::format::Markdown>>>,
     _events: [Subscription; 3],
 }
 
@@ -1085,6 +1086,9 @@ impl Desktop {
                 &body,
                 window,
                 |this, body, event: &InputEditsEvent, _, cx| {
+                    if let Some(cache) = this.draft.as_ref().and_then(|d| d.markdown.as_ref()) {
+                        cache.borrow_mut().changed(event);
+                    }
                     if let Some(draft) = this
                         .draft
                         .as_mut()
@@ -1106,6 +1110,15 @@ impl Desktop {
                 },
             ),
         ];
+        let gap = self.list_options.appearance.paragraph_gap.min(2);
+        if gap > 0 {
+            body.update(cx, |s, cx| s.set_paragraph_gap(gap as usize, cx));
+        }
+        let markdown = if note.entry.format == "markdown" {
+            super::format::configure(&body, true, cx)
+        } else {
+            None
+        };
         self.preview = note.entry.format == "checklist";
         if self.preview {
             self.focus.focus(window, cx);
@@ -1125,6 +1138,7 @@ impl Desktop {
             _history: history,
             snapshot: None,
             pending: None,
+            markdown,
             _events,
         };
         draft.minimize(self.preview);
@@ -1378,6 +1392,10 @@ impl Desktop {
                 } else {
                     Duration::ZERO
                 };
+                if draft.note.entry.format != note.entry.format {
+                    draft.markdown =
+                        super::format::configure(&draft.body, note.entry.format == "markdown", cx);
+                }
                 draft.note.zeroize();
                 draft.note = note;
                 draft.minimize(self.preview);
@@ -2473,7 +2491,16 @@ impl Desktop {
             );
         }
         let body = match (self.preview, entry.format.as_str()) {
-            (true, "markdown") => self.markdown_preview(draft, cx),
+            (true, "markdown") => div()
+                .size_full()
+                .when_some(appearance::family(a, cx), |body, font| {
+                    body.font_family(font)
+                })
+                .font_weight(appearance::weight(a))
+                .text_size(rems(appearance::font_rem(a)))
+                .line_height(relative(appearance::leading(a)))
+                .child(self.markdown_preview(draft, cx))
+                .into_any_element(),
             (true, "checklist") => self.checklist(draft, cx),
             _ => self
                 .body_input(draft, cx)
@@ -2482,24 +2509,12 @@ impl Desktop {
                 .appearance(false)
                 .bordered(false)
                 .readonly(entry.trashed || entry.read_only)
-                .when(a.mono, |body| {
-                    body.font_family(colors.mono_font_family.clone())
+                .when_some(appearance::family(a, cx), |body, font| {
+                    body.font_family(font)
                 })
-                .text_size(rems(match a.font_size {
-                    1 => 0.75,
-                    2 => 0.875,
-                    3 => 1.125,
-                    4 => 1.25,
-                    _ => 1.,
-                }))
-                .line_height(relative(match a.line_height {
-                    1 => 1.,
-                    2 => 1.25,
-                    3 => 1.375,
-                    4 => 1.625,
-                    5 => 2.,
-                    _ => 1.5,
-                }))
+                .font_weight(appearance::weight(a))
+                .text_size(rems(appearance::font_rem(a)))
+                .line_height(relative(appearance::leading(a)))
                 .into_any_element(),
         };
         pane.child(

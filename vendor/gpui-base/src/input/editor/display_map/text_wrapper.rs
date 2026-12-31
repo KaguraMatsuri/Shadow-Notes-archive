@@ -551,6 +551,7 @@ impl<'a> sum_tree::Dimension<'a, LineSummary> for WrapRows {
 ///
 /// After use lines to calculate the scroll size of the Editor.
 pub(crate) struct TextWrapper {
+    line_scale: Option<fn(&str) -> f32>,
     text: Rope,
     font: Font,
     font_size: Pixels,
@@ -586,6 +587,7 @@ pub(crate) struct TextWrapper {
 impl TextWrapper {
     pub(crate) fn new(font: Font, font_size: Pixels, wrap_width: Option<Pixels>) -> Self {
         Self {
+            line_scale: None,
             text: Rope::new(),
             font,
             font_size,
@@ -889,6 +891,11 @@ impl TextWrapper {
         stopped_at
     }
 
+    pub(crate) fn set_line_scale(&mut self, scale: Option<fn(&str) -> f32>, cx: &mut App) {
+        self.line_scale = scale;
+        self.update_all(&self.text.clone(), cx);
+    }
+
     pub(crate) fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) {
         if wrapping_indent == self.wrapping_indent {
             return;
@@ -1131,7 +1138,9 @@ impl TextWrapper {
         let mut char_widths = std::mem::take(&mut self.char_widths);
         #[cfg(test)]
         let fast_non_ascii = self.fast_non_ascii;
+        let line_scale = self.line_scale;
         let mut wrap_line = |line_str: &str, wrap_width: Pixels, line_start: usize| {
+            let wrap_width = wrap_width / line_scale.map_or(1., |scale| scale(line_str).max(1.));
             let mut fragments = Vec::new();
             let mut offset = 0;
             let mut inlays = Vec::new();

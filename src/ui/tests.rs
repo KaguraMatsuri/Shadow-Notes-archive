@@ -3681,3 +3681,207 @@ fn sidebar_collapse_keeps_list_and_breadcrumb_navigation(cx: &mut TestAppContext
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn markdown_toolbar_and_shortcuts_keep_utf8_and_history(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        let body = view.read(cx).draft.as_ref().unwrap().body.clone();
+        w.click(("input", body.entity_id()), cx);
+        w.input("中文🙂", cx);
+        w.press("cmd-a", cx);
+        w.press("cmd-b", cx);
+        assert_eq!(body.read(cx).value(), "中文🙂");
+        w.click("markdown", cx);
+        w.render_frame(cx);
+        w.click(("input", body.entity_id()), cx);
+        w.press("cmd-a", cx);
+        w.render_frame(cx);
+        assert!(w.find("format-bar").visible());
+        w.click("fmt-bold", cx);
+        w.render_frame(cx);
+        assert_eq!(body.read(cx).value(), "**中文🙂**");
+        w.press("cmd-z", cx);
+        w.render_frame(cx);
+        assert_eq!(body.read(cx).value(), "中文🙂");
+        w.press("cmd-a", cx);
+        w.press("cmd-i", cx);
+        w.render_frame(cx);
+        assert_eq!(body.read(cx).value(), "*中文🙂*");
+        w.press("cmd-i", cx);
+        assert_eq!(body.read(cx).value(), "中文🙂");
+        w.press("cmd-alt-2", cx);
+        w.render_frame(cx);
+        assert_eq!(body.read(cx).value(), "## 中文🙂");
+        w.press("cmd-s", cx);
+        let app = view.read(cx);
+        let note = app.vault.read(&app.active_id().unwrap(), None).unwrap();
+        assert_eq!(note.body, "## 中文🙂");
+        w.click("preview", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("format-bar").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn markdown_dropdown_follows_selection_and_shortcuts_respect_focus(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click("markdown", cx);
+        w.render_frame(cx);
+        let draft = view.read(cx).draft.as_ref().unwrap();
+        let body = draft.body.clone();
+        let title = draft.title.entity_id();
+        w.click(("input", body.entity_id()), cx);
+        w.input("段落", cx);
+        w.press("cmd-a", cx);
+        w.render_frame(cx);
+        w.click("title", cx);
+        w.render_frame(cx);
+        w.render_frame(cx);
+        assert!(w.find("popup-menu").visible());
+        w.press("down", cx);
+        w.press("down", cx);
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert_eq!(body.read(cx).value(), "# 段落");
+        w.click(("input", title), cx);
+        w.press("cmd-b", cx);
+        w.render_frame(cx);
+        assert_eq!(body.read(cx).value(), "# 段落");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn markdown_preedit_and_readonly_keep_source(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler as _;
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click("markdown", cx);
+        w.render_frame(cx);
+        let body = view.read(cx).draft.as_ref().unwrap().body.clone();
+        w.click(("input", body.entity_id()), cx);
+        body.update(cx, |s, cx| {
+            s.replace_and_mark_text_in_range(None, "ni", Some(2..2), w, cx)
+        });
+        view.update(cx, |v, cx| {
+            v.format_body(super::format::Format::Bold, w, cx)
+        });
+        assert!(body.read(cx).is_composing());
+        assert_eq!(body.read(cx).value(), "ni");
+        body.update(cx, |s, cx| s.replace_text_in_range(None, "你", w, cx));
+        w.render_frame(cx);
+        w.press("cmd-a", cx);
+        view.update(cx, |v, cx| {
+            let ids = std::collections::BTreeSet::from([v.active_id().unwrap()]);
+            v.batch(ids, shadow_notes::NoteAction::ReadOnly(true), w, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let d = view.read(cx).draft.as_ref().unwrap();
+        assert!(d.note.entry.read_only);
+        let body = d.body.clone();
+        w.click(("input", body.entity_id()), cx);
+        w.press("cmd-a", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("format-bar").is_none());
+        w.press("cmd-b", cx);
+        assert_eq!(body.read(cx).value(), "你");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn markdown_font_preferences_roundtrip_and_palette(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click("markdown", cx);
+        w.render_frame(cx);
+        let body = view.read(cx).draft.as_ref().unwrap().body.clone();
+        w.click(("input", body.entity_id()), cx);
+        w.input("abc", cx);
+        w.press("cmd-a", cx);
+        w.press("cmd-shift-;", cx);
+        w.render_frame(cx);
+        assert!(view.read(cx).palette.is_some());
+        w.input(&i18n::tr("bold"), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let palette = view.read(cx).palette.as_ref().unwrap().read(cx);
+        assert_eq!(palette.query(cx).as_ref(), i18n::tr("bold"));
+        assert!(palette.selected_index().is_some());
+        w.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        let body = view.read(cx).draft.as_ref().unwrap().body.clone();
+        assert!(view.read(cx).palette.is_none());
+        w.render_frame(cx);
+        assert_eq!(body.read(cx).value(), "**abc**");
+        w.press("cmd-s", cx);
+        w.press("cmd-,", cx);
+        w.render_frame(cx);
+        w.click("appearance", cx);
+        w.render_frame(cx);
+        w.click("font_weight", cx);
+        w.render_frame(cx);
+        w.press("up", cx);
+        w.press("enter", cx);
+        w.render_frame(cx);
+        let v = view.read(cx);
+        let a = v.vault.list_preferences().appearance;
+        assert_eq!(a.weight, 3);
+        assert_eq!(
+            v.vault.read(&v.active_id().unwrap(), None).unwrap().body,
+            "**abc**"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn markdown_source_offsets_follow_caret_and_edits(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.click("markdown", cx);
+        w.render_frame(cx);
+        let body = view.read(cx).draft.as_ref().unwrap().body.clone();
+        w.click(("input", body.entity_id()), cx);
+        w.input("**text** tail", cx);
+        w.render_frame(cx);
+        let width = |cx: &gpui_kit::App| body.read(cx).range_to_bounds(&(0..8)).unwrap().size.width;
+        assert_eq!(body.read(cx).value(), "**text** tail");
+        let hidden = width(cx);
+        for _ in 0..10 {
+            w.press("left", cx);
+        }
+        w.render_frame(cx);
+        assert!(
+            width(cx) > hidden,
+            "hidden {hidden:?} visible {:?} caret {:?}",
+            width(cx),
+            body.read(cx).cursor()
+        );
+        w.press("cmd-a", cx);
+        w.input("text text abc", cx);
+        w.render_frame(cx);
+        assert!(width(cx) > hidden);
+        w.dispatch_action(Box::new(super::NoteFiles), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(view.read(cx).page == Page::Attachments);
+    })
+    .unwrap();
+}

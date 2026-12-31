@@ -501,6 +501,8 @@ pub struct InputBaseState<M: InputModeKind> {
     /// spans were last worked out from. See `sync_font_spans`.
     pub(super) font_spans_key: Option<(u64, u64, bool)>,
     pub(super) token_presentation: super::InlineTokenPresentation,
+    pub(super) paragraph_gap: usize,
+    pub(super) line_presentation: Option<LinePresentation>,
     pub(super) token_layout_cache: Option<Box<super::token_presentation::TokenLayoutCache>>,
     /// Real per-frame bounds of the placed token elements, keyed by token
     /// start offset; used for hover payloads and stale-hover reconciliation.
@@ -847,7 +849,39 @@ impl InputPresentation {
 impl<M: InputModeKind> EventEmitter<InputEvent> for InputBaseState<M> {}
 impl<M: InputModeKind> EventEmitter<InputEditsEvent> for InputBaseState<M> {}
 
+// Offsets remain relative to the source line. The presenter never owns document text.
+type LinePresentation = (
+    fn(&str) -> f32,
+    std::rc::Rc<
+        dyn Fn(
+            usize,
+            &str,
+            Option<usize>,
+            &mut Vec<gpui::TextRun>,
+        ) -> (f32, Vec<std::ops::Range<usize>>),
+    >,
+);
+
 impl<M: InputModeKind> InputBaseState<M> {
+    /// Reserve additional visual rows between hard line breaks without editing the buffer.
+    pub fn set_paragraph_gap(&mut self, rows: usize, cx: &mut Context<Self>) {
+        self.paragraph_gap = rows;
+        self.spacers_asked = None;
+        cx.notify();
+    }
+
+    /// Apply a display-only scale and run transformation to visible text lines.
+    pub fn set_line_presentation(
+        &mut self,
+        presentation: Option<LinePresentation>,
+        cx: &mut Context<Self>,
+    ) {
+        self.display_map
+            .set_line_scale(presentation.as_ref().map(|p| p.0), cx);
+        self.line_presentation = presentation;
+        cx.notify();
+    }
+
     #[doc(hidden)]
     pub fn cursor_layout(&self) -> Option<(Bounds<Pixels>, Pixels)> {
         let layout = self.last_layout.as_ref()?;
@@ -1134,6 +1168,8 @@ impl<M: InputModeKind> InputBaseState<M> {
             token_bounds: Default::default(),
             hovered_token: None,
             pending_token_hover_exits: Vec::new(),
+            paragraph_gap: 0,
+            line_presentation: None,
             token_layout_cache: None,
             pressed_token: None,
             selections: Selections::default(),

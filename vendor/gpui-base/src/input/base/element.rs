@@ -2735,9 +2735,16 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 version,
             )
         };
+        let line_count = lines.end;
         let mut spacers = provider
             .map(|provider| provider.spacers(lines, cx))
             .unwrap_or_default();
+        let gap = self.state.read(cx).paragraph_gap;
+        if gap > 0 {
+            spacers.extend(
+                (0..line_count.saturating_sub(1)).map(|row| crate::input::Spacer::below(row, gap)),
+            );
+        }
         if let Some(cache) = &self.state.read(cx).token_layout_cache {
             spacers.extend_from_slice(&cache.spacers);
         }
@@ -3257,10 +3264,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
     ) -> Vec<LineLayout> {
         use crate::input::display_map::{InlineFragment, InputLine};
         let spans = state.token_spans();
-        let cache = state
-            .token_layout_cache
-            .as_ref()
-            .expect("tokens measured before shaping");
+        let cache = state.token_layout_cache.as_ref();
+        let cursor = state.cursor();
         let mut run_offset = 0;
         last_layout
             .visible_buffer_lines
@@ -3279,23 +3284,57 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                         .clone()
                 };
                 let mut lines: SmallVec<[InputLine; 1]> = SmallVec::new();
+                let mut styled = runs_for_range(runs, run_offset, &(0..text.len()));
+                let mut objects = Vec::new();
+                let mut scale = 1.;
+                if let Some((_, present)) = &state.line_presentation {
+                    let caret = (line_start..=line_start + text.len())
+                        .contains(&cursor)
+                        .then(|| cursor - line_start);
+                    if caret.is_none() || !state.is_composing() {
+                        let (factor, hidden_ranges) = present(row, &text, caret, &mut styled);
+                        scale = factor;
+                        for hidden in hidden_ranges {
+                            if !hidden.is_empty() && text.get(hidden.clone()).is_some() {
+                                objects.push((hidden, px(0.)));
+                            }
+                        }
+                    }
+                }
+                if let Some(cache) = cache {
+                    let first = spans.partition_point(|s| s.range().end <= line_start);
+                    for span in spans[first..]
+                        .iter()
+                        .take_while(|s| s.range().start < line_start + text.len())
+                    {
+                        let local = span.range().start - line_start..span.range().end - line_start;
+                        objects.retain(|(r, _)| r.end <= local.start || r.start >= local.end);
+                        let width = if cache.below.contains_key(&span.range().start) {
+                            px(1.)
+                        } else {
+                            cache.widths.get(span.token()).copied().unwrap_or_default()
+                        };
+                        objects.push((local, width));
+                    }
+                }
+                objects.sort_by_key(|(range, _)| range.start);
                 for range in ranges {
                     let mut fragments = Vec::new();
                     let mut offset = range.start;
                     let mut x = px(0.);
-                    let first =
-                        spans.partition_point(|s| s.range().end <= line_start + range.start);
-                    for span in spans[first..]
+                    let end = (range.end..range.end, px(0.));
+                    for (local, width) in objects
                         .iter()
-                        .take_while(|s| s.range().start < line_start + range.end)
+                        .filter(|(r, _)| r.end > range.start && r.start < range.end)
+                        .chain(std::iter::once(&end))
                     {
-                        let local = span.range().start - line_start..span.range().end - line_start;
-                        if offset < local.start {
-                            let part = offset..local.start;
+                        let start = local.start.max(offset);
+                        if offset < start {
+                            let part = offset..start;
                             let shaped = window.text_system().shape_line(
                                 text[part.clone()].to_owned().into(),
-                                font_size,
-                                &runs_for_range(runs, run_offset, &part),
+                                font_size * scale,
+                                &runs_for_range(&styled, 0, &part),
                                 None,
                             );
                             let width = shaped.width;
@@ -3309,35 +3348,18 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                             });
                             x += width;
                         }
-                        let width = cache.widths.get(span.token()).copied().unwrap_or_default();
-                        fragments.push(InlineFragment {
-                            range: local.start - range.start..local.end - range.start,
-                            x,
-                            width,
-                            text: None,
-                            cells: None,
-                            caret_before: false,
-                        });
-                        x += width;
-                        offset = local.end;
-                    }
-                    if offset < range.end {
-                        let part = offset..range.end;
-                        let shaped = window.text_system().shape_line(
-                            text[part.clone()].to_owned().into(),
-                            font_size,
-                            &runs_for_range(runs, run_offset, &part),
-                            None,
-                        );
-                        let width = shaped.width;
-                        fragments.push(InlineFragment {
-                            range: part.start - range.start..part.end - range.start,
-                            x,
-                            width,
-                            text: Some(shaped),
-                            cells: None,
-                            caret_before: false,
-                        });
+                        offset = local.end.min(range.end).max(start);
+                        if start < offset {
+                            fragments.push(InlineFragment {
+                                range: start - range.start..offset - range.start,
+                                x,
+                                width: *width,
+                                text: None,
+                                cells: None,
+                                caret_before: false,
+                            });
+                            x += *width;
+                        }
                     }
                     lines.push(InputLine::inline(text[range].to_owned().into(), fragments));
                 }
@@ -3524,7 +3546,9 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
         window: &mut Window,
     ) -> Vec<LineLayout> {
         let is_single_line = state.is_single_line();
-        if state.tokens_visible() {
+        if state.tokens_visible()
+            || (state.line_presentation.is_some() && !state.masked && state.text.len() != 0)
+        {
             return Self::layout_token_lines(state, last_layout, font_size, runs, window);
         }
 

@@ -56,6 +56,13 @@ impl Desktop {
         if appearance.theme != self.list_options.appearance.theme {
             set_theme(appearance.theme, window, cx);
         }
+        if appearance.paragraph_gap != self.list_options.appearance.paragraph_gap
+            && let Some(d) = &self.draft
+        {
+            d.body.update(cx, |s, cx| {
+                s.set_paragraph_gap(appearance.paragraph_gap.min(2) as usize, cx)
+            });
+        }
         self.list_options = next;
         cx.notify();
     }
@@ -123,9 +130,57 @@ impl Desktop {
 
     pub(super) fn appearance(&self, cx: &Context<Self>) -> Div {
         let a = self.list_options.appearance;
-        let mut rows = v_flex().gap_3();
+        let owner = cx.weak_entity();
+        let label = family(a, cx)
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| tr("auto"));
+        let mut rows =
+            v_flex()
+                .gap_3()
+                .child(h_flex().justify_between().child(tr("font")).child(
+                    super::dropdown::dropdown(
+                        "font",
+                        Button::new("font").max_w(px(260.)).label(label),
+                        move |mut menu, _, cx| {
+                            menu = menu.scrollable(true);
+                            for (id, name) in
+                                std::iter::once((0, tr("auto"))).chain(families(cx).iter().cloned())
+                            {
+                                let weak = owner.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(name)
+                                        .checked(!a.mono && id == a.font_id)
+                                        .on_click(move |_, window, cx| {
+                                            let _ = weak.update(cx, |this, cx| {
+                                                this.save_appearance(
+                                                    Appearance {
+                                                        font_id: id,
+                                                        mono: false,
+                                                        ..this.list_options.appearance
+                                                    },
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        },
+                    ),
+                ));
         // The zero value keeps the defaults for preference files predating appearance settings.
         for (key, choices, current) in [
+            (
+                "font_weight",
+                &["regular", "weight_medium", "semibold", "bold"][..],
+                a.weight,
+            ),
+            (
+                "paragraph_gap",
+                &["none", "normal", "large"][..],
+                a.paragraph_gap,
+            ),
             ("themes", &["auto", "light", "dark"][..], a.theme),
             (
                 "font_size",
@@ -164,6 +219,8 @@ impl Desktop {
                                         let _ = w.update(cx, |this, cx| {
                                             let mut a = this.list_options.appearance;
                                             match key {
+                                                "font_weight" => a.weight = value,
+                                                "paragraph_gap" => a.paragraph_gap = value,
                                                 "themes" => a.theme = value,
                                                 "font_size" => a.font_size = value,
                                                 "line_height" => a.line_height = value,
@@ -216,6 +273,9 @@ impl Desktop {
         {
             rows = rows.child(h_flex().justify_between().child(tr(key)).child(shortcut));
         }
+        for (op, _, keys) in super::format::KEYS {
+            rows = rows.child(h_flex().justify_between().child(op.label()).child(*keys));
+        }
         rows
     }
     pub(super) fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -233,6 +293,19 @@ impl Desktop {
         }
         cx.notify();
     }
+    pub(super) fn note_tool(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unlocked
+            && !self.busy
+            && self.page == Page::Library
+            && self.draft.as_ref().is_some_and(|draft| {
+                let entry = &draft.note.entry;
+                !entry.trashed && (!entry.read_only || page != Page::Created)
+            })
+        {
+            self.go(page, window, cx);
+        }
+    }
+
     pub(super) fn command_palette(
         &self,
         state: &Entity<CommandState>,
@@ -241,6 +314,53 @@ impl Desktop {
     ) -> Div {
         let weak = cx.weak_entity();
         let cancel = weak.clone();
+        let mut commands = Self::commands()
+            .into_iter()
+            .map(|(key, _, action)| CommandItem::new().label(tr(key)).action(action))
+            .collect::<Vec<_>>();
+        commands.push(
+            CommandItem::new()
+                .label(tr("folders"))
+                .action(Box::new(ToggleFolders)),
+        );
+        commands.push(
+            CommandItem::new()
+                .label(tr("appearance"))
+                .action(Box::new(AppearanceSettings)),
+        );
+        if let Some(draft) = &self.draft
+            && !draft.note.entry.trashed
+        {
+            if !draft.note.entry.read_only {
+                commands.push(
+                    CommandItem::new()
+                        .label(tr("created"))
+                        .action(Box::new(NoteDate)),
+                );
+            }
+            commands.push(
+                CommandItem::new()
+                    .label(tr("tags"))
+                    .action(Box::new(NoteTags)),
+            );
+            commands.push(
+                CommandItem::new()
+                    .label(tr("attachments"))
+                    .action(Box::new(NoteFiles)),
+            );
+            commands.push(
+                CommandItem::new()
+                    .label(tr("note_password"))
+                    .action(Box::new(NotePassword)),
+            );
+        }
+        if self.can_format() {
+            commands.extend(
+                super::format::FORMATS
+                    .iter()
+                    .map(|op| CommandItem::new().label(op.label()).action(Box::new(*op))),
+            );
+        }
         div()
             .absolute()
             .inset_0()
@@ -264,9 +384,7 @@ impl Desktop {
                             .searchable(true)
                             .filterable(true)
                             .placeholder(tr("search"))
-                            .items(Self::commands().into_iter().map(|(key, _, action)| {
-                                CommandItem::new().label(tr(key)).action(action)
-                            }))
+                            .items(commands)
                             .on_cancel(move |window, cx| {
                                 let _ = cancel.update(cx, |this, cx| {
                                     this.palette_closing = true;
@@ -282,5 +400,63 @@ impl Desktop {
                             }),
                     ),
             )
+    }
+}
+
+// Keep the preference copyable and independent of the order of installed fonts.
+fn families(cx: &App) -> &'static [(u64, String)] {
+    static FAMILIES: std::sync::OnceLock<Vec<(u64, String)>> = std::sync::OnceLock::new();
+    FAMILIES.get_or_init(|| {
+        use sha2::{Digest, Sha256};
+        let mut names = cx.text_system().all_font_names();
+        names.retain(|n| !n.is_empty() && !n.starts_with('.'));
+        names.sort_unstable();
+        names.dedup();
+        names
+            .into_iter()
+            .map(|name| {
+                let hash = Sha256::digest(name.as_bytes());
+                (u64::from_le_bytes(hash[..8].try_into().unwrap()), name)
+            })
+            .collect()
+    })
+}
+pub(super) fn family(a: Appearance, cx: &App) -> Option<SharedString> {
+    if a.mono {
+        return Some(cx.theme().mono_font_family.clone());
+    }
+    if a.font_id == 0 {
+        return None;
+    }
+    families(cx)
+        .iter()
+        .find(|(id, _)| *id == a.font_id)
+        .map(|(_, name)| name.clone().into())
+}
+pub(super) fn weight(a: Appearance) -> FontWeight {
+    match a.weight {
+        1 => FontWeight::MEDIUM,
+        2 => FontWeight::SEMIBOLD,
+        3 => FontWeight::BOLD,
+        _ => FontWeight::NORMAL,
+    }
+}
+pub(super) fn font_rem(a: Appearance) -> f32 {
+    match a.font_size {
+        1 => 0.75,
+        2 => 0.875,
+        3 => 1.125,
+        4 => 1.25,
+        _ => 1.,
+    }
+}
+pub(super) fn leading(a: Appearance) -> f32 {
+    match a.line_height {
+        1 => 1.,
+        2 => 1.25,
+        3 => 1.375,
+        4 => 1.625,
+        5 => 2.,
+        _ => 1.5,
     }
 }

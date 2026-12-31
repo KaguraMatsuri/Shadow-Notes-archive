@@ -1,6 +1,7 @@
 //! Native GPUI window. Sensitive input models live only for the active page.
 mod appearance;
 mod dropdown;
+mod format;
 mod inline;
 mod library;
 mod media;
@@ -66,7 +67,13 @@ gpui_kit::actions!(
         Lock,
         Quit,
         Palette,
-        Shortcuts
+        Shortcuts,
+        ToggleFolders,
+        AppearanceSettings,
+        NoteDate,
+        NoteTags,
+        NoteFiles,
+        NotePassword
     ]
 );
 
@@ -103,6 +110,11 @@ fn init_ui(cx: &mut App) {
             "ctrl-q",
         ]
     };
+    cx.bind_keys(
+        format::KEYS
+            .iter()
+            .map(|(op, key, _)| KeyBinding::new(key, *op, None)),
+    );
     cx.bind_keys([
         KeyBinding::new("cmd-/", Shortcuts, None),
         KeyBinding::new("cmd-v", input::Paste, None),
@@ -240,6 +252,7 @@ struct Desktop {
     attachment_job: Option<Arc<shadow_notes::AttachmentTransfer>>,
     moving_storage: bool,
     sidebar_collapsed: bool,
+    format_enabled: bool,
     folder_hover: Option<(String, i8)>,
     system_prompt: Option<workflows::SystemPrompt>,
     system_enabled: bool,
@@ -382,6 +395,7 @@ impl Desktop {
             attachment_job: None,
             moving_storage: false,
             sidebar_collapsed: false,
+            format_enabled: false,
             folder_hover: None,
             system_prompt: None,
             system_enabled: false,
@@ -495,6 +509,22 @@ impl Desktop {
                     ],
                 },
                 Menu {
+                    name: tr("view").into(),
+                    disabled: !enabled,
+                    items: vec![
+                        MenuItem::action(tr("folders"), ToggleFolders),
+                        MenuItem::action(tr("appearance"), AppearanceSettings),
+                    ],
+                },
+                Menu {
+                    name: tr("format").into(),
+                    disabled: !self.can_format(),
+                    items: format::FORMATS
+                        .iter()
+                        .map(|op| MenuItem::action(op.label(), *op))
+                        .collect(),
+                },
+                Menu {
                     name: tr("edit").into(),
                     disabled: false,
                     items: vec![
@@ -567,7 +597,7 @@ impl Desktop {
         if self.page == Page::UpgradePassword && page != Page::Upgrading {
             self.recovery.prompt.take();
         }
-        if self.unlocked && matches!(page, Page::Settings | Page::Shortcuts) {
+        if self.unlocked && matches!(page, Page::Settings | Page::Shortcuts | Page::Appearance) {
             if self.draft.as_ref().is_some_and(|d| d.note.entry.protected)
                 && !self.close_editor(window, cx)
             {
@@ -950,6 +980,10 @@ impl Render for Desktop {
         if self.lock_pending || self.cold_pending {
             return v_flex().size_full().bg(cx.theme().background);
         }
+        if self.format_enabled != self.can_format() {
+            self.format_enabled = self.can_format();
+            self.refresh_menu(cx);
+        }
         let page = if self.unlocked {
             motion::PageMotion::sample(&self.page, window, cx)
         } else {
@@ -1015,6 +1049,43 @@ impl Render for Desktop {
                     || !this.focus.is_focused(window)
                     || !this.paste_preview(window, cx)
                 {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFolders, _, cx| {
+                if this.unlocked && this.page == Page::Library {
+                    this.sidebar_collapsed = !this.sidebar_collapsed;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &AppearanceSettings, window, cx| {
+                if this.unlocked && this.page == Page::Library {
+                    this.go(Page::Appearance, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NoteDate, window, cx| {
+                this.note_tool(Page::Created, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &NoteTags, window, cx| {
+                    this.note_tool(Page::Tags, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &NoteFiles, window, cx| {
+                this.note_tool(Page::Attachments, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &NotePassword, window, cx| {
+                this.note_tool(Page::NotePassword, window, cx)
+            }))
+            .on_action(cx.listener(|this, op: &format::Format, window, cx| {
+                if this.palette.is_some()
+                    || this
+                        .draft
+                        .as_ref()
+                        .is_some_and(|d| d.body.read(cx).has_selection_focus(window, cx))
+                {
+                    this.format_body(*op, window, cx);
+                } else {
                     cx.propagate();
                 }
             }))
@@ -1128,6 +1199,7 @@ impl Render for Desktop {
                             .bg(black().opacity(page.dim * 0.12)),
                     )
                 })
+                .when_some(self.format_bar(window, cx), |frame, bar| frame.child(bar))
                 .when_some(self.palette.as_ref(), |frame, state| {
                     frame.child(self.command_palette(state, palette_progress, cx))
                 })

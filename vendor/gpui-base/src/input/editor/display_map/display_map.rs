@@ -591,6 +591,11 @@ impl DisplayMap {
         next
     }
 
+    pub(crate) fn set_line_scale(&mut self, scale: Option<fn(&str) -> f32>, cx: &mut App) {
+        self.wrap_map.set_line_scale(scale, cx);
+        self.rebuild_fold_projection();
+    }
+
     /// Set the wrapping indent for continuation lines.
     pub fn set_wrapping_indent(&mut self, wrapping_indent: WrappingIndent, cx: &mut App) {
         self.wrap_map.set_wrapping_indent(wrapping_indent, cx);

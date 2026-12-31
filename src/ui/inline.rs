@@ -118,7 +118,7 @@ pub(super) fn attachment_menu(
                                 .get(&id)
                                 .and_then(Option::as_ref)
                                 .and_then(|p| p.original)
-                                .or_else(|| match &this.media.current {
+                                .or(match &this.media.current {
                                     Some(media::Preview::Image(pic)) => pic.original,
                                     _ => None,
                                 });
@@ -154,7 +154,21 @@ impl Desktop {
             .map(|f| f.id.clone())
             .collect::<std::collections::HashSet<_>>();
         let checklist = draft.note.entry.format == "checklist";
+        let body = draft.body.clone();
         Textarea::new(&draft.body)
+            .when(self.can_format(), |input| {
+                input.context_menu(move |menu, _, cx| {
+                    let menu = input::default_context_menu(
+                        menu,
+                        body.read(cx).context_menu_capabilities(),
+                    );
+                    let mut formats = gpui_component::native_menu::NativeMenu::new();
+                    for op in super::format::FORMATS {
+                        formats = formats.menu(op.label(), Box::new(*op));
+                    }
+                    menu.separator().submenu(tr("format"), formats)
+                })
+            })
             .on_paste(move |item, window, cx| {
                 let files = files(item);
                 if files.is_empty() {
@@ -558,7 +572,15 @@ impl Desktop {
     pub(super) fn markdown_preview(&self, draft: &Draft, cx: &Context<Self>) -> AnyElement {
         // A Markdown document cannot choose a local path or a network URL.
         let markdown = |start: usize, text: &str| {
+            let a = self.list_options.appearance;
             TextView::markdown(("preview", start), text.to_owned())
+                .style(
+                    gpui_component::text::TextViewStyle::default().paragraph_gap(rems(
+                        appearance::font_rem(a)
+                            * appearance::leading(a)
+                            * a.paragraph_gap.min(2) as f32,
+                    )),
+                )
                 .selectable(true)
                 .link(|_, _| None)
                 .image_source(|_| ImageSource::from("icons/image.svg"))

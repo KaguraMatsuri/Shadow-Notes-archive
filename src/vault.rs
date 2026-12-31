@@ -66,6 +66,9 @@ pub enum NoteOrder {
 pub struct Appearance {
     pub theme: u8,
     pub mono: bool,
+    pub font_id: u64,
+    pub weight: u8,
+    pub paragraph_gap: u8,
     pub font_size: u8,
     pub line_height: u8,
     pub width: u8,
