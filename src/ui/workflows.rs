@@ -62,7 +62,14 @@ pub(super) struct Transfer {
     pub preview: Option<Arc<import::Preview>>,
 }
 
+pub(super) struct SystemPrompt {
+    pub(super) id: gpui_component::dialog::DialogId,
+    enabled: bool,
+    pub(super) error: Option<String>,
+}
+
 pub(super) struct Fields {
+    pub system: Entity<InputState>,
     pub created: Option<Entity<gpui_component::date_picker::DatePickerState>>,
     pub name: Entity<InputState>,
     pub old: Entity<InputState>,
@@ -79,19 +86,22 @@ impl Fields {
         let mut field = |masked| cx.new(|cx| InputState::new(window, cx).masked(masked));
         let name = field(false);
         let old = field(true);
+        let system = field(true);
         let password = field(true);
         let confirm = field(true);
         let url = field(false);
         let username = field(false);
         let credential = field(true);
-        let _events: Vec<Subscription> = [&name, &password, &confirm, &credential]
+        let _events: Vec<Subscription> = [&name, &password, &confirm, &credential, &system]
             .into_iter()
             .map(|field| {
                 cx.subscribe_in(field, window, |this, field, event, window, cx| {
                     if !matches!(event, InputEvent::PressEnter { .. }) || this.busy {
                         return;
                     }
-                    if field == &this.fields.name && this.page == Page::Library {
+                    if field == &this.fields.system {
+                        this.submit_system_prompt(window, cx);
+                    } else if field == &this.fields.name && this.page == Page::Library {
                         this.add_task(window, cx);
                     } else if field == &this.fields.password && this.confirm_required() {
                         this.fields.confirm.update(cx, |f, cx| f.focus(window, cx));
@@ -113,6 +123,7 @@ impl Fields {
                 let fields = &this.fields;
                 privacy::input(
                     [
+                        &fields.system,
                         &fields.old,
                         &fields.password,
                         &fields.confirm,
@@ -122,7 +133,7 @@ impl Fields {
                     .any(|field| field.read(cx).focus_handle(cx).is_focused(window)),
                 );
             };
-            for field in [&old, &password, &confirm, &credential] {
+            for field in [&old, &password, &confirm, &credential, &system] {
                 let handle = field.read(cx).focus_handle(cx);
                 events.push(cx.on_focus(&handle, window, sync));
                 events.push(cx.on_blur(&handle, window, sync));
@@ -131,6 +142,7 @@ impl Fields {
         };
         Self {
             created: None,
+            system,
             name,
             old,
             password,
@@ -148,7 +160,13 @@ impl Fields {
 
     pub(super) fn clear_secrets(&self, window: &mut Window, cx: &mut Context<Desktop>) {
         // set_value also resets the input's undo manager and IME state.
-        for field in [&self.old, &self.password, &self.confirm, &self.credential] {
+        for field in [
+            &self.system,
+            &self.old,
+            &self.password,
+            &self.confirm,
+            &self.credential,
+        ] {
             field.update(cx, |input, cx| input.set_value("", window, cx));
         }
     }
@@ -292,6 +310,7 @@ impl Desktop {
         self.focus.focus(window, cx);
         #[cfg(all(not(test), unix))]
         if self.attachment_job.is_some()
+            || self.system_prompt.is_some()
             || matches!(self.page, Page::Upgrading | Page::UpgradePassword)
         {
             self.lock(window, cx);
@@ -309,13 +328,18 @@ impl Desktop {
     }
 
     pub(super) fn lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(all(not(test), unix))]
+        let enrolling = self.system_prompt.is_some() && self.busy;
+        self.close_system_prompt(window, cx);
         #[cfg(target_os = "macos")]
         self.recovery.clear_clipboard();
         if !self.unlocked && !self.cold_pending {
             return;
         }
         #[cfg(all(not(test), unix))]
-        if matches!(self.page, Page::Upgrading | Page::UpgradePassword) {
+        if enrolling || matches!(self.page, Page::Upgrading | Page::UpgradePassword) {
+            // The control channel revokes the session while the device prompt
+            // is pending. A late authentication must not publish an enrollment.
             self.recovery.prompt.take();
             self.busy = false;
             self.lock_pending = false;
@@ -380,6 +404,7 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_system_prompt(window, cx);
         self.media.clear(window);
         self.palette = None;
         self.unlocked = false;
@@ -928,27 +953,87 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy
+            || !self.unlocked
+            || self.system_prompt.is_some()
+            || window.has_active_dialog(cx)
+            || self.system_item(&self.page).is_none()
+            || enabled == self.system_enabled
+        {
+            return;
+        }
+        let id = self.system_dialog(enabled, window, cx);
+        self.system_prompt = Some(SystemPrompt {
+            id,
+            enabled,
+            error: None,
+        });
+        self.fields.system.update(cx, |f, cx| f.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn close_system_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.system_prompt.take() {
+            self.fields.system.update(cx, |f, cx| {
+                f.set_value("", window, cx);
+                f.set_masked(true, window, cx);
+            });
+            window.close_dialog_by_id(prompt.id, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn submit_system_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || !self.unlocked {
+            return;
+        }
         let Some(item) = self.system_item(&self.page) else {
             return;
         };
-        let field = if matches!(self.page, Page::UnlockFolder(_)) {
-            self.fields.password.clone()
-        } else {
-            self.fields.old.clone()
+        let Some(prompt) = &mut self.system_prompt else {
+            return;
         };
-        let password = Zeroizing::new(field.read(cx).text().to_string());
+        let password = Zeroizing::new(self.fields.system.read(cx).text().to_string());
         if password.is_empty() {
-            self.problem("password_required", cx);
+            prompt.error = Some(tr("password_required"));
+            self.fields.system.update(cx, |f, cx| f.focus(window, cx));
+            window.refresh();
             return;
         }
-        self.work(
+        let enabled = prompt.enabled;
+        prompt.error = None;
+        self.fields.system.update(cx, |f, cx| {
+            f.set_value("", window, cx);
+            f.set_masked(true, window, cx);
+        });
+        window.refresh();
+        self.run_job(
             window,
             cx,
             "system_failed",
-            move |v| v.set_system_unlock(&item, &password, enabled),
-            move |this, (), window, cx| {
-                this.system_enabled = enabled;
-                field.update(cx, |field, cx| field.set_value("", window, cx));
+            move |v| Ok(v.set_system_unlock(&item, &password, enabled)),
+            move |this, result, window, cx| {
+                let Some(prompt) = this.system_prompt.as_mut() else {
+                    return;
+                };
+                match result {
+                    Ok(()) => {
+                        this.system_enabled = enabled;
+                        this.close_system_prompt(window, cx);
+                    }
+                    Err(e) if e.to_string() == "system_cancelled" => {
+                        this.close_system_prompt(window, cx)
+                    }
+                    Err(e) => {
+                        prompt.error = Some(tr(match e.to_string().as_str() {
+                            "invalid_password" => "invalid_password",
+                            "password_required" => "password_required",
+                            _ => "system_failed",
+                        }));
+                        window.refresh();
+                        this.fields.system.update(cx, |f, cx| f.focus(window, cx));
+                    }
+                }
             },
         );
     }

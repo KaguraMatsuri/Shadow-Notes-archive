@@ -238,6 +238,7 @@ struct Desktop {
     attachment_job: Option<Arc<shadow_notes::AttachmentTransfer>>,
     moving_storage: bool,
     folder_hover: Option<(String, i8)>,
+    system_prompt: Option<workflows::SystemPrompt>,
     system_enabled: bool,
     system_pending: bool,
     folder_touch: bool,
@@ -378,6 +379,7 @@ impl Desktop {
             attachment_job: None,
             moving_storage: false,
             folder_hover: None,
+            system_prompt: None,
             system_enabled: false,
             system_pending: false,
             folder_touch: false,
@@ -585,6 +587,7 @@ impl Desktop {
         self.loading = None;
         self.failure = None;
         self.notice = None;
+        self.close_system_prompt(window, cx);
         self.fields = Fields::new(window, cx);
         self.history_pending = false;
         self.recovery.transition(&page);
@@ -808,6 +811,18 @@ impl Desktop {
         if self.page != Page::Library {
             self.fields.clear_secrets(window, cx);
         }
+        self.run_job(window, cx, failure, job, done);
+    }
+
+    // Callers clear the input fields owned by their operation before dispatch.
+    fn run_job<T: Send + 'static>(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        failure: &'static str,
+        job: impl FnOnce(Arc<Vault>) -> Result<T> + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         self.busy = true;
         self.failure = None;
         self.notice = None;
@@ -816,12 +831,16 @@ impl Desktop {
         #[cfg(all(not(test), unix))]
         let origin = vault.clone();
         let transfer = self.attachment_job.clone();
+        let prompt = self.system_prompt.as_ref().map(|p| p.id);
         let task = cx.background_executor().spawn(async move { job(vault) });
         cx.spawn_in(window, async move |weak, cx| {
             let outcome = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 #[cfg(all(not(test), unix))]
                 if this.worker_lost || !origin.same_worker(&this.vault) {
+                    return;
+                }
+                if prompt.is_some() && prompt != this.system_prompt.as_ref().map(|p| p.id) {
                     return;
                 }
                 if let Some(job) = transfer

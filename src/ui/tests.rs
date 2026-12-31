@@ -2575,6 +2575,7 @@ fn drag_folder_sidebar(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn folder_unlock_enrollment(cx: &mut TestAppContext) {
+    use gpui_kit::{EntityInputHandler, Focusable, component::WindowExt as _};
     let (_dir, handle, view) = motion_window(cx);
     let vault = cx.update(|cx| view.read(cx).vault.clone());
     vault
@@ -2599,16 +2600,99 @@ fn folder_unlock_enrollment(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(window.find("system-enable").visible());
         window.click("system-enable", cx);
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+        let v = view.read(cx);
+        assert!(v.fields.system.read(cx).text().len() == 0);
+        assert!(v.fields.system.read(cx).focus_handle(cx).is_focused(window));
+        window.click("system-save", cx);
+        assert_eq!(
+            view.read(cx).system_prompt.as_ref().unwrap().error,
+            Some(i18n::tr("password_required"))
+        );
+        window.input("wrong!", cx);
+        let field = view.read(cx).fields.system.clone();
+        field.update(cx, |f, cx| {
+            assert_eq!(
+                f.text_for_range(0..6, &mut None, window, cx),
+                Some("••••••".into())
+            )
+        });
+        window.press("enter", cx);
     })
     .unwrap();
     cx.run_until_parked();
-    cx.update(|cx| {
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
         let v = view.read(cx);
-        assert!(v.failure.is_some() && !v.system_enabled);
-        assert_ne!(v.failure, Some(i18n::tr("password_required")));
-    });
+        assert!(!v.busy && !v.system_enabled && v.failure.is_none());
+        assert_eq!(
+            v.system_prompt.as_ref().unwrap().error,
+            Some(i18n::tr("invalid_password"))
+        );
+        assert!(v.fields.system.read(cx).text().len() == 0);
+        assert_eq!(v.fields.password.read(cx).value().as_str(), "incorrect");
+        assert!(window.has_active_dialog(cx));
+        window.input("retry", cx);
+        window.press("escape", cx);
+        assert!(!window.has_active_dialog(cx));
+        let v = view.read(cx);
+        assert!(v.system_prompt.is_none());
+        assert_eq!(v.fields.system.read(cx).text().len(), 0);
+        assert_eq!(v.fields.password.read(cx).value().as_str(), "incorrect");
+        assert!(v.page == Page::UnlockFolder(id.clone()));
+    })
+    .unwrap();
     assert!(vault.folders().unwrap()[0].locked);
     assert!(!vault.system_enabled(&shadow_notes::SystemItem::Folder(id)));
+}
+
+#[gpui_kit::test]
+fn system_prompt_preserves_password_forms(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+    let (_dir, handle, view) = motion_window(cx);
+    for page in [
+        Page::NotePassword,
+        Page::AttachmentPassword(super::AttachmentRef {
+            id: "fixture".into(),
+            name: "file".into(),
+            protected: true,
+        }),
+    ] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            cx.set_reduce_motion(true);
+            view.update(cx, |v, cx| {
+                v.draft.as_mut().unwrap().note.entry.protected = true;
+                v.go(page.clone(), window, cx);
+                v.system_enabled = true;
+                v.fields
+                    .old
+                    .update(cx, |f, cx| f.set_value("existing", window, cx));
+                v.fields
+                    .password
+                    .update(cx, |f, cx| f.set_value("pending", window, cx));
+                v.fields
+                    .confirm
+                    .update(cx, |f, cx| f.set_value("confirm", window, cx));
+            });
+            window.render_frame(cx);
+            window.click("system-enable", cx);
+            window.render_frame(cx);
+            assert!(window.has_active_dialog(cx));
+            window.input("secret", cx);
+            window.click("system-cancel", cx);
+            window.render_frame(cx);
+            assert!(!window.has_active_dialog(cx));
+            let v = view.read(cx);
+            assert!(v.system_enabled && v.system_prompt.is_none() && v.page == page);
+            assert_eq!(v.fields.system.read(cx).text().len(), 0);
+            assert_eq!(v.fields.old.read(cx).value().as_str(), "existing");
+            assert_eq!(v.fields.password.read(cx).value().as_str(), "pending");
+            assert_eq!(v.fields.confirm.read(cx).value().as_str(), "confirm");
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
 }
 
 #[gpui_kit::test]

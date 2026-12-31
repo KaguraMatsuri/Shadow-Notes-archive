@@ -844,6 +844,69 @@ impl Desktop {
         list
     }
 
+    pub(super) fn system_dialog(
+        &self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_component::dialog::DialogId {
+        use gpui_component::WindowExt as _;
+        let weak = cx.weak_entity();
+        let field = self.fields.system.clone();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let Some(view) = weak.upgrade() else {
+                return dialog;
+            };
+            let this = view.read(cx);
+            if this.fields.system != field || this.system_prompt.is_none() {
+                return dialog;
+            }
+            let cancel = weak.clone();
+            let cancel_button = Button::new("system-cancel")
+                .label(tr("cancel"))
+                .disabled(this.busy)
+                .on_click(window.listener_for(&view, |this, _, window, cx| {
+                    if !this.busy {
+                        this.close_system_prompt(window, cx);
+                    }
+                }));
+            let save = Button::new("system-save")
+                .label(tr(if enabled { "system_enable" } else { "remove" }))
+                .primary()
+                .loading(this.busy)
+                .disabled(this.busy)
+                .on_click(window.listener_for(&view, |this, _, window, cx| {
+                    this.submit_system_prompt(window, cx)
+                }));
+            dialog
+                .centered()
+                .close_button(false)
+                .overlay_closable(false)
+                .title(tr(if enabled {
+                    "system_enable"
+                } else {
+                    "system_open"
+                }))
+                .child(this.field("current_password", &field, true, cx))
+                .when_some(
+                    this.system_prompt.as_ref().and_then(|p| p.error.clone()),
+                    |v, e| v.child(div().text_sm().text_color(cx.theme().danger).child(e)),
+                )
+                .footer(h_flex().gap_2().child(cancel_button).child(save))
+                // InputEvent::PressEnter submits asynchronously. Never let the
+                // dialog's default Enter action dismiss an unverified request.
+                .on_ok(|_, _, _| false)
+                .on_cancel(move |_, window, cx| {
+                    let _ = cancel.update(cx, |this, cx| {
+                        if !this.busy {
+                            this.close_system_prompt(window, cx);
+                        }
+                    });
+                    false
+                })
+        })
+    }
+
     fn system_option(&self, panel: Div, cx: &Context<Self>) -> Div {
         panel
             .child(

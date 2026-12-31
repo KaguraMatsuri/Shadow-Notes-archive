@@ -111,8 +111,23 @@ impl Vault {
             fs::remove_file(path)?;
             return Ok(());
         }
-        let wrapped = device::wrap(device, &access.name, &key)?;
-        store::atomic(&path, &crypto::seal(access.parent, &access.name, &wrapped)?)
+        let name = access.name;
+        let session = guard.room()?.cancelled.clone();
+        drop(guard);
+        // Enrollment can use only the public key. Require a successful private
+        // operation before publishing a grant, without holding the vault lock.
+        let wrapped = device::wrap(device, &name, &key)?;
+        drop(key);
+        drop(device::unwrap_key(device, &name, &wrapped)?);
+        let mut guard = self.state()?;
+        let room = guard.room()?;
+        ensure!(
+            Arc::ptr_eq(&session, &room.cancelled) && !session.load(Ordering::Acquire),
+            "conflict"
+        );
+        let access = item.access(room)?;
+        ensure!(access.name == name, "conflict");
+        store::atomic(&path, &crypto::seal(access.parent, &name, &wrapped)?)
     }
 
     // Authentication may outlive the window, the session or the original item.
@@ -182,7 +197,7 @@ mod tests {
             self.1.security()
         }
         fn enroll(&self) -> Result<(Vec<u8>, Key)> {
-            unreachable!()
+            self.1.enroll()
         }
         fn open(&self, handle: &[u8]) -> Result<Key> {
             self.0.lock()?;
@@ -295,6 +310,37 @@ mod tests {
             v.media_on(&id, &file.id, &device)?.read(0..7)?.as_slice(),
             b"payload"
         );
+        Ok(())
+    }
+
+    struct Cancel<'a>(&'a Fixture);
+    impl device::Device for Cancel<'_> {
+        fn security(&self) -> device::DeviceSecurity {
+            self.0.security()
+        }
+        fn enroll(&self) -> Result<(Vec<u8>, Key)> {
+            self.0.enroll()
+        }
+        fn open(&self, _: &[u8]) -> Result<Key> {
+            anyhow::bail!("system_cancelled")
+        }
+    }
+
+    #[test]
+    fn enrollment_cannot_publish_after_relock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let v = Vault::open(dir.path())?;
+        v.create("master", Tier::Low)?;
+        let id = v.save(&Note::default())?.entry.id;
+        v.protect(&id, None, None, Some("private"), Tier::Low)?;
+        let note = SystemItem::Note(id);
+        let device = Fixture(crypto::new_key());
+        let cancelled = v.configure_system(&note, "private", true, &Cancel(&device));
+        assert_eq!(cancelled.unwrap_err().to_string(), "system_cancelled");
+        assert!(!v.system_enabled(&note));
+        let result = v.configure_system(&note, "private", true, &Relock(&v, &device));
+        assert_eq!(result.unwrap_err().to_string(), "conflict");
+        assert!(!v.system_enabled(&note));
         Ok(())
     }
 
