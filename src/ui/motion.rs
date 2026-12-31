@@ -152,6 +152,7 @@ fn hover(
 
 #[derive(IntoElement)]
 pub(super) struct Highlight {
+    pub directory: bool,
     pub key: String,
     pub active: bool,
     pub color: Hsla,
@@ -173,8 +174,23 @@ impl RenderOnce for Highlight {
             .flex_shrink_0()
             .mx_2()
             .rounded_md()
+            // Preserve the full drag target, including the gap between fills.
+            .when(self.directory, |row| {
+                row.relative().child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(2.))
+                        .bottom(px(2.))
+                        .rounded_md()
+                        .bg(self.color.opacity(active.max(hovered * 0.5))),
+                )
+            })
+            .when(!self.directory, |row| {
+                row.bg(self.color.opacity(active.max(hovered)))
+            })
             .child(self.row)
-            .bg(self.color.opacity(active.max(hovered)))
             .on_hover(on_hover)
     }
 }

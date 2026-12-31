@@ -3627,3 +3627,53 @@ fn inline_image_layout_properties_and_removal(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn sidebar_collapse_keeps_list_and_breadcrumb_navigation(cx: &mut TestAppContext) {
+    use gpui_kit::{MouseButton::Left, test::TestEventExt};
+    let (_dir, handle, view) = motion_window(cx);
+    let vault = cx.update(|cx| view.read(cx).vault.clone());
+    vault
+        .change_folder(shadow_notes::TagChange::Create {
+            name: "Parent".into(),
+            parent: None,
+        })
+        .unwrap();
+    let parent = vault.folders().unwrap()[0].id.clone();
+    vault
+        .change_folder(shadow_notes::TagChange::Create {
+            name: "Child".into(),
+            parent: Some(parent),
+        })
+        .unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        view.update(cx, |v, cx| v.refresh(cx));
+        w.render_frame(cx);
+        let before = w.find(("folder-node", 0usize)).bounds();
+        w.click(("folder", 6usize), cx);
+        w.render_frame(cx);
+        w.click("new_note", cx);
+        w.render_frame(cx);
+        let id = view.read(cx).active_id().unwrap();
+        let left = w.find("new_note").bounds().origin.x;
+        w.click("collapse", cx);
+        w.render_frame(cx);
+        w.render_frame(cx);
+        assert!(w.try_find(("folder-node", 0usize)).is_none());
+        assert!(w.find("new_note").bounds().origin.x < left);
+        assert_eq!(view.read(cx).active_id(), Some(id));
+        let button = w.find("collapse").bounds();
+        let at = gpui_kit::point(button.right() + px(14.), button.center().y);
+        w.pointer_move(at, None, cx);
+        w.pointer_down(at, Left, cx);
+        w.pointer_up(at, Left, cx);
+        w.render_frame(cx);
+        assert!(matches!(view.read(cx).folder, super::library::Folder::All));
+        w.click("collapse", cx);
+        w.render_frame(cx);
+        w.render_frame(cx);
+        assert_eq!(before, w.find(("folder-node", 0usize)).bounds());
+        assert_eq!(w.find("new_note").bounds().origin.x, left);
+    })
+    .unwrap();
+}

@@ -60,25 +60,33 @@ impl Desktop {
         cx.notify();
     }
 
+    fn sidebar_width(&self) -> f32 {
+        match self.list_options.appearance.sidebar {
+            0 => 200.,
+            width => width as f32,
+        }
+    }
+
     pub(super) fn pane_widths(&self) -> (f32, f32) {
         let a = self.list_options.appearance;
         (
-            if a.sidebar == 0 {
-                200.
+            if self.sidebar_collapsed {
+                0.
             } else {
-                a.sidebar as f32
+                self.sidebar_width()
             },
             if a.list == 0 { 288. } else { a.list as f32 },
         )
     }
 
     pub(super) fn panes(&self, window: &mut Window, cx: &mut Context<Self>) -> ResizablePanelGroup {
-        let (side, list) = self.pane_widths();
+        let (_, list) = self.pane_widths();
         let weak = cx.weak_entity();
         h_resizable("library-panes")
             .child(
                 resizable_panel()
-                    .size(px(side))
+                    .visible(!self.sidebar_collapsed)
+                    .size(px(self.sidebar_width()))
                     .size_range(px(160.)..px(f32::MAX))
                     .fixed()
                     .child(self.sidebar(window, cx)),
@@ -97,7 +105,11 @@ impl Desktop {
                     let _ = weak.update(cx, |this, cx| {
                         this.save_appearance(
                             Appearance {
-                                sidebar,
+                                sidebar: if this.sidebar_collapsed {
+                                    this.list_options.appearance.sidebar
+                                } else {
+                                    sidebar
+                                },
                                 list,
                                 ..this.list_options.appearance
                             },

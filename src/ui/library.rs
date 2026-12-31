@@ -1729,6 +1729,7 @@ impl Desktop {
         count: Option<usize>,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let directory = matches!(folder, Folder::Directory(_));
         let active = self.folder == folder;
         let colors = cx.theme();
         let tint = appearance::function_color(&glyph, cx);
@@ -1789,6 +1790,7 @@ impl Desktop {
                 this.change_folder(folder.clone(), window, cx)
             }));
         motion::Highlight {
+            directory,
             key,
             active,
             color: hover,
@@ -2127,6 +2129,71 @@ impl Desktop {
             .into_any_element()
     }
 
+    fn breadcrumb_folders(&self) -> Vec<Folder> {
+        let mut path = vec![Folder::All];
+        if let Folder::Directory(id) = &self.folder {
+            let mut next = Some(id.as_str());
+            while let Some(id) = next {
+                let Some(node) = self.folders.iter().find(|f| f.id == id) else {
+                    break;
+                };
+                if path.len() > self.folders.len() {
+                    break;
+                }
+                path.push(Folder::Directory(node.id.clone()));
+                next = node.parent.as_deref();
+            }
+            path[1..].reverse();
+        } else if self.folder != Folder::All {
+            path.push(self.folder.clone());
+        }
+        path
+    }
+
+    fn breadcrumbs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_component::{
+            breadcrumb::{Breadcrumb, BreadcrumbItem},
+            sidebar::SidebarToggleButton,
+        };
+        let mut trail = Breadcrumb::new().flex_1().min_w_0().overflow_hidden();
+        for folder in self.breadcrumb_folders() {
+            let mut item = BreadcrumbItem::new(folder.title(&self.folders))
+                .min_w_0()
+                .truncate();
+            if self.draft.is_some() || folder != self.folder {
+                item = item.on_click(cx.listener(move |this, _, window, cx| {
+                    this.change_folder(folder.clone(), window, cx)
+                }));
+            }
+            trail = trail.child(item);
+        }
+        if let Some(draft) = &self.draft {
+            let title = draft.title.read(cx).text().to_string();
+            let label = if title.trim().is_empty() {
+                tr("untitled")
+            } else {
+                title
+            };
+            trail = trail.child(BreadcrumbItem::new(label).min_w_0().truncate());
+        }
+        h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .px_4()
+            .pt_2()
+            .gap_2()
+            .child(
+                SidebarToggleButton::new()
+                    .collapsed(self.sidebar_collapsed)
+                    .accessibility_label(tr("folders"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar_collapsed = !this.sidebar_collapsed;
+                        cx.notify();
+                    })),
+            )
+            .child(trail)
+    }
+
     pub(super) fn library(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let editor = match &self.draft {
             Some(draft) => self.editor(draft, window, cx),
@@ -2163,7 +2230,12 @@ impl Desktop {
                 self.panes(window, cx).child(
                     gpui_component::resizable::resizable_panel()
                         .size_range(px(300.)..px(f32::MAX))
-                        .child(h_flex().size_full().child(editor)),
+                        .child(
+                            v_flex()
+                                .size_full()
+                                .child(self.breadcrumbs(cx))
+                                .child(h_flex().flex_1().min_h_0().w_full().child(editor)),
+                        ),
                 ),
             )
             .when_some(self.failure.clone(), |view, message| {
@@ -3081,6 +3153,7 @@ impl Desktop {
                 menu
             });
         motion::Highlight {
+            directory: false,
             key,
             active,
             color: purple.opacity(0.12),
