@@ -3145,6 +3145,32 @@ fn incremental_snapshots_follow_silent_replacements_and_undo(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn body_wraps_at_margin_after_leading_spaces(cx: &mut TestAppContext) {
+    let (_dir, handle, view) = motion_window(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let body = view.read(cx).draft.as_ref().unwrap().body.clone();
+        window.click(("input", body.entity_id()), cx);
+        let text = format!("    {}\n    文", "自然段".repeat(42));
+        window.input(&text, cx);
+        window.render_frame(cx);
+        let state = body.read(cx);
+        assert_eq!(state.value().as_str(), text);
+        let pos = |i| state.range_to_bounds(&(i..i)).unwrap().origin;
+        let margin = pos(0);
+        assert!(pos(4).x > margin.x);
+        let continuation = text
+            .char_indices()
+            .take_while(|(_, c)| *c != '\n')
+            .map(|(i, _)| pos(i))
+            .find(|p| p.y > margin.y)
+            .unwrap();
+        assert_eq!(continuation.x, margin.x);
+        assert_eq!(pos(text.rfind('文').unwrap()).x, pos(4).x);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn caret_draws_between_positions_without_delaying_text(cx: &mut TestAppContext) {
     let (_dir, handle, view) = motion_window(cx);
     cx.update_window(handle.into(), |_, window, _| window.activate_window())
@@ -3158,6 +3184,25 @@ fn caret_draws_between_positions_without_delaying_text(cx: &mut TestAppContext) 
                 "focus" => window.click(("input", body.entity_id()), cx),
                 "type" => window.input("W", cx),
                 "left" | "right" | "backspace" => window.press(action, cx),
+                "down" | "repeat" => {
+                    window.dispatch_event(
+                        gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                            keystroke: gpui_kit::Keystroke::parse("backspace").unwrap(),
+                            is_held: action == "repeat",
+                            prefer_character_input: false,
+                        }),
+                        cx,
+                    );
+                }
+                "release" => {
+                    window.dispatch_event(
+                        gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent {
+                            keystroke: gpui_kit::Keystroke::parse("backspace").unwrap(),
+                        }),
+                        cx,
+                    );
+                }
+                "seed" => window.input("中文测试文字", cx),
                 "reduce" => {
                     cx.set_reduce_motion(true);
                     window.input("W", cx);
@@ -3218,6 +3263,43 @@ fn caret_draws_between_positions_without_delaying_text(cx: &mut TestAppContext) 
         let (_, _, settled) = sample(cx, "frame");
         assert!((settled - to).abs() <= 1.0);
     }
+    sample(cx, "seed");
+    cx.executor().advance_clock(Duration::from_millis(100));
+    sample(cx, "frame");
+    sample(cx, "down");
+    cx.executor().advance_clock(Duration::from_millis(70));
+    sample(cx, "frame");
+    for expected in ["中文测试", "中文测", "中文"] {
+        let (text, target, drawn) = sample(cx, "repeat");
+        assert_eq!(text.as_str(), expected);
+        assert!((target - drawn).abs() <= 1.0, "{target} != {drawn}");
+        cx.executor().advance_clock(Duration::from_millis(20));
+    }
+    sample(cx, "release");
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        let body = view.read(cx).draft.as_ref().unwrap().body.clone();
+        let mut note = shadow_notes::Note::default();
+        view.read(cx)
+            .draft
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .restore(&mut note, &|| false)
+            .unwrap();
+        assert_eq!(note.body, "中文");
+        window.press("cmd-z", cx);
+        assert_eq!(body.read(cx).value().as_str(), "中文测试文字");
+        window.press("cmd-shift-z", cx);
+        assert_eq!(body.read(cx).value().as_str(), "中文");
+    })
+    .unwrap();
+    let (text, target, drawn) = sample(cx, "backspace");
+    assert_eq!(text.as_str(), "中");
+    assert!(drawn > target + 1.);
+    sample(cx, "backspace");
     let (text, target, immediate) = sample(cx, "reduce");
     assert_eq!(text, "W");
     assert!((target - immediate).abs() <= 1.0);

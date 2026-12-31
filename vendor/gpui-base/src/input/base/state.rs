@@ -460,6 +460,8 @@ impl PrepaintCaretGeometry {
 // Opt-in presentation only. Never change selection, hit testing, scrolling
 // or the platform composition anchor to match the interpolated position.
 struct CaretMotion {
+    instant_repeat_delete: bool,
+    held_delete: Option<EditIntent>,
     policy: fn(u64) -> crate::Transition,
     transition: crate::TransitionState<Bounds<Pixels>>,
     action: Option<(usize, u64, u64)>,
@@ -1246,11 +1248,21 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Animate only the drawn caret after local typing and arrow movement.
     pub fn smooth_caret(mut self, policy: fn(u64) -> crate::Transition) -> Self {
         self.caret_motion = Some(Box::new(CaretMotion {
+            instant_repeat_delete: false,
+            held_delete: None,
             policy,
             transition: Default::default(),
             action: None,
             viewport: Cell::new(None),
         }));
+        self
+    }
+
+    /// After smooth_caret, opt into snapping repeated delete actions until key-up.
+    pub fn instant_repeat_delete(mut self) -> Self {
+        if let Some(motion) = &mut self.caret_motion {
+            motion.instant_repeat_delete = true;
+        }
         self
     }
 
@@ -2456,7 +2468,24 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager
             .record_selections(cursors, self.selections.iter().copied().collect());
         self.undo_manager.commit_transaction();
-        self.pause_blink_cursor(cx);
+        // The binding consumes key-down before ordinary key listeners run.
+        // A second action without a release is a repeat, even at slow repeat rates.
+        if let Some(motion) = self
+            .caret_motion
+            .as_mut()
+            .filter(|m| m.instant_repeat_delete)
+        {
+            if matches!(
+                collapsed_intent,
+                EditIntent::Backspace | EditIntent::DeleteForward
+            ) && motion.held_delete.replace(collapsed_intent) == Some(collapsed_intent)
+            {
+                motion.action = None;
+            }
+            // replace_text_in_range already restarted the blink timer.
+        } else {
+            self.pause_blink_cursor(cx);
+        }
     }
 
     /// Decide pairing against the pre-edit text, before an opening quote can
@@ -5021,6 +5050,9 @@ impl<M: InputModeKind> InputBaseState<M> {
 
     fn on_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.caret_step(0);
+        if let Some(motion) = &mut self.caret_motion {
+            motion.held_delete = None;
+        }
         self.cancel_mouse_gesture(cx);
         // An input that is no longer drawn is blurred while the window's
         // focus stays with it: an item scrolled out of a virtual list. It
@@ -6538,6 +6570,23 @@ impl<M: InputModeKind> InputBaseState<M> {
                     })
                     .on_a11y_action(unchanged, |_, _, _| {})
             })
+            .when(
+                self.caret_motion
+                    .as_ref()
+                    .is_some_and(|m| m.instant_repeat_delete),
+                |this| {
+                    let entity = entity.clone();
+                    this.on_key_up(move |event, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "backspace" | "delete") {
+                            entity.update(cx, |state, _| {
+                                if let Some(motion) = &mut state.caret_motion {
+                                    motion.held_delete = None;
+                                }
+                            });
+                        }
+                    })
+                },
+            )
             .when(self.is_editable(), |this| {
                 this.on_action(window.listener_for(&entity, InputBaseState::backspace))
                     .on_action(window.listener_for(&entity, InputBaseState::delete))

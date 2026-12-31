@@ -1043,8 +1043,10 @@ impl Desktop {
                 .protected_history(encoder.clone())
                 .clipboard_writer(writer)
                 .smooth_caret(motion::movement)
+                .instant_repeat_delete()
                 .placeholder(tr("body"))
                 .soft_wrap(true)
+                .wrapping_indent(input::WrappingIndent::None)
                 .default_value(
                     if note.attachments.is_empty() && note.entry.format != "checklist" {
                         std::mem::take(&mut note.body)
