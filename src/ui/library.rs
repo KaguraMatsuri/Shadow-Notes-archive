@@ -1813,15 +1813,7 @@ impl Desktop {
                         .h(px(64.))
                         .px_4()
                         .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_lg()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.folder.title(&self.folders)),
-                        )
+                        .child(self.breadcrumbs(cx))
                         .when(self.folder == Folder::Trash, |header| {
                             let count = self.entries.iter().filter(|e| e.trashed).count();
                             header.child(
@@ -2150,7 +2142,7 @@ impl Desktop {
         path
     }
 
-    fn breadcrumbs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn breadcrumbs(&self, cx: &Context<Self>) -> impl IntoElement {
         use gpui_component::{
             breadcrumb::{Breadcrumb, BreadcrumbItem},
             sidebar::SidebarToggleButton,
@@ -2160,6 +2152,12 @@ impl Desktop {
             let mut item = BreadcrumbItem::new(folder.title(&self.folders))
                 .min_w_0()
                 .truncate();
+            if folder == self.folder {
+                item = item
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().foreground);
+            }
             if self.draft.is_some() || folder != self.folder {
                 item = item.on_click(cx.listener(move |this, _, window, cx| {
                     this.change_folder(folder.clone(), window, cx)
@@ -2177,10 +2175,8 @@ impl Desktop {
             trail = trail.child(BreadcrumbItem::new(label).min_w_0().truncate());
         }
         h_flex()
-            .w_full()
-            .flex_shrink_0()
-            .px_4()
-            .pt_2()
+            .flex_1()
+            .min_w_0()
             .gap_2()
             .child(
                 SidebarToggleButton::new()
@@ -2230,12 +2226,7 @@ impl Desktop {
                 self.panes(window, cx).child(
                     gpui_component::resizable::resizable_panel()
                         .size_range(px(300.)..px(f32::MAX))
-                        .child(
-                            v_flex()
-                                .size_full()
-                                .child(self.breadcrumbs(cx))
-                                .child(h_flex().flex_1().min_h_0().w_full().child(editor)),
-                        ),
+                        .child(h_flex().size_full().child(editor)),
                 ),
             )
             .when_some(self.failure.clone(), |view, message| {

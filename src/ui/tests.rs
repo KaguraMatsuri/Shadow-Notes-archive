@@ -3655,7 +3655,11 @@ fn sidebar_collapse_keeps_list_and_breadcrumb_navigation(cx: &mut TestAppContext
         w.click("new_note", cx);
         w.render_frame(cx);
         let id = view.read(cx).active_id().unwrap();
-        let left = w.find("new_note").bounds().origin.x;
+        let new_note = w.find("new_note").bounds();
+        let toggle = w.find("collapse").bounds();
+        assert!(toggle.right() < new_note.origin.x);
+        assert_eq!(toggle.center().y, new_note.center().y);
+        let left = new_note.origin.x;
         w.click("collapse", cx);
         w.render_frame(cx);
         w.render_frame(cx);
