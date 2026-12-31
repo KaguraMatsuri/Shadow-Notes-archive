@@ -802,7 +802,12 @@ impl Desktop {
             }
             Page::Media(file) => self.preview_file(file, window, cx),
             Page::Export(file) => self.pick(Picker::Export(file, None), window, cx),
-            Page::RemoveAttachment(file) => {
+            Page::RemoveAttachment(file) | Page::RemoveInline(file) => {
+                let target = if matches!(self.page, Page::RemoveInline(_)) {
+                    Page::Library
+                } else {
+                    Page::Attachments
+                };
                 let Some(id) = self.active_id() else {
                     return;
                 };
@@ -811,7 +816,7 @@ impl Desktop {
                     cx,
                     "error_attachment",
                     move |v| v.remove_attachment(&id, &file.id),
-                    |this, _, window, cx| this.reload_note(Page::Attachments, window, cx),
+                    move |this, _, window, cx| this.reload_note(target, window, cx),
                 );
             }
             Page::EmptyTrash => {

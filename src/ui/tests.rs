@@ -3495,3 +3495,135 @@ fn note_copy_is_local_and_lock_only_clears_our_copy(cx: &mut TestAppContext) {
         assert_eq!(clipboard::text().as_deref(), replace.then_some("later"));
     }
 }
+
+#[gpui_kit::test]
+fn inline_image_layout_properties_and_removal(cx: &mut TestAppContext) {
+    use base64::Engine;
+    let (_dir, handle, view) = motion_window(cx);
+    let bytes = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAABAAAAAEAAQAAAAAFXjmJAAAANklEQVR42u3BAQEAAACCIP+vbkhAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADvBoEAAAFyQsiUAAAAAElFTkSuQmCC").unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        let body = view.read(cx).draft.as_ref().unwrap().body.clone();
+        w.click(("input", body.entity_id()), cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(
+            &gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, bytes),
+        ));
+        w.dispatch_action(Box::new(super::input::Paste), cx);
+    })
+    .unwrap();
+    for _ in 0..3 {
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, w, cx| w.render_frame(cx))
+            .unwrap();
+    }
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.press("enter", cx);
+        w.input("after", cx);
+        w.render_frame(cx);
+        let b = w.find(("inline", 0usize)).bounds();
+        assert!(
+            b.size.width > px(100.) && b.size.width <= px(1024.),
+            "{b:?}"
+        );
+        assert!((b.size.height * 4. - b.size.width).abs() < px(4.), "{b:?}");
+        let body = view.read(cx).draft.as_ref().unwrap().body.read(cx);
+        let i = body.value().len();
+        let end = body.range_to_bounds(&(i..i)).unwrap();
+        assert!(end.origin.y >= b.bottom(), "{end:?} {b:?}");
+        w.click("markdown", cx);
+        w.render_frame(cx);
+        assert!(w.find(("inline", 0usize)).bounds().size.width > px(100.));
+        w.click("preview", cx);
+        w.render_frame(cx);
+        let preview = w.find(("inline", 0usize)).bounds();
+        assert!(
+            preview.size.width > px(100.)
+                && (preview.size.height * 4. - preview.size.width).abs() < px(4.),
+            "{preview:?}"
+        );
+        w.click("edit", cx);
+        w.render_frame(cx);
+        w.right_click(("inline", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.find("popup-menu").visible());
+        w.press("down", cx);
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert!(matches!(
+            view.read(cx).page,
+            Page::AttachmentProperties(_, Some((1024, 256)))
+        ));
+        w.press("escape", cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        // Opening properties before the first thumbnail finishes must still
+        // recover the original dimensions from the smaller properties preview.
+        view.update(cx, |v, cx| {
+            let file = super::AttachmentRef::from(&v.draft.as_ref().unwrap().note.attachments[0]);
+            v.go(Page::AttachmentProperties(file, None), w, cx);
+        });
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let pic = view
+            .read(cx)
+            .media
+            .thumbnails
+            .values()
+            .next()
+            .unwrap()
+            .as_ref()
+            .unwrap();
+        assert_eq!(pic.original, Some((1024, 256)));
+        assert!(pic.image.size(0).width.0 <= 96);
+        w.press("escape", cx);
+        w.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        view.update(cx, |v, cx| {
+            let marker = shadow_notes::reference(&v.draft.as_ref().unwrap().note.attachments[0].id);
+            v.change_tasks(format!("{marker}after{marker}\nend"), w, cx);
+        });
+        w.render_frame(cx);
+        let state = view.read(cx).draft.as_ref().unwrap().body.read(cx);
+        let second = state.tokens()[1].range().start;
+        let first = w.find(("inline", 0usize)).bounds();
+        let next = w.find(("inline", second)).bounds();
+        assert!(next.origin.y >= first.bottom(), "{first:?} {next:?}");
+        w.right_click(("inline", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.press("up", cx);
+        w.press("enter", cx);
+        w.render_frame(cx);
+        assert!(matches!(view.read(cx).page, Page::RemoveInline(_)));
+        w.click("remove_attachment", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        let v = view.read(cx);
+        let draft = v.draft.as_ref().unwrap();
+        let saved = v.vault.read(&draft.note.entry.id, None).unwrap();
+        assert!(saved.attachments.is_empty());
+        assert_eq!(saved.body.trim(), "after\nend");
+    })
+    .unwrap();
+}

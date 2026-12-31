@@ -177,6 +177,10 @@ pub(super) struct TokenLayoutCache {
     pub(super) unwrapped_width: Pixels,
     pub(super) metrics: Rc<[(Range<usize>, Pixels)]>,
     pub(super) widths: HashMap<InlineToken, Pixels>,
+    // Tall objects share the display map's non-editable rows. Keys are source offsets.
+    pub(super) heights: HashMap<InlineToken, Pixels>,
+    pub(super) below: HashMap<usize, Pixels>,
+    pub(super) spacers: Vec<crate::input::Spacer>,
 }
 
 impl<M: InputModeKind> InputBaseState<M> {

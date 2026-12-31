@@ -1,4 +1,5 @@
 use super::*;
+use gpui_component::menu::ContextMenuExt;
 use workflows::Picker;
 
 pub(super) fn tool(key: &'static str, icon: Glyph, cx: &App) -> Button {
@@ -175,7 +176,8 @@ impl Desktop {
             Page::Export(_) => "export_attachment",
             Page::Media(_) => "preview",
             Page::AttachmentPassword(_) => "attachment_password",
-            Page::RemoveAttachment(_) => "remove_attachment",
+            Page::RemoveAttachment(_) | Page::RemoveInline(_) => "remove_attachment",
+            Page::AttachmentProperties(..) => "properties",
             Page::Purge => "delete_forever",
             Page::EmptyTrash => return Self::empty_trash_label(),
             Page::UnlockTrash(_) => "unlock_note",
@@ -402,11 +404,23 @@ impl Desktop {
                 .child(self.new_password("attachment_password", cx))
                 .child(self.confirm("add_attachment", cx)),
             Page::Media(file) => {
-                let mut view = v_flex()
-                    .gap_3()
-                    .child(div().truncate().child(file.name.clone()));
+                let mut view = v_flex().gap_3();
                 if let Some(media) = self.media.current.as_ref() {
-                    view = view.child(media.element());
+                    if let Some(draft) = &self.draft {
+                        view = view.child(
+                            div()
+                                .id("attachment-preview")
+                                .child(media.element())
+                                .context_menu(inline::attachment_menu(
+                                    cx.weak_entity(),
+                                    draft.note.entry.id.clone(),
+                                    file.id.clone(),
+                                    !draft.note.entry.read_only
+                                        && !draft.note.entry.trashed
+                                        && !self.busy,
+                                )),
+                        );
+                    }
                 } else if file.protected {
                     view = view
                         .when(self.system_enabled, |v| v.child(self.system_button(cx)))
@@ -424,9 +438,45 @@ impl Desktop {
                 })
                 .when(self.system_enabled, |v| v.child(self.system_button(cx)))
                 .child(self.confirm("export", cx)),
-            Page::RemoveAttachment(file) => v_flex()
+            Page::AttachmentProperties(file, pixels) => {
+                let mut panel = v_flex().gap_3();
+                let property = |key: &str, value: String| {
+                    v_flex()
+                        .gap_1()
+                        .child(hint(tr(key), cx))
+                        .child(div().w_full().child(value))
+                };
+                if let Some(item) = self
+                    .draft
+                    .as_ref()
+                    .and_then(|d| d.note.attachments.iter().find(|f| f.id == file.id))
+                {
+                    panel = panel
+                        .child(property("file_name", file.name.clone()))
+                        .child(property("file_type", media::mime(&file.name)))
+                        .child(property("file_size", format!("{} B", item.size)));
+                    if let Some((w, h)) = pixels.or_else(|| {
+                        self.media
+                            .thumbnails
+                            .get(&file.id)
+                            .and_then(Option::as_ref)
+                            .and_then(|p| p.original)
+                    }) {
+                        panel = panel.child(property("resolution", format!("{w} × {h}")));
+                    }
+                    panel = panel.child(property(
+                        "encryption_status",
+                        tr(if file.protected {
+                            "attachment_password"
+                        } else {
+                            "app_password"
+                        }),
+                    ));
+                }
+                panel
+            }
+            Page::RemoveAttachment(_) | Page::RemoveInline(_) => v_flex()
                 .gap_3()
-                .child(div().truncate().child(file.name.clone()))
                 .child(self.confirm("remove_attachment", cx).danger()),
             Page::EmptyTrash => v_flex()
                 .gap_3()
@@ -1060,9 +1110,12 @@ impl Desktop {
                     .id(("file", index))
                     .gap_2()
                     .py_1()
-                    .child(Icon::new(Glyph::Paperclip).small())
-                    .child(div().flex_1().min_w_0().truncate().child(file.name.clone()))
-                    .child(hint(format!("{} B", file.size), cx))
+                    .child(media::icon(
+                        file.protected,
+                        self.media.thumbnails.get(&file.id).and_then(Option::as_ref),
+                        px(48.),
+                    ))
+                    .child(div().flex_1())
                     .when(
                         !draft.note.entry.trashed && !draft.note.entry.read_only,
                         |row| {
@@ -1110,7 +1163,13 @@ impl Desktop {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.go(Page::RemoveAttachment(remove.clone()), window, cx)
                             })),
-                    ),
+                    )
+                    .context_menu(inline::attachment_menu(
+                        cx.weak_entity(),
+                        draft.note.entry.id.clone(),
+                        file.id.clone(),
+                        !blocked,
+                    )),
             );
         }
         list

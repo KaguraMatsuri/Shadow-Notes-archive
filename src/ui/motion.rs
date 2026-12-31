@@ -66,6 +66,7 @@ impl PageMotion {
                 | Page::DeleteTag(_)
                 | Page::DeleteFolder(_)
                 | Page::RemoveAttachment(_)
+                | Page::RemoveInline(_)
         );
         let depth = match page {
             Page::Library => 0.,

@@ -1,5 +1,8 @@
 use super::*;
-use gpui_component::input::{InlineToken, InputContent};
+use gpui_component::{
+    input::{InlineToken, InputContent},
+    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+};
 use shadow_notes::{PasteAt, PasteFile, references};
 use std::ops::Range;
 use zeroize::Zeroize;
@@ -7,8 +10,8 @@ use zeroize::Zeroize;
 pub(super) fn content(text: &str, files: &[Attachment]) -> InputContent {
     let mut content = InputContent::new(text.to_owned());
     for (range, id) in references(text) {
-        if let Some(file) = files.iter().find(|file| file.id == id) {
-            let label = file.name.replace(char::is_control, " ");
+        if files.iter().any(|file| file.id == id) {
+            let label = tr("open_attachment");
             let token =
                 InlineToken::new(id.to_owned(), text[range.clone()].to_owned()).with_label(label);
             if let Ok(next) = content.clone().with_token(range, token) {
@@ -67,6 +70,74 @@ fn move_range(text: &str, range: Range<usize>, to: usize) -> Option<String> {
     Some(output)
 }
 
+// Resolve the ID again when the menu action runs. A menu can outlive its note.
+pub(super) fn attachment_menu(
+    view: WeakEntity<Desktop>,
+    note: String,
+    id: String,
+    editable: bool,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu {
+    move |menu, _, _| {
+        let action = |remove: bool| {
+            let weak = view.clone();
+            let note = note.clone();
+            let id = id.clone();
+            PopupMenuItem::new(tr(if remove { "delete" } else { "properties" })).on_click(
+                move |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if !this.unlocked
+                            || this.busy
+                            || !matches!(
+                                this.page,
+                                Page::Library | Page::Attachments | Page::Media(_)
+                            )
+                        {
+                            return;
+                        }
+                        let Some(draft) = this.draft.as_ref().filter(|d| d.note.entry.id == note)
+                        else {
+                            return;
+                        };
+                        let Some(file) = draft.note.attachments.iter().find(|f| f.id == id) else {
+                            return;
+                        };
+                        let file = AttachmentRef::from(file);
+                        let page = if remove {
+                            if draft.note.entry.read_only || draft.note.entry.trashed {
+                                return;
+                            }
+                            if this.page != Page::Attachments {
+                                Page::RemoveInline(file)
+                            } else {
+                                Page::RemoveAttachment(file)
+                            }
+                        } else {
+                            let pixels = this
+                                .media
+                                .thumbnails
+                                .get(&id)
+                                .and_then(Option::as_ref)
+                                .and_then(|p| p.original)
+                                .or_else(|| match &this.media.current {
+                                    Some(media::Preview::Image(pic)) => pic.original,
+                                    _ => None,
+                                });
+                            Page::AttachmentProperties(file, pixels)
+                        };
+                        this.go(page, window, cx);
+                    });
+                },
+            )
+        };
+        let menu = menu.item(action(false));
+        if editable {
+            menu.item(action(true).danger())
+        } else {
+            menu
+        }
+    }
+}
+
 impl Desktop {
     pub(super) fn body_input(&self, draft: &Draft, cx: &Context<Self>) -> Textarea {
         let weak = cx.weak_entity();
@@ -74,6 +145,15 @@ impl Desktop {
         let note = draft.note.entry.id.clone();
         let editable = !self.busy && !draft.note.entry.trashed && !draft.note.entry.read_only;
         let thumbnails = self.media.thumbnails.clone();
+        let menu = weak.clone();
+        let protected = draft
+            .note
+            .attachments
+            .iter()
+            .filter(|f| f.protected)
+            .map(|f| f.id.clone())
+            .collect::<std::collections::HashSet<_>>();
+        let checklist = draft.note.entry.format == "checklist";
         Textarea::new(&draft.body)
             .on_paste(move |item, window, cx| {
                 let files = files(item);
@@ -90,24 +170,37 @@ impl Desktop {
                     range: token.range(),
                     label: label.to_string(),
                 };
-                h_flex()
+                let id = token.token().id().to_string();
+                let locked = protected.contains(&id);
+                let picture = thumbnails.get(&id).and_then(Option::as_ref);
+                let row = h_flex()
                     .id(("inline", token.range().start))
                     .test_support()
-                    .h(token.line_height())
-                    .max_w(token.available_width())
-                    .gap_1()
-                    .px_1()
-                    .rounded_sm()
-                    .bg(cx.theme().secondary)
-                    .child(media::icon(
-                        token.token().id(),
-                        &thumbnails,
-                        token.line_height(),
-                    ))
-                    .child(div().truncate().child(label))
-                    .when(editable, |row| {
-                        row.on_drag(drag, |item, _, _, cx| cx.new(|_| item.clone()))
-                    })
+                    .cursor_pointer()
+                    .max_w(token.available_width());
+                let row = if let Some(pic) = picture.filter(|_| !locked && !checklist) {
+                    let display = pic.display_size(token.available_width());
+                    row.w(display.width).h(display.height).child(
+                        img(pic.image.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                } else {
+                    row.h(token.line_height())
+                        .px_1()
+                        .rounded_sm()
+                        .bg(cx.theme().secondary)
+                        .child(media::icon(locked, picture, token.line_height()))
+                };
+                row.when(editable, |row| {
+                    row.on_drag(drag, |item, _, _, cx| cx.new(|_| item.clone()))
+                })
+                .context_menu(attachment_menu(
+                    menu.clone(),
+                    note.clone(),
+                    id,
+                    editable,
+                ))
             })
             .on_token_click(move |event, window, cx| {
                 let _ = click.update(cx, |this, cx| {
@@ -381,42 +474,59 @@ impl Desktop {
         let drag = Drag {
             note: draft.note.entry.id.clone(),
             range: range.clone(),
-            label: file.name.clone(),
+            label: tr("open_attachment"),
         };
-        h_flex()
+        let picture = self.media.thumbnails.get(&id).and_then(Option::as_ref);
+        let menu = attachment_menu(
+            cx.weak_entity(),
+            draft.note.entry.id.clone(),
+            id.clone(),
+            !draft.note.entry.read_only && !draft.note.entry.trashed && !self.busy,
+        );
+        let row = h_flex()
             .id(("inline", range.start))
             .test_support()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .bg(cx.theme().secondary)
             .cursor_pointer()
-            .child(if file.protected {
-                Icon::new(Glyph::Lock).small().into_any_element()
-            } else {
-                media::icon(&file.id, &self.media.thumbnails, px(48.))
-            })
-            .child(div().truncate().child(file.name.clone()))
-            .when(
-                !draft.note.entry.read_only && !draft.note.entry.trashed && !self.busy,
-                |row| {
-                    row.on_drag(drag, |item, _, _, cx| cx.new(|_| item.clone()))
-                        .on_drop(cx.listener(move |this, item: &Drag, window, cx| {
-                            let pos = if item.range.start < range.start {
-                                range.end
-                            } else {
-                                range.start
-                            };
-                            this.move_inline(item, pos, window, cx);
-                        }))
-                },
-            )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.open_inline(&id, window, cx);
-            }))
-            .into_any_element()
+            .flex_shrink_0();
+        let row = if let Some(pic) =
+            picture.filter(|_| !file.protected && draft.note.entry.format != "checklist")
+        {
+            let (width, height) = pic.pixels();
+            row.w(px(width as f32))
+                .max_w(relative(1.))
+                .aspect_ratio(width as f32 / height.max(1) as f32)
+                .child(
+                    img(pic.image.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+        } else {
+            row.px_2()
+                .py_1()
+                .rounded_md()
+                .bg(cx.theme().secondary)
+                .child(media::icon(file.protected, picture, px(48.)))
+        };
+        row.when(
+            !draft.note.entry.read_only && !draft.note.entry.trashed && !self.busy,
+            |row| {
+                row.on_drag(drag, |item, _, _, cx| cx.new(|_| item.clone()))
+                    .on_drop(cx.listener(move |this, item: &Drag, window, cx| {
+                        let pos = if item.range.start < range.start {
+                            range.end
+                        } else {
+                            range.start
+                        };
+                        this.move_inline(item, pos, window, cx);
+                    }))
+            },
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.open_inline(&id, window, cx);
+        }))
+        .context_menu(menu)
+        .into_any_element()
     }
 
     pub(super) fn inline_row(

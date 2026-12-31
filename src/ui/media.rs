@@ -6,7 +6,7 @@ use std::collections::HashMap;
 #[derive(Default)]
 pub(super) struct Previews {
     pub current: Option<Preview>,
-    pub thumbnails: HashMap<String, Option<Arc<RenderImage>>>,
+    pub thumbnails: HashMap<String, Option<Picture>>,
     loading: Option<Task<()>>,
 }
 
@@ -14,16 +14,16 @@ impl Previews {
     pub fn clear(&mut self, window: &mut Window) {
         self.loading = None;
         if let Some(Preview::Image(image)) = self.current.take() {
-            let _ = window.drop_image(image);
+            let _ = window.drop_image(image.image);
         }
         for image in self.thumbnails.drain().filter_map(|(_, data)| data) {
-            let _ = window.drop_image(image);
+            let _ = window.drop_image(image.image);
         }
     }
 }
 
 pub(super) enum Preview {
-    Image(Arc<RenderImage>),
+    Image(Picture),
     #[cfg(target_os = "macos")]
     Video(video::Player),
 }
@@ -33,7 +33,11 @@ impl Preview {
         let view = div().w_full().h(px(400.)).overflow_hidden();
         match self {
             Self::Image(image) => view
-                .child(img(image.clone()).size_full())
+                .child(
+                    img(image.image.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                )
                 .into_any_element(),
             #[cfg(target_os = "macos")]
             Self::Video(player) => view.child(player.view.clone()).into_any_element(),
@@ -41,7 +45,7 @@ impl Preview {
     }
 }
 
-fn mime(name: &str) -> String {
+pub(super) fn mime(name: &str) -> String {
     mime_guess::from_path(name)
         .first_or_octet_stream()
         .to_string()
@@ -56,39 +60,79 @@ pub(super) fn can_preview(name: &str) -> bool {
     image(name) || (cfg!(target_os = "macos") && mime(name).starts_with("video/"))
 }
 
-pub(super) fn icon(
-    id: &str,
-    thumbnails: &HashMap<String, Option<Arc<RenderImage>>>,
-    size: Pixels,
-) -> AnyElement {
-    match thumbnails.get(id) {
-        Some(Some(image)) => img(image.clone()).size(size).into_any_element(),
-        _ => Icon::new(Glyph::Paperclip).small().into_any_element(),
+#[derive(Clone)]
+pub(super) struct Picture {
+    pub image: Arc<RenderImage>,
+    pub original: Option<(u32, u32)>,
+    limit: u32,
+}
+
+impl Picture {
+    pub fn pixels(&self) -> (u32, u32) {
+        self.original.unwrap_or_else(|| {
+            let size = self.image.size(0);
+            (size.width.0 as u32, size.height.0 as u32)
+        })
+    }
+
+    pub fn display_size(&self, available: Pixels) -> Size<Pixels> {
+        let (width, height) = self.pixels();
+        let w = px(width as f32).min(available).max(px(1.));
+        size(w, (w * (height as f32 / width.max(1) as f32)).max(px(1.)))
     }
 }
 
-fn render_image(file: Media, size: u64, limit: u32, svg: SvgRenderer) -> Result<Arc<RenderImage>> {
+pub(super) fn icon(protected: bool, picture: Option<&Picture>, edge: Pixels) -> AnyElement {
+    if protected {
+        return Icon::new(Glyph::Lock).small().into_any_element();
+    }
+    match picture {
+        Some(pic) => img(pic.image.clone())
+            .size(edge)
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+        None => Icon::new(Glyph::Paperclip).small().into_any_element(),
+    }
+}
+
+fn render_image(file: Media, size: u64, limit: u32, svg: SvgRenderer) -> Result<Picture> {
     ensure!(size <= 128 * 1024 * 1024, "too_large");
     let bytes = file.read(0..size)?;
     #[cfg(target_os = "macos")]
-    let png = thumbnail(&bytes, limit)?;
+    let (png, original) = thumbnail(&bytes, limit)?;
     #[cfg(not(target_os = "macos"))]
-    let png = bytes.to_vec();
+    let (png, original) = (bytes.to_vec(), None);
     drop(bytes);
     drop(file);
     let mut image = Image::from_bytes(ImageFormat::Png, png);
     let result = image.to_image_data(svg);
     zeroize::Zeroize::zeroize(&mut image.bytes);
-    result
+    let image = result?;
+    Ok(Picture {
+        image,
+        original,
+        limit,
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn thumbnail(bytes: &[u8], limit: u32) -> Result<Vec<u8>> {
+type Thumbnail = (Vec<u8>, Option<(u32, u32)>);
+
+#[cfg(target_os = "macos")]
+fn thumbnail(bytes: &[u8], limit: u32) -> Result<Thumbnail> {
     use objc2::rc::Retained;
     use objc2_foundation::{NSData, NSDictionary, NSMutableData, NSNumber, NSString};
     use std::ffi::c_void;
     #[link(name = "ImageIO", kind = "framework")]
     unsafe extern "C" {
+        static kCGImagePropertyPixelWidth: &'static NSString;
+        static kCGImagePropertyPixelHeight: &'static NSString;
+        static kCGImagePropertyOrientation: &'static NSString;
+        fn CGImageSourceCopyPropertiesAtIndex(
+            source: *mut c_void,
+            index: usize,
+            options: *const c_void,
+        ) -> *mut NSDictionary<NSString, objc2::runtime::AnyObject>;
         static kCGImageSourceCreateThumbnailFromImageAlways: &'static NSString;
         static kCGImageSourceCreateThumbnailWithTransform: &'static NSString;
         static kCGImageSourceThumbnailMaxPixelSize: &'static NSString;
@@ -130,6 +174,32 @@ fn thumbnail(bytes: &[u8], limit: u32) -> Result<Vec<u8>> {
         );
         let source = CGImageSourceCreateWithData(&data, std::ptr::null());
         ensure!(!source.is_null(), "invalid_data");
+        // Read only dimensions from the same ImageIO source before downsampling.
+        let original = Retained::from_raw(CGImageSourceCopyPropertiesAtIndex(
+            source,
+            0,
+            std::ptr::null(),
+        ))
+        .and_then(|props| {
+            let number = |key: &NSString| {
+                props
+                    .objectForKey(key)?
+                    .downcast_ref::<NSNumber>()
+                    .map(|n| n.unsignedIntValue())
+            };
+            let w = number(kCGImagePropertyPixelWidth)?;
+            let h = number(kCGImagePropertyPixelHeight)?;
+            if w == 0 || h == 0 {
+                return None;
+            }
+            Some(
+                if matches!(number(kCGImagePropertyOrientation), Some(5..=8)) {
+                    (h, w)
+                } else {
+                    (w, h)
+                },
+            )
+        });
         let image =
             CGImageSourceCreateThumbnailAtIndex(source, 0, Retained::as_ptr(&options).cast());
         CFRelease(source);
@@ -150,12 +220,12 @@ fn thumbnail(bytes: &[u8], limit: u32) -> Result<Vec<u8>> {
         let ok = CGImageDestinationFinalize(output);
         CFRelease(output);
         ensure!(ok, "invalid_data");
-        Ok(bytes.to_vec())
+        Ok((bytes.to_vec(), original))
     }
 }
 
 enum Loaded {
-    Image(Arc<RenderImage>),
+    Image(Picture),
     #[cfg(target_os = "macos")]
     Video(Box<Media>, u64, String),
 }
@@ -171,16 +241,47 @@ impl Desktop {
         if draft.note.attachments.is_empty() {
             return;
         }
-        let text = draft.body.read(cx).value();
-        let file = shadow_notes::references(&text).find_map(|(_, id)| {
-            if self.media.thumbnails.contains_key(id) {
-                return None;
-            }
-            draft
+        let (side, list) = self.pane_widths();
+        let width = (window.viewport_size().width - px(side + list)).as_f32();
+        // Quantize resize requests and bound decoded storage for image-heavy notes.
+        let limit = if self.page != Page::Library || draft.note.entry.format == "checklist" {
+            96
+        } else {
+            let count = draft
                 .note
                 .attachments
                 .iter()
-                .find(|f| f.id == id && !f.protected && image(&f.name))
+                .filter(|f| !f.protected && image(&f.name))
+                .count()
+                .max(1);
+            let cap = (4096. / (count as f32).sqrt()).clamp(256., 2048.) as u32;
+            ((width * window.scale_factor()).max(256.) as u32)
+                .next_multiple_of(256)
+                .min(cap)
+        };
+        let files = &draft.note.attachments;
+        let file = files.iter().find(|file| {
+            if file.protected || !image(&file.name) {
+                return false;
+            }
+            let id = &file.id;
+            if let Some(pic) = self.media.thumbnails.get(id)
+                && pic.as_ref().is_none_or(|pic| {
+                    pic.limit >= limit || pic.original.is_some_and(|(w, h)| w.max(h) <= pic.limit)
+                })
+            {
+                return false;
+            }
+            if let Page::AttachmentProperties(target, _) = &self.page {
+                return target.id == *id;
+            }
+            self.page == Page::Attachments
+                || draft
+                    .body
+                    .read(cx)
+                    .tokens()
+                    .iter()
+                    .any(|t| t.token().id().as_str() == id)
         });
         let Some(file) = file else {
             return;
@@ -193,7 +294,7 @@ impl Desktop {
         let task = cx.background_executor().spawn(async move {
             let result = vault
                 .open_media(&note, &id, None)
-                .and_then(|media| render_image(media, size, 96, svg));
+                .and_then(|media| render_image(media, size, limit, svg));
             (note, id, result.ok())
         });
         self.media.loading = Some(cx.spawn_in(window, async move |weak, cx| {
@@ -206,11 +307,13 @@ impl Desktop {
                     || this.active_id().as_ref() != Some(&note)
                 {
                     if let Some(image) = image {
-                        let _ = window.drop_image(image);
+                        let _ = window.drop_image(image.image);
                     }
                     return;
                 }
-                this.media.thumbnails.insert(id, image);
+                if let Some(Some(old)) = this.media.thumbnails.insert(id, image) {
+                    let _ = window.drop_image(old.image);
+                }
                 cx.notify();
             });
         }));

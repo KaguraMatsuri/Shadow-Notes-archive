@@ -2735,9 +2735,12 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 version,
             )
         };
-        let spacers = provider
+        let mut spacers = provider
             .map(|provider| provider.spacers(lines, cx))
             .unwrap_or_default();
+        if let Some(cache) = &self.state.read(cx).token_layout_cache {
+            spacers.extend_from_slice(&cache.spacers);
+        }
         self.state.update(cx, |state, _| {
             state.display_map.set_spacers(spacers);
             state.spacers_asked = Some(version);
@@ -2881,7 +2884,7 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             .id(id)
             .flex()
             .items_center()
-            .h(token.line_height())
+            .min_h(token.line_height())
             .max_w(token.available_width())
             .overflow_hidden()
             // A token is an object, not text: the arrow, never the I-beam.
@@ -3045,6 +3048,8 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 return Default::default();
             }
             self.state.update(cx, |state, cx| {
+                state.token_layout_cache = None;
+                state.spacers_asked = None;
                 state.display_map.set_inline_metrics(Rc::from([]), cx)
             });
             let mut exit = self.state.update(cx, |state, _| {
@@ -3106,7 +3111,11 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 window,
                 cx,
             );
-            measured.push((token.token().clone(), size.width.min(width).max(px(1.))));
+            measured.push((
+                token.token().clone(),
+                size.width.min(width).max(px(1.)),
+                size.height,
+            ));
             elements.insert(token.range().start, (element, size));
         }
         self.state.update(cx, |state, cx| {
@@ -3114,24 +3123,63 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
             let mut changed = cache.key.as_ref() != Some(&key) || cache.revision != revision;
             if cache.key.as_ref() != Some(&key) {
                 cache.widths.clear();
+                cache.heights.clear();
             }
-            for (token, width) in measured {
+            for (token, width, height) in measured {
+                if !state.is_single_line() && height > line_height {
+                    changed |= cache.heights.insert(token.clone(), height) != Some(height);
+                } else {
+                    changed |= cache.heights.remove(&token).is_some();
+                }
                 changed |= cache.widths.get(&token) != Some(&width);
                 cache.widths.insert(token, width);
             }
             cache.key = Some(key);
             if changed {
+                state.spacers_asked = None;
                 let spans = state.token_spans();
                 let tokens: std::collections::HashSet<_> =
                     spans.iter().map(|s| s.token()).collect();
                 cache.widths.retain(|token, _| tokens.contains(token));
+                cache.heights.retain(|token, _| tokens.contains(token));
+                cache.below.clear();
+                cache.spacers.clear();
+                // Keep an isolated object on its own text row. Mixed rows and
+                // multiple objects stack after the last soft wrap of the row.
+                let mut extra = std::collections::BTreeMap::<usize, usize>::new();
+                for span in spans {
+                    let Some(height) = cache.heights.get(span.token()) else {
+                        continue;
+                    };
+                    let range = span.range();
+                    let row = state.text.offset_to_point(range.start).row;
+                    let alone = range.start == state.text.line_start_offset(row)
+                        && range.end == state.text.line_end_offset(row);
+                    let rows = extra.entry(row).or_default();
+                    if !alone {
+                        cache.below.insert(range.start, line_height * *rows);
+                    }
+                    *rows += ((*height / line_height).ceil() as usize)
+                        .saturating_sub(usize::from(alone));
+                }
+                cache.spacers.extend(
+                    extra
+                        .into_iter()
+                        .map(|(row, count)| crate::input::Spacer::below(row, count)),
+                );
                 cache.metrics = spans
                     .iter()
                     .filter_map(|span| {
-                        cache
-                            .widths
-                            .get(span.token())
-                            .map(|width| (span.range(), *width))
+                        cache.widths.get(span.token()).map(|width| {
+                            (
+                                span.range(),
+                                if cache.below.contains_key(&span.range().start) {
+                                    px(1.)
+                                } else {
+                                    *width
+                                },
+                            )
+                        })
                     })
                     .collect();
                 cache.revision = revision;
@@ -3408,6 +3456,17 @@ impl<M: InputModeKind, R: EditorLineNumberRenderer> TextElement<M, R> {
                 if let Some(position) =
                     layout.lines[ix].position_for_index(span.range().start - start, layout, false)
                 {
+                    let position = match state
+                        .token_layout_cache
+                        .as_ref()
+                        .and_then(|cache| cache.below.get(&span.range().start))
+                    {
+                        Some(offset) => point(
+                            px(0.),
+                            layout.lines[ix].size(layout.line_height).height + *offset,
+                        ),
+                        None => position,
+                    };
                     placements.push((
                         state.token_context(span, layout.line_height, width),
                         bounds.origin + position + point(layout.text_origin_x, y),

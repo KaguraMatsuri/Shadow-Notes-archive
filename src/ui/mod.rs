@@ -189,6 +189,8 @@ enum Page {
     Media(AttachmentRef),
     AttachmentPassword(AttachmentRef),
     RemoveAttachment(AttachmentRef),
+    RemoveInline(AttachmentRef),
+    AttachmentProperties(AttachmentRef, Option<(u32, u32)>),
     Purge,
     EmptyTrash,
     UnlockTrash(String),
@@ -1097,8 +1099,13 @@ impl Render for Desktop {
                 );
             }
         }
-        if self.page == Page::Library {
+        if matches!(
+            self.page,
+            Page::Library | Page::Attachments | Page::AttachmentProperties(_, None)
+        ) {
             self.load_thumbnails(window, cx);
+        }
+        if self.page == Page::Library {
             let library = self.library(window, cx);
             frame
                 .overflow_hidden()
